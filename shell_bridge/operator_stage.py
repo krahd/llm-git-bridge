@@ -126,6 +126,10 @@ def source_sync(cfg: dict, expected_local: str, expected_remote: str) -> dict:
         "refs/heads/main:refs/remotes/origin/main")
     need(git("rev-parse", "refs/remotes/origin/main") == expected_remote,
          "fetched remote no longer matches reviewed revision")
+    need(git("branch", "--show-current") == "main" and
+         git("rev-parse", "HEAD") == expected_local and
+         git("status", "--porcelain", "--untracked-files=no") == "",
+         "local source moved or became dirty after operator review")
     cp = subprocess.run(["/usr/bin/git", "-C", str(source),
                          "merge-base", "--is-ancestor", expected_local, expected_remote],
                         env=env, capture_output=True, timeout=15)
@@ -163,8 +167,11 @@ def stage(home: Path, cfg_path: Path, cfg: dict, source: Path,
     # installer from the concurrently agent-writable canonical checkout.
     parent = home / "Library/Application Support/llm-git-bridge"
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    need(not parent.is_symlink() and parent.resolve() == parent,
-         "operator staging parent is redirected")
+    pstat = parent.lstat()
+    need(not parent.is_symlink() and parent.resolve() == parent and
+         pstat.st_uid == os.getuid() and stat.S_ISDIR(pstat.st_mode) and
+         not (pstat.st_mode & 0o077),
+         "operator staging parent must be private, owned and not redirected")
     with tempfile.TemporaryDirectory(prefix="operator-stage-", dir=parent) as temp:
         immutable = Path(temp) / "source"
         env = {"PATH": PATH, "HOME": str(home), "GIT_LFS_SKIP_SMUDGE": "1",
@@ -194,8 +201,11 @@ def stage(home: Path, cfg_path: Path, cfg: dict, source: Path,
     v6.verify_release(plan)
     vault = parent / "operator-plans"
     vault.mkdir(parents=True, exist_ok=True, mode=0o700)
-    need(not vault.is_symlink() and vault.resolve() == vault,
-         "operator plan directory redirected")
+    vstat = vault.lstat()
+    need(not vault.is_symlink() and vault.resolve() == vault and
+         vstat.st_uid == os.getuid() and stat.S_ISDIR(vstat.st_mode) and
+         not (vstat.st_mode & 0o077),
+         "operator plan directory is not private or is redirected")
     path = vault / (commit + ".json")
     payload = (json.dumps(plan, sort_keys=True, indent=2) + "\n").encode()
     if path.exists():
