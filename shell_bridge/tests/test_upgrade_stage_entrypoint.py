@@ -30,6 +30,17 @@ class ProductionUpgradeStagingGuardTests(unittest.TestCase):
                         text.index('launchctl bootstrap "gui/'))
         self.assertIn("os.environ['SOURCE_CONFIG_FILE'] if os.environ.get('UPGRADE_STAGE')=='1' else path", text)
 
+    def test_ursula_capability_is_opt_in_and_release_only(self):
+        text = (ROOT / "install.sh").read_text()
+        self.assertIn('URSULA_EVAL_OPT_IN="${REGISTER_URSULA_OLLAMA_EVAL:-0}"', text)
+        self.assertIn('[ "$UPGRADE_STAGE" -eq 1 ] ||', text)
+        self.assertIn("requires --upgrade-stage-only", text)
+        self.assertIn('cp "$SCRIPT_DIR/ursula_ollama_eval_helper.py"', text)
+        self.assertIn("'ursula_ollama_eval_helper_sha256'", text)
+        self.assertIn('"kleguin-c3","kleguin-ac3"', text)
+        self.assertIn('cfg["trusted_operations"]=ops', text)
+        self.assertNotIn('launchctl kickstart', text)
+
     def test_staging_wrapper_has_fixed_source_and_no_service_actions(self):
         text = (ROOT / "stage_v6_upgrade.sh").read_text()
         self.assertIn("CHATGPT_SHELL_BRIDGE_REQUEST_ID", text)
