@@ -338,7 +338,8 @@ cp "$SCRIPT_DIR/trusted_operations.py" "$INSTALL_DIR/trusted_operations.py"
 cp "$SCRIPT_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/bridge_mailbox_inspector.py"
 cp "$SCRIPT_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/ssh_pinned_helper.py"
 cp "$SCRIPT_DIR/conversation_workflows.py" "$INSTALL_DIR/conversation_workflows.py"
-chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/conversation_workflows.py"
+cp "$SCRIPT_DIR/v6_consolidate.py" "$INSTALL_DIR/v6_consolidate.py"
+chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/v6_consolidate.py"
 SOURCE_COMMIT="$(git -C "$SCRIPT_DIR/.." rev-parse HEAD)"
 SOURCE_UPDATED_AT="$(git -C "$SCRIPT_DIR/.." show -s --format=%cI HEAD)"
 BRIDGE_VERSION="$(tr -d '\r\n' < "$SCRIPT_DIR/VERSION")"
@@ -536,6 +537,36 @@ PYAPPPLIST
 "$SWIFTC_BIN" -sdk "$SWIFT_SDK" "$SCRIPT_DIR/approval_gui.swift" -framework AppKit -framework Foundation -o "$APP_BUNDLE/Contents/MacOS/local-executor-approval"
 chmod 700 "$APP_BUNDLE/Contents/MacOS/local-executor-approval"
 
+# A separate local operator app, never a second daemon or mailbox consumer.
+# It is staged inertly beside the release and is launched only by the operator.
+MAINTENANCE_BUNDLE="$INSTALL_DIR/Local Executor Maintenance.app"
+mkdir -p "$MAINTENANCE_BUNDLE/Contents/MacOS"
+python3 - "$MAINTENANCE_BUNDLE/Contents/Info.plist" "$PYTHON_BIN" \
+  "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/workspace.py" "$STATE_DIR" "$ALLOWED_ROOT" "$BRIDGE_VERSION" <<'PYMAINTENANCE'
+import plistlib,sys
+path,python,controller,workspace,state,allowed,version=sys.argv[1:]
+obj={
+ 'CFBundleIdentifier':'net.laurenzo.local-executor-maintenance',
+ 'CFBundleName':'Local Executor Maintenance',
+ 'CFBundleDisplayName':'Local Executor Maintenance',
+ 'CFBundlePackageType':'APPL',
+ 'CFBundleExecutable':'local-executor-maintenance',
+ 'CFBundleVersion':version.split('.')[0],
+ 'CFBundleShortVersionString':version if '.' in version else version+'.0',
+ 'NSHighResolutionCapable':True,
+ 'MaintenancePythonPath':python,
+ 'MaintenanceControllerPath':controller,
+ 'MaintenanceWorkspacePath':workspace,
+ 'MaintenanceStateDir':state,
+ 'MaintenanceAllowedRoot':allowed
+}
+with open(path,'wb') as output: plistlib.dump(obj,output,sort_keys=True)
+PYMAINTENANCE
+"$SWIFTC_BIN" -sdk "$SWIFT_SDK" "$SCRIPT_DIR/maintenance_app.swift" \
+  -framework AppKit -framework Foundation \
+  -o "$MAINTENANCE_BUNDLE/Contents/MacOS/local-executor-maintenance"
+chmod 700 "$MAINTENANCE_BUNDLE/Contents/MacOS/local-executor-maintenance"
+
 
 PATH_VALUE="$(dirname "$RCLONE_BIN"):$(dirname "$PYTHON_BIN"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 python3 - "$PLIST" "$LABEL" "$PYTHON_BIN" "$INSTALL_DIR/bridge.py" "$CONFIG_DIR/config.json" "$PATH_VALUE" "$STATE_DIR" "$HOME" <<'PY'
@@ -561,6 +592,13 @@ manifest.update({
     'launchagent_plist_sha256':sha256(plist_path),
     'approval_app_info_sha256':sha256(app_info_path),
     'approval_app_executable_sha256':sha256(app_exec_path),
+})
+install_dir=os.path.dirname(manifest_path)
+manifest.update({
+    'conversation_workflows_sha256':sha256(os.path.join(install_dir,'conversation_workflows.py')),
+    'v6_consolidate_sha256':sha256(os.path.join(install_dir,'v6_consolidate.py')),
+    'maintenance_app_info_sha256':sha256(os.path.join(install_dir,'Local Executor Maintenance.app/Contents/Info.plist')),
+    'maintenance_app_executable_sha256':sha256(os.path.join(install_dir,'Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance')),
 })
 parent=os.path.dirname(manifest_path)
 fd,tmp=tempfile.mkstemp(prefix='.install-manifest.',dir=parent)
