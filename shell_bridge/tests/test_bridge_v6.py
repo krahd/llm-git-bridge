@@ -91,6 +91,32 @@ class BridgeV6SecurityTests(unittest.TestCase):
                 self.assertEqual(bridge.installed_build_identity()["build_code_integrity"],
                                  "mismatch")
 
+    def test_only_exact_installed_nonexecuting_actions_can_skip_native_approval(self):
+        cfg = {"preapproved_conversation_inspection": True}
+        def request(action):
+            return {"trusted_operation":
+                    {"name": "conversation-workflows", "action": action}}
+        def plan(action):
+            return {"effective": "trusted_operation",
+                    "trusted_operation_name": "conversation-workflows",
+                    "trusted_operation_action": action,
+                    "trusted_operation_sha256": "a" * 64}
+        for action in ("bridge-health", "bridge-disk", "bridge-worktrees", "bridge-static"):
+            self.assertTrue(bridge.conversation_inspection_preapproved(
+                request(action), cfg, plan(action)))
+        for action in ("bridge-core-tests", "bridge-mac-tests", "shell", "migrate"):
+            self.assertFalse(bridge.conversation_inspection_preapproved(
+                request(action), cfg, plan(action)))
+        self.assertFalse(bridge.conversation_inspection_preapproved(
+            request("bridge-health"), {}, plan("bridge-health")))
+        self.assertFalse(bridge.conversation_inspection_preapproved(
+            request("bridge-health"), cfg, {"effective": "system"}))
+        self.assertFalse(bridge.conversation_inspection_preapproved(
+            request("bridge-health"), cfg, plan("bridge-disk")))
+        self.assertFalse(bridge.conversation_inspection_preapproved(
+            {"trusted_operation": {"name": "arbitrary-operation", "action": "bridge-health"}},
+            cfg, plan("bridge-health")))
+
     def test_conversation_capabilities_advertise_only_verified_installed_actions(self):
         import hashlib
         with tempfile.TemporaryDirectory() as td:
