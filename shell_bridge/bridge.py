@@ -2294,6 +2294,7 @@ def installed_build_identity() -> dict:
         optional = {
             "conversation_workflows_sha256": install / "conversation_workflows.py",
             "v6_consolidate_sha256": install / "v6_consolidate.py",
+            "operator_stage_sha256": install / "operator_stage.py",
             "maintenance_app_info_sha256":
                 install / "Local Executor Maintenance.app/Contents/Info.plist",
             "maintenance_app_executable_sha256":
