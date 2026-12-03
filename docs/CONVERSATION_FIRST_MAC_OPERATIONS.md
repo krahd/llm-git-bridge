@@ -67,16 +67,18 @@ not automatically start at login, and cannot be triggered as a remote
 From a locally launched copy of the app, the operator may:
 
 1. inspect a read-only census;
-2. preview the checked-out canonical source commit and locally approve
+2. compare local source with canonical GitHub `main`, and approve an exact
+   non-destructive fast-forward without reset, clean or arbitrary hooks;
+3. preview the checked-out canonical source commit and locally approve
    staging an inert release;
-3. review a full operator plan; the app captures exactly reviewed bytes in
+4. review a full operator plan; the app captures exactly reviewed bytes in
    a private `operator-plans` directory instead of trusting a mutable
    conversation-generated plan file;
-4. obtain a fresh census fingerprint, inspect the exact plan, and locally
+5. obtain a fresh census fingerprint, inspect the exact plan, and locally
    approve guarded `migrate`;
-5. independently `verify` the installed single owner; or select a run
+6. independently `verify` the installed single owner; or select a run
    directory for explicit `rollback`;
-6. inspect bounded worktree **age candidates**, which never authorises deletion.
+7. inspect bounded worktree **age candidates**, which never authorises deletion.
 
 The staging helper `operator_stage.py` checks canonical GitHub `main`,
 the local clean revision and the installed production identity, then creates
