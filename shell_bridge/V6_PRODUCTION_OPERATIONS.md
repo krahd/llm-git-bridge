@@ -78,6 +78,19 @@ descendant of `bridge.py daemon`.
    bash shell_bridge/install.sh --upgrade-stage-only
    ```
 
+   **Optional Ursula/Ollama capability:** When the reviewed source contains
+   `ursula_ollama_eval_helper.py`, add the environment variable
+   `REGISTER_URSULA_OLLAMA_EVAL=1` to this **new immutable release staging**
+   command, not to the running daemon or a bridge mailbox request. This
+   opt-in copies the fixed-action helper into the candidate release, pins
+   its SHA-256 and six actions in the release config and manifest, and
+   leaves raw repository commands network-disabled. The migration controller
+   independently verifies the helper digest and exact action policy before
+   stopping any service. Do not use the older mutable-install script
+   `enrol_ursula_ollama_eval.py --apply` against the production release
+   symlink. The optional capability is not enabled until operator-controlled
+   migration and native approval both succeed.
+
 3. **Plan.** Write an operator-local plan JSON (never commit it):
 
    ```json
