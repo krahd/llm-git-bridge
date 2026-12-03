@@ -488,6 +488,51 @@ def lifecycle_status(args, w) -> dict:
                 out["needs_attention"] += 1
         elif kind in ("interrupted", "conflicted", "unknown"):
             out["needs_attention"] += 1
+    if getattr(args, "candidates", False):
+        _need(w, bool(getattr(args, "repo", None)),
+              "--repo is required for bounded candidate reporting")
+        limit = getattr(args, "candidate_limit", 50)
+        _need(w, isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= 100,
+              "candidate limit must be 1..100")
+        # This is a *triage index*, not deletion preflight. It deliberately
+        # performs no remote fetch, LFS hydration, worktree mutation or
+        # recursive file inspection. Every candidate needs the full operator
+        # gc checks again, under the exact-job lock with the daemon unloaded.
+        candidates = []
+        for job in records:
+            if job.get("state") != "integrated" or job.get("worktree_released_at"):
+                continue
+            if Path(job.get("repo", "")).resolve() != Path(args.repo).resolve():
+                continue
+            raw_date = job.get("integrated_at")
+            try:
+                epoch = calendar.timegm(time.strptime(raw_date, "%Y-%m-%dT%H:%M:%SZ"))
+            except (ValueError, TypeError):
+                continue
+            if epoch > cutoff:
+                continue
+            jid = job.get("job_id")
+            if not isinstance(jid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", jid):
+                continue
+            receipt = w._receipt_file(state, jid)
+            # Presence is not evidence that a receipt or a checkpoint is valid.
+            candidates.append({
+                "job_id": jid,
+                "integrated_at": raw_date,
+                "worktree_present": Path(job.get("worktree", "")).is_dir(),
+                "receipt_present": receipt.is_file() and not receipt.is_symlink(),
+                "retirement_intent_present": bool(job.get("retirement_intent")),
+                "preservation_verified": False,
+                "retirement_authorized": False,
+            })
+        candidates.sort(key=lambda item: (item["integrated_at"], item["job_id"]))
+        out["candidate_total"] = len(candidates)
+        out["candidates_truncated"] = len(candidates) > limit
+        out["candidates"] = candidates[:limit]
+        out["candidate_note"] = (
+            "Read-only age candidates only: all remote, Git, ignored-file, "
+            "LFS, lock, handle and receipt checks remain operator-local."
+        )
     if args.repo:
         repo = w.repo_root(Path(args.repo))
         blocks = w.git(repo, "worktree", "list", "--porcelain").stdout.strip().split("\n\n")
