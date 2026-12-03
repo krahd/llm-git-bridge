@@ -26,6 +26,8 @@ ACTIONS = {
     "core-c3": ("core", "C", 3),
     "core-abc2": ("core", "A,B,C", 2),
     "social-c3": ("social", "C", 3),
+    "kleguin-c3": ("kleguin", "C", 3),
+    "kleguin-ac3": ("kleguin", "A,C", 3),
 }
 EXPECTED_ORIGINS = {
     "https://github.com/krahd/ursula.git",
