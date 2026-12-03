@@ -54,6 +54,59 @@ class BridgeV6SecurityTests(unittest.TestCase):
             finally:
                 bridge.__file__ = original
 
+    def test_conversation_capabilities_advertise_only_verified_installed_actions(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            allowed = base / "repos"
+            allowed.mkdir()
+            helper = base / "operator-helpers" / "inspect"
+            helper.parent.mkdir()
+            helper.write_bytes(b"pinned trusted helper")
+            helper.chmod(0o700)
+            descriptor = {
+                "executable": str(helper),
+                "executable_sha256": hashlib.sha256(helper.read_bytes()).hexdigest(),
+                "permitted_roots": [str(allowed)],
+                "permitted_actions": ["inspect", "status"],
+            }
+            cfg = {
+                "allowed_root": str(allowed),
+                "trusted_operations": {
+                    "safe-inspection": descriptor,
+                    "invalid-operation": {**descriptor, "permitted_actions": ["shell;rm"]},
+                },
+            }
+            available = bridge.conversation_capabilities(cfg)
+            self.assertEqual(available["schema"], 1)
+            self.assertTrue(available["advisory_only"])
+            self.assertFalse(available["unbounded_system_shell"])
+            self.assertEqual(available["production_maintenance"], "operator_only")
+            self.assertEqual(available["worktree_retirement"], "operator_only")
+            self.assertEqual(available["trusted_operations"], [{
+                "name": "safe-inspection",
+                "actions": ["inspect", "status"],
+                "approval": "operator_policy",
+            }])
+            # The mailbox should see symbolic names only, not local paths or
+            # internal executable digests that could aid privilege escalation.
+            published = json.dumps(available)
+            self.assertNotIn(str(base), published)
+            self.assertNotIn(descriptor["executable_sha256"], published)
+            helper.write_bytes(b"tampered")
+            self.assertEqual(bridge.conversation_capabilities(cfg)["trusted_operations"], [])
+
+    def test_conversation_capabilities_fail_closed_on_invalid_or_huge_registry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            for registry in (None, [], {"bad": None}, {
+                    "invalid-" + str(n): {} for n in range(33)}):
+                with self.subTest(registry_type=type(registry).__name__):
+                    available = bridge.conversation_capabilities({
+                        "allowed_root": str(root), "trusted_operations": registry})
+                    self.assertEqual(available["trusted_operations"], [])
+                    self.assertFalse(available["unbounded_system_shell"])
+
     def test_version_and_product(self):
         self.assertEqual(bridge.VERSION, "6")
         self.assertEqual(bridge.PRODUCT_NAME, "Local Executor Bridge")

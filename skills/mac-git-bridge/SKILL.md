@@ -28,6 +28,25 @@ Obtain the operator's **configured mailbox** and allowed root from the actual in
 
 A stale heartbeat is advisory, not proof of a dead daemon. Check the exact result and local process/journal state before any restart. The source of truth for installation/upgrade is [V6_PRODUCTION_OPERATIONS.md](https://github.com/krahd/llm-git-bridge/blob/main/shell_bridge/V6_PRODUCTION_OPERATIONS.md).
 
+## Capability-first routing (avoid Terminal copy/paste)
+
+After verifying the pinned mailbox and health build identity, inspect the
+`conversation_capabilities` object if the installed daemon publishes it.
+Use a verified installed `trusted_operation` only by its advertised symbolic
+name and action, with a unique `operation_id`, the required `cwd`,
+`explanation`, and `write_scope=auto`; never invent its shell command,
+executable path or local resource roots. The daemon performs fresh integrity
+and native approval checks even for a previously advertised action.
+
+Ordinary diagnostics and repository-scoped tasks belong to the existing
+unprivileged shell and trusted coordinator. If no appropriate operation is
+advertised, report precisely what installation or authority is missing.
+Do not convert a missing action into `write_scope=system`, because general
+host-wide shell remains prohibited. Use interactive Terminal only for the
+independent operator bootstrap, service cutover and destructive retirement
+boundaries until an independently controlled operator UI is implemented.
+See [conversation-first execution roadmap](https://github.com/krahd/llm-git-bridge/issues/98).
+
 ## Submit one bounded raw request
 
 Use a unique lower-case ASCII `id` containing only letters, digits, dots, underscores or hyphens (at most 128 characters). Never reuse an ID for a new request.

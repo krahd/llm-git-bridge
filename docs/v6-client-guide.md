@@ -67,6 +67,36 @@ python3 skills/mac-git-bridge/scripts/v6_client_check.py health health.json
 
 This checks v6 identity, build manifest integrity and presence of pinned IDs; **it does not verify those IDs against your private deployment configuration**. Compare IDs explicitly and inspect the installed `build_source_commit`. Published GitHub `main` may be newer. A stale heartbeat alone does not prove daemon failure.
 
+## Discover what conversations can actually execute
+
+The installed daemon publishes an advisory `conversation_capabilities` object
+inside `health.json` / `doctor`. Read it from the pinned mailbox before
+claiming that an operator-specific local action is available.
+
+- `raw_shell` names the unprivileged raw-shell modes.
+- `trusted_operations` contains only names and permitted action names whose
+  exact installed helper currently passes descriptor and SHA-256 verification.
+  No executable path, resource root or credential is published in this field.
+- `unbounded_system_shell: false` means that requesting `write_scope=system`
+  cannot turn arbitrary commands into approved host-wide execution.
+- `production_maintenance` and `worktree_retirement` remain
+  `operator_only`. Their installation and destructive steps cannot be run
+  through the mailbox used by the service being maintained.
+
+Discovery is **not approval or proof of execution**. The daemon re-verifies a
+trusted helper when admitting and running each request; a catalogue snapshot
+may become stale. Trusted operations use the existing request shape
+(`trusted_operation: {"name": "...", "action": "..."}`), with an exact durable
+`operation_id`, `auto` scope, a truthful `explanation`, a valid `cwd` and
+no arbitrary shell command or stdin. An unlisted action must never be invented
+or converted into a privileged raw shell command.
+
+A conversation should use an existing bounded capability automatically,
+request native approval when the operation requires it, and explain a missing
+capability only when none is installed. The catalogue itself does **not**
+register new actions, change local policy, upgrade a service or create a
+second executor. See [conversation-first execution roadmap](https://github.com/krahd/llm-git-bridge/issues/98).
+
 ## Modes and durable Git work
 
 - `read_only`: bounded filesystem reads, no persistent write or network.

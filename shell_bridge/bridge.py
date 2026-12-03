@@ -2297,6 +2297,51 @@ def installed_build_identity() -> dict:
                 "build_code_integrity": "manifest_invalid"}
 
 
+def conversation_capabilities(cfg: dict) -> dict:
+    """Advisory, non-secret inventory of currently valid installed actions.
+
+    This is never authority: a request must still pass the descriptor checks,
+    hash verification, scope resolution and native approval at execution time.
+    Do not publish paths, executable digests, credentials or resource roots.
+    """
+    registered = cfg.get("trusted_operations", {})
+    advertised = []
+    # Malformed or huge operator configuration is not a reason to publish an
+    # unbounded health payload or interrupt the daemon's heartbeat.
+    if isinstance(registered, dict) and len(registered) <= 32:
+        root = Path(cfg["allowed_root"]).expanduser().resolve()
+        for name in sorted(registered, key=str):
+            descriptor = registered[name]
+            if not isinstance(name, str) or not isinstance(descriptor, dict):
+                continue
+            actions = descriptor.get("permitted_actions")
+            if (not isinstance(actions, list) or not actions or len(actions) > 32
+                    or not all(isinstance(action, str) for action in actions)):
+                continue
+            try:
+                operation = registered_operation_from_config(
+                    cfg, name, actions[0], root
+                )
+            except (TrustedOperationPolicyError, OSError, ValueError):
+                # Invalid/missing/changed helpers are never advertised as
+                # installed capabilities; their requests still fail closed.
+                continue
+            advertised.append({
+                "name": operation.name,
+                "actions": list(operation.permitted_actions),
+                "approval": "operator_policy",
+            })
+    return {
+        "schema": 1,
+        "advisory_only": True,
+        "raw_shell": ["read_only", "repository"],
+        "trusted_operations": advertised,
+        "unbounded_system_shell": False,
+        "production_maintenance": "operator_only",
+        "worktree_retirement": "operator_only",
+    }
+
+
 def doctor(cfg: dict, *, probe_transport: bool = True) -> dict:
     info = {
         "protocol": PROTOCOL,
@@ -2314,6 +2359,7 @@ def doctor(cfg: dict, *, probe_transport: bool = True) -> dict:
         "operator_confirmation_timeout_seconds": cfg.get("operator_confirmation_timeout_seconds", DEFAULT_OPERATOR_CONFIRMATION_TIMEOUT),
         "product_name": PRODUCT_NAME,
         "default_write_scope": "auto",
+        "conversation_capabilities": conversation_capabilities(cfg),
         "raw_repository_network_default": "deny",
         "raw_home_read_default": "deny_except_allowed_root",
         "filesystem_sandbox_available": bool(sys.platform == "darwin" and SANDBOX_EXEC.is_file() and os.access(SANDBOX_EXEC, os.X_OK)),
