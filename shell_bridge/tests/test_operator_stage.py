@@ -88,6 +88,9 @@ class OperatorStageTests(unittest.TestCase):
     def test_only_operator_app_can_stage_and_no_service_is_started_by_ui(self):
         swift = (ROOT / "maintenance_app.swift").read_text("utf-8")
         self.assertIn("Stage checked-out release", swift)
+        self.assertIn("Qualify release on Mac", swift)
+        self.assertIn("Mac qualification recorded for exact source", swift)
+        self.assertIn("verifyQualification(commit)", swift)
         self.assertIn("Select this exact operator plan", swift)
         self.assertIn("migrate", swift)
         self.assertIn("fingerprint", swift)
