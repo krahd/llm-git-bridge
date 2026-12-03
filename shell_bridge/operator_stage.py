@@ -99,7 +99,7 @@ def source_sync_preview(cfg: dict) -> dict:
     local = git("rev-parse", "HEAD")
     remote = run(["/usr/bin/git", "ls-remote",
                   "https://github.com/krahd/llm-git-bridge.git", "refs/heads/main"],
-                 timeout=30).split("\\t", 1)[0]
+                 timeout=30).split("\t", 1)[0]
     need(re.fullmatch(r"[0-9a-f]{40}", local) is not None and
          re.fullmatch(r"[0-9a-f]{40}", remote) is not None,
          "invalid Git revision")
