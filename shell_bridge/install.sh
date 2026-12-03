@@ -547,11 +547,12 @@ chmod 700 "$APP_BUNDLE/Contents/MacOS/local-executor-approval"
 MAINTENANCE_BUNDLE="$INSTALL_DIR/Local Executor Maintenance.app"
 mkdir -p "$MAINTENANCE_BUNDLE/Contents/MacOS"
 python3 - "$MAINTENANCE_BUNDLE/Contents/Info.plist" "$PYTHON_BIN" \
-  "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/workspace.py" "$STATE_DIR" "$ALLOWED_ROOT" "$BRIDGE_VERSION" <<'PYMAINTENANCE'
-import plistlib,sys
-path,python,controller,stage,workflow,workspace,state,allowed,version=sys.argv[1:]
+  "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/workspace.py" "$STATE_DIR" "$ALLOWED_ROOT" "$BRIDGE_VERSION" "$SOURCE_COMMIT" <<'PYMAINTENANCE'
+import os,plistlib,sys
+path,python,controller,stage,workflow,workspace,state,allowed,version,commit=sys.argv[1:]
 obj={
- 'CFBundleIdentifier':'net.laurenzo.local-executor-maintenance',
+ 'CFBundleIdentifier':'net.laurenzo.local-executor-maintenance.'+commit,
+ 'MaintenanceSourceCommit':commit,
  'CFBundleName':'Local Executor Maintenance',
  'CFBundleDisplayName':'Local Executor Maintenance',
  'CFBundlePackageType':'APPL',
@@ -559,7 +560,7 @@ obj={
  'CFBundleVersion':version.split('.')[0],
  'CFBundleShortVersionString':version if '.' in version else version+'.0',
  'NSHighResolutionCapable':True,
- 'MaintenancePythonPath':python,
+ 'MaintenancePythonPath':os.path.realpath(python),
  'MaintenanceControllerPath':controller,
  'MaintenanceStagePath':stage,
  'MaintenanceWorkflowPath':workflow,
@@ -586,9 +587,9 @@ with open(plist,'wb') as f: plistlib.dump(obj,f,fmt=plistlib.FMT_XML,sort_keys=T
 PY
 chmod 600 "$PLIST"
 
-python3 - "$INSTALL_DIR/install-manifest.json" "$CONFIG_DIR/config.json" "$PLIST" "$APP_BUNDLE/Contents/Info.plist" "$APP_BUNDLE/Contents/MacOS/local-executor-approval" <<'PYGENERATED'
+python3 - "$INSTALL_DIR/install-manifest.json" "$CONFIG_DIR/config.json" "$PLIST" "$APP_BUNDLE/Contents/Info.plist" "$APP_BUNDLE/Contents/MacOS/local-executor-approval" "$PYTHON_BIN" <<'PYGENERATED'
 import hashlib,json,os,sys,tempfile
-manifest_path,config_path,plist_path,app_info_path,app_exec_path=sys.argv[1:]
+manifest_path,config_path,plist_path,app_info_path,app_exec_path,python=sys.argv[1:]
 def sha256(path):
     with open(path,'rb') as f:
         return hashlib.sha256(f.read()).hexdigest()
@@ -606,6 +607,8 @@ manifest.update({
     'conversation_workflows_sha256':sha256(os.path.join(install_dir,'conversation_workflows.py')),
     'v6_consolidate_sha256':sha256(os.path.join(install_dir,'v6_consolidate.py')),
     'operator_stage_sha256':sha256(os.path.join(install_dir,'operator_stage.py')),
+    'maintenance_python_path':os.path.realpath(python),
+    'maintenance_python_sha256':sha256(os.path.realpath(python)),
     'maintenance_app_info_sha256':sha256(os.path.join(install_dir,'Local Executor Maintenance.app/Contents/Info.plist')),
     'maintenance_app_executable_sha256':sha256(os.path.join(install_dir,'Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance')),
 })

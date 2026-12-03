@@ -2,24 +2,171 @@ import AppKit
 import CryptoKit
 import Foundation
 
+import Darwin
+
+// Verify the local operator-owned trust boundary, not merely a user-provided path.
+private struct ReleaseIdentity {
+    let home: URL
+    let base: URL
+    let commit: String
+    let digest: String
+    let python: String
+    let root: String
+    let state: String
+    var plan: URL { home.appendingPathComponent("Library/Application Support/llm-git-bridge/operator-plans/" + commit + ".json") }
+    var bundle: URL { base.appendingPathComponent("Local Executor Maintenance.app") }
+    static let artifacts = [
+        "bridge.py": "bridge_sha256", "workspace.py": "workspace_sha256",
+        "workspace_retirement.py": "workspace_retirement_sha256",
+        "approval_helper.py": "approval_helper_sha256", "trusted_operations.py": "trusted_operations_sha256",
+        "bridge_mailbox_inspector.py": "bridge_mailbox_inspector_sha256", "ssh_pinned_helper.py": "ssh_pinned_helper_sha256",
+        "conversation_workflows.py": "conversation_workflows_sha256", "v6_consolidate.py": "v6_consolidate_sha256",
+        "operator_stage.py": "operator_stage_sha256",
+        "Local Executor Approval.app/Contents/Info.plist": "approval_app_info_sha256",
+        "Local Executor Approval.app/Contents/MacOS/local-executor-approval": "approval_app_executable_sha256",
+        "Local Executor Maintenance.app/Contents/Info.plist": "maintenance_app_info_sha256",
+        "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance": "maintenance_app_executable_sha256",
+        "launchagent.plist": "launchagent_plist_sha256"
+    ]
+    static func sha(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    static func within(_ path: String, _ root: String) -> Bool {
+        path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
+    }
+    static func separate(_ a: String, _ b: String) -> Bool { !within(a,b) && !within(b,a) }
+    static func hex(_ s: String, _ n: Int) -> Bool {
+        s.count == n && s.range(of: "^[0-9a-f]+$", options: .regularExpression) != nil
+    }
+    static func dirs(_ url: URL, anchor: URL, system: Bool = false, privateLeaf: Bool = false) -> Bool {
+        let path = url.standardizedFileURL.path
+        guard within(path, anchor.path), url.resolvingSymlinksInPath().standardizedFileURL.path == path else { return false }
+        var node = url.standardizedFileURL
+        while true {
+            var st = stat()
+            guard lstat(node.path, &st) == 0, (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+                  st.st_uid == getuid() || (system && st.st_uid == 0),
+                  (st.st_mode & mode_t(privateLeaf && node.path == path ? 0o077 : 0o022)) == 0 else { return false }
+            if node.path == anchor.path { return true }
+            let parent = node.deletingLastPathComponent()
+            guard parent.path != node.path else { return false }
+            node = parent
+        }
+    }
+    static func read(_ url: URL, anchor: URL, limit: Int, privateFile: Bool = false, system: Bool = false) -> Data? {
+        guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.standardizedFileURL.path,
+              dirs(url.deletingLastPathComponent(), anchor: anchor, system: system) else { return nil }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              st.st_uid == getuid() || (system && st.st_uid == 0),
+              (st.st_mode & mode_t(privateFile ? 0o077 : 0o022)) == 0,
+              (system || st.st_nlink == 1), st.st_size >= 0, st.st_size < Int64(limit) else { return nil }
+        var data = Data()
+        do {
+            while data.count < limit {
+                guard let next = try handle.read(upToCount: min(65536, limit - data.count)), !next.isEmpty else { break }
+                data.append(next)
+            }
+            return data.count == Int(st.st_size) && data.count < limit ? data : nil
+        } catch { return nil }
+    }
+    static func json(_ data: Data) -> [String: Any]? {
+        (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+    static func plist(_ data: Data) -> [String: Any]? {
+        (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
+    }
+    static func verify(home: URL, commit: String, pinned: String? = nil) -> ReleaseIdentity? {
+        guard hex(commit, 40) else { return nil }
+        let base = home.appendingPathComponent(".local/share/local-executor-bridge-releases/" + commit)
+        let cfgPath = home.appendingPathComponent(".config/local-executor-bridge-releases/" + commit + "/config.json")
+        guard let bytes = read(base.appendingPathComponent("install-manifest.json"), anchor: home, limit: 65536, privateFile: true),
+              let manifest = json(bytes), manifest["source_commit"] as? String == commit,
+              pinned == nil || pinned == sha(bytes),
+              let cfgBytes = read(cfgPath, anchor: home, limit: 65536, privateFile: true),
+              manifest["config_sha256"] as? String == sha(cfgBytes), let cfg = json(cfgBytes),
+              let root = cfg["allowed_root"] as? String, root.hasPrefix("/"),
+              let state = cfg["state_dir"] as? String, state.hasPrefix("/"),
+              URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL.path == root,
+              URL(fileURLWithPath: state).resolvingSymlinksInPath().standardizedFileURL.path == state,
+              separate(root, base.path), separate(root, cfgPath.deletingLastPathComponent().path),
+              separate(root, state), separate(root, home.appendingPathComponent("Library/Application Support/llm-git-bridge").path) else { return nil }
+        var plists: [String: Data] = [:]
+        for (relative, key) in artifacts {
+            guard let expected = manifest[key] as? String, hex(expected, 64),
+                  let data = read(base.appendingPathComponent(relative), anchor: home, limit: 64 * 1024 * 1024),
+                  sha(data) == expected else { return nil }
+            if relative.hasSuffix(".plist") { plists[relative] = data }
+        }
+        guard let infoBytes = plists["Local Executor Maintenance.app/Contents/Info.plist"],
+              let info = plist(infoBytes), let launchBytes = plists["launchagent.plist"], let launch = plist(launchBytes),
+              let python = manifest["maintenance_python_path"] as? String, python.hasPrefix("/"),
+              separate(root, python), FileManager.default.isExecutableFile(atPath: python),
+              let runtime = read(URL(fileURLWithPath: python), anchor: URL(fileURLWithPath: "/"), limit: 128 * 1024 * 1024, system: true),
+              manifest["maintenance_python_sha256"] as? String == sha(runtime),
+              let args = launch["ProgramArguments"] as? [String], args.count == 5,
+              URL(fileURLWithPath: args[0]).resolvingSymlinksInPath().path == python,
+              Array(args.dropFirst()) == [base.appendingPathComponent("bridge.py").path, "daemon", "--config", cfgPath.path],
+              launch["Label"] as? String == "net.laurenzo.local-executor-bridge" else { return nil }
+        let fixed = [
+            "CFBundleIdentifier": "net.laurenzo.local-executor-maintenance." + commit,
+            "MaintenanceSourceCommit": commit, "MaintenancePythonPath": python,
+            "MaintenanceControllerPath": base.appendingPathComponent("v6_consolidate.py").path,
+            "MaintenanceStagePath": base.appendingPathComponent("operator_stage.py").path,
+            "MaintenanceWorkflowPath": base.appendingPathComponent("conversation_workflows.py").path,
+            "MaintenanceWorkspacePath": base.appendingPathComponent("workspace.py").path,
+            "MaintenanceStateDir": state, "MaintenanceAllowedRoot": root
+        ]
+        guard fixed.allSatisfy({ info[$0.key] as? String == $0.value }) else { return nil }
+        return ReleaseIdentity(home: home, base: base, commit: commit, digest: sha(bytes), python: python, root: root, state: state)
+    }
+    func reverified() -> Bool { Self.verify(home: home, commit: commit, pinned: digest) != nil }
+    func planBytes() -> Data? {
+        guard Self.dirs(plan.deletingLastPathComponent(), anchor: home, privateLeaf: true),
+              let bytes = Self.read(plan, anchor: home, limit: 64000, privateFile: true),
+              let value = Self.json(bytes), value["release_commit"] as? String == commit,
+              value["release_dir"] as? String == base.path, value["state_dir"] as? String == state,
+              value["keeper_label"] as? String == "net.laurenzo.local-executor-bridge" else { return nil }
+        return bytes
+    }
+}
+
+
 /// Independent operator UI. It never reads the bridge mailbox and never
 /// installs a second LaunchAgent. The guarded v6 controller retains authority.
 final class MaintenanceController: NSObject, NSApplicationDelegate {
-    private let info = Bundle.main.infoDictionary ?? [:]
+    private var release: ReleaseIdentity!
     private var window: NSWindow!
     private var output: NSTextView!
     private var busy = false
     private var currentPlan: URL?
 
-    private var python: String { info["MaintenancePythonPath"] as? String ?? "" }
-    private var controller: String { info["MaintenanceControllerPath"] as? String ?? "" }
-    private var stageScript: String { info["MaintenanceStagePath"] as? String ?? "" }
-    private var workspace: String { info["MaintenanceWorkspacePath"] as? String ?? "" }
-    private var state: String { info["MaintenanceStateDir"] as? String ?? "" }
-    private var root: String { info["MaintenanceAllowedRoot"] as? String ?? "" }
+    private var python: String { release.python }
+    private var controller: String { release.base.appendingPathComponent("v6_consolidate.py").path }
+    private var stageScript: String { release.base.appendingPathComponent("operator_stage.py").path }
+    private var workspace: String { release.base.appendingPathComponent("workspace.py").path }
+    private var state: String { release.state }
+    private var root: String { release.root }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().standardizedFileURL
+        guard let commit = Bundle.main.infoDictionary?["MaintenanceSourceCommit"] as? String,
+              let verified = ReleaseIdentity.verify(home: home, commit: commit),
+              Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path == verified.bundle.path,
+              Bundle.main.bundleIdentifier == "net.laurenzo.local-executor-maintenance." + commit else {
+            let alert = NSAlert()
+            alert.messageText = "HOLD: unverified operator application or release"
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
+        release = verified
+        if verified.planBytes() != nil { currentPlan = verified.plan }
         window = NSWindow(contentRect: NSRect(x: 200, y: 180, width: 850, height: 610),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
@@ -81,21 +228,25 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     private func process(_ script: String, _ arguments: [String],
                          completion: ((Int32, String) -> Void)? = nil) {
         guard !busy else { append("Another operator action is still running."); return }
-        guard python.hasPrefix("/") && script.hasPrefix("/") else {
+        guard release.reverified(), [controller, stageScript, workspace].contains(script), !arguments.isEmpty else {
             append("HOLD: installed operator paths are invalid.")
             return
         }
         busy = true
-        let invocation = [script] + arguments
+        let launcher = "import runpy,sys; from pathlib import Path; sys.path.insert(0,str(Path(sys.argv[1]).parent)); sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')"
+        let invocation = ["-I", "-S", "-B", "-c", launcher, script] + arguments
         append("Executing reviewed local operation: " + arguments.first! + "\n")
         DispatchQueue.global(qos: .userInitiated).async {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: self.python)
             task.arguments = invocation
+            task.currentDirectoryURL = self.release.base
             task.standardInput = FileHandle.nullDevice
             let pipe = Pipe()
             task.standardOutput = pipe
             task.standardError = pipe
+            let capture = BoundedCapture()
+            pipe.fileHandleForReading.readabilityHandler = { handle in capture.consume(handle) }
             // Do not inherit credential-bearing environment from a caller.
             task.environment = [
                 "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -106,18 +257,15 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             var message = ""
             do {
                 try task.run()
-                let raw = pipe.fileHandleForReading.readDataToEndOfFile()
+                pipe.fileHandleForWriting.closeFile()
                 task.waitUntilExit()
-                status = task.terminationStatus
-                if raw.count > 2_000_000 {
-                    message = "HOLD: output exceeded review limit."
-                    status = 3
-                } else {
-                    message = String(decoding: raw, as: UTF8.self)
-                }
+                let result = capture.finish()
+                status = result.1 ? task.terminationStatus : 3
+                message = result.1 ? result.0 : "HOLD: incomplete or oversized output; reconcile before retry."
             } catch {
                 message = "HOLD: failed to start operator controller: " + error.localizedDescription
             }
+            pipe.fileHandleForReading.readabilityHandler = nil
             DispatchQueue.main.async {
                 self.busy = false
                 self.append("Exit code: \(status)\n" + message)
@@ -157,8 +305,14 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                         self.append("HOLD: no verified staging result; inspect state before retry.")
                         return
                     }
-                    self.currentPlan = URL(fileURLWithPath: path)
-                    self.append("Source staged. Operator-owned plan selected. Review full plan before migration.")
+                    guard let candidate = ReleaseIdentity.verify(home: self.release.home, commit: commit),
+                          candidate.root == self.release.root, candidate.state == self.release.state,
+                          path == candidate.plan.path, candidate.planBytes() != nil else {
+                        self.append("HOLD: staged candidate identity failed.")
+                        return
+                    }
+                    self.append("Inert release staged. Opening independently verified maintenance app.")
+                    NSWorkspace.shared.open(candidate.bundle)
                 }
             }
         }
@@ -175,59 +329,46 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     }
 
     private func review(_ heading: String, _ text: String) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = heading
-        alert.informativeText = text
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Approve once")
-        // No default destructive action. The review is this exact local UI.
-        return alert.runModal() == .alertSecondButtonReturn
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 780, height: 560),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        panel.title = heading
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 68, width: 748, height: 476))
+        scroll.hasVerticalScroller = true
+        let view = NSTextView(frame: scroll.bounds)
+        view.isEditable = false
+        view.isSelectable = true
+        view.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        view.string = text
+        scroll.documentView = view
+        let decision = ReviewDecision()
+        let cancel = NSButton(title: "Cancel", target: decision, action: #selector(ReviewDecision.cancel(_:)))
+        cancel.frame = NSRect(x: 460, y: 16, width: 130, height: 36)
+        cancel.keyEquivalent = "\u{1b}"
+        let allow = ClickOnlyApprovalButton(frame: NSRect(x: 600, y: 16, width: 164, height: 36))
+        allow.title = "Approve once"
+        allow.bezelStyle = .rounded
+        allow.target = decision
+        allow.action = #selector(ReviewDecision.approve(_:))
+        allow.keyEquivalent = ""
+        panel.contentView?.addSubview(scroll)
+        panel.contentView?.addSubview(cancel)
+        panel.contentView?.addSubview(allow)
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.runModal(for: panel)
+        panel.orderOut(nil)
+        return decision.approved
     }
 
     @objc private func choosePlan() {
-        guard let url = chooseFile(directory: false) else { return }
-        guard url.pathExtension == "json", let data = try? Data(contentsOf: url),
-              data.count < 64_000,
-              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              value["keeper_label"] as? String == "net.laurenzo.local-executor-bridge",
-              let release = value["release_commit"] as? String, release.count == 40 else {
-            append("HOLD: invalid or oversized upgrade plan.")
+        guard release.reverified(), let data = release.planBytes(),
+              let rendered = String(data: data, encoding: .utf8) else {
+            append("HOLD: exact private staged plan unavailable.")
             return
         }
-        let rendered = String(data: data, encoding: .utf8) ?? ""
-        append("PLAN REVIEW: " + url.path + "\n" + rendered)
         if review("Select this exact operator plan?", rendered) {
-            // Capture the exact reviewed bytes outside any agent-writable Git
-            // root. Re-reading a mutable source plan at migration time would
-            // otherwise create a plan-substitution race after human review.
-            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            let vault = URL(fileURLWithPath: NSHomeDirectory())
-                .appendingPathComponent("Library/Application Support/llm-git-bridge/operator-plans",
-                                        isDirectory: true)
-            do {
-                try FileManager.default.createDirectory(at: vault,
-                    withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                guard vault.resolvingSymlinksInPath() == vault.standardizedFileURL else {
-                    append("HOLD: operator plan vault contains a symlink.")
-                    return
-                }
-                let pinned = vault.appendingPathComponent(digest + ".json")
-                if FileManager.default.fileExists(atPath: pinned.path) {
-                    guard try Data(contentsOf: pinned) == data else {
-                        append("HOLD: prior operator plan snapshot has changed.")
-                        return
-                    }
-                } else {
-                    try data.write(to: pinned, options: .atomic)
-                    try FileManager.default.setAttributes([.posixPermissions: 0o600],
-                                                           ofItemAtPath: pinned.path)
-                }
-                currentPlan = pinned
-                append("Reviewed plan copied into private operator vault: " + digest)
-            } catch {
-                append("HOLD: unable to preserve exact reviewed plan: " + error.localizedDescription)
-            }
+            currentPlan = release.plan
+            append("Selected exact release plan: " + release.plan.path)
         }
     }
 
@@ -245,8 +386,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                 return
             }
             let plan = selectedPlan.path
-            guard let data = try? Data(contentsOf: selectedPlan),
-                  data.count < 64_000,
+            guard selectedPlan == self.release.plan, let data = self.release.planBytes(),
                   let exactPlan = String(data: data, encoding: .utf8) else {
                 self.append("HOLD: reviewed plan is no longer readable.")
                 return
@@ -255,7 +395,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             self.append("Selected operator plan: " + plan)
             if self.review("Execute high-impact operator action?",
                            "Exact operator plan:\n" + exactPlan +
-                           "\nCensus fingerprint: " + fingerprint +
+                           "\nExact census:\n" + text + "\nCensus fingerprint: " + fingerprint +
                            "\nThe existing controller will independently recheck all state.") {
                 self.process(trustedStage, ["migrate-reviewed", "--expected", commit,
                     "--plan", plan, "--plan-sha256", digest, "--fingerprint", fingerprint])
@@ -264,53 +404,20 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     }
 
     private func selectedReleaseCommit() -> String? {
-        guard let plan = currentPlan, let data = try? Data(contentsOf: plan),
-              data.count < 64_000,
-              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              value["keeper_label"] as? String == "net.laurenzo.local-executor-bridge",
-              let commit = value["release_commit"] as? String,
-              commit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil else {
-            return nil
-        }
-        return commit
+        guard currentPlan == release.plan, release.reverified(), release.planBytes() != nil else { return nil }
+        return release.commit
     }
 
     private func verifiedReleaseArtifact(_ relative: String, _ digestKey: String,
                                          expectedCommit: String) -> String? {
-        guard let selected = currentPlan, let planData = try? Data(contentsOf: selected),
-              planData.count < 64_000,
-              let plan = try? JSONSerialization.jsonObject(with: planData) as? [String: Any],
-              let commit = plan["release_commit"] as? String,
-              commit == expectedCommit,
-              commit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
-              let directory = plan["release_dir"] as? String else { return nil }
-        let expectedDirectory = URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent(".local/share/local-executor-bridge-releases/" + commit,
-                                    isDirectory: true)
-        let base = URL(fileURLWithPath: directory, isDirectory: true)
-        guard base.standardizedFileURL == expectedDirectory.standardizedFileURL,
-              base.resolvingSymlinksInPath() == base.standardizedFileURL else {
-            return nil
-        }
-        let manifestURL = base.appendingPathComponent("install-manifest.json")
-        guard manifestURL.resolvingSymlinksInPath() == manifestURL.standardizedFileURL,
-              let manifestData = try? Data(contentsOf: manifestURL), manifestData.count < 64_000,
-              let manifest = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
-              manifest["source_commit"] as? String == commit,
-              let digest = manifest[digestKey] as? String,
-              digest.count == 64 else { return nil }
-        let file = base.appendingPathComponent(relative)
-        guard file.resolvingSymlinksInPath() == file.standardizedFileURL,
-              let data = try? Data(contentsOf: file), data.count < 2_000_000 else {
-            return nil
-        }
-        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        return actual == digest ? file.path : nil
+        guard expectedCommit == release.commit, release.reverified(),
+              ReleaseIdentity.artifacts[relative] == digestKey else { return nil }
+        return release.base.appendingPathComponent(relative).path
     }
 
     @objc private func qualifyRelease() {
         guard let plan = currentPlan, let commit = selectedReleaseCommit(),
-              let data = try? Data(contentsOf: plan), data.count < 64_000,
+              let data = release.planBytes(),
               let exactPlan = String(data: data, encoding: .utf8),
               let trustedStage = verifiedReleaseArtifact(
                 "operator_stage.py", "operator_stage_sha256", expectedCommit: commit) else {
@@ -351,15 +458,11 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func verify() {
-        guard let plan = currentPlan, let commit = selectedReleaseCommit() else {
-            append("No reviewed plan selected."); return
-        }
-        guard let trustedController = verifiedReleaseArtifact(
-                "v6_consolidate.py", "v6_consolidate_sha256", expectedCommit: commit) else {
-            append("HOLD: no manifest-verified release controller.")
-            return
-        }
-        process(trustedController, ["verify", "--plan", plan.path])
+        guard let plan = currentPlan, let commit = selectedReleaseCommit(),
+              let data = release.planBytes() else { append("No reviewed plan selected."); return }
+        let digest = ReleaseIdentity.sha(data)
+        process(stageScript, ["verify-reviewed", "--expected", commit,
+                              "--plan", plan.path, "--plan-sha256", digest])
     }
 
     @objc private func rollback() {
@@ -395,6 +498,50 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     }
 }
 
+private final class ClickOnlyApprovalButton: NSButton {
+    fileprivate var trackingClick = false
+    override var acceptsFirstResponder: Bool { false }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool { false }
+    override func mouseDown(with event: NSEvent) {
+        guard event.type == .leftMouseDown else { return }
+        trackingClick = true
+        defer { trackingClick = false }
+        super.mouseDown(with: event)
+    }
+}
+private final class ReviewDecision: NSObject {
+    var approved = false
+    @objc func approve(_ sender: ClickOnlyApprovalButton) {
+        guard sender.trackingClick else { return }
+        approved = true
+        NSApp.stopModal()
+    }
+    @objc func cancel(_ sender: NSButton) { NSApp.stopModal() }
+}
+private final class BoundedCapture {
+    private let lock = NSLock()
+    private let eof = DispatchSemaphore(value: 0)
+    private var bytes = Data()
+    private var overflow = false
+    func consume(_ handle: FileHandle) {
+        let next = handle.availableData
+        lock.lock()
+        defer { lock.unlock() }
+        if next.isEmpty {
+            eof.signal()
+            return
+        }
+        let remaining = max(0, 2_000_000 - bytes.count)
+        bytes.append(next.prefix(remaining))
+        if next.count > remaining { overflow = true }
+    }
+    func finish() -> (String, Bool) {
+        let complete = eof.wait(timeout: .now() + 3) == .success
+        lock.lock()
+        defer { lock.unlock() }
+        return (String(decoding: bytes, as: UTF8.self), complete && !overflow)
+    }
+}
 let app = NSApplication.shared
 let delegate = MaintenanceController()
 app.delegate = delegate

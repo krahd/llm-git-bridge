@@ -185,6 +185,11 @@ class OperatorStageTests(unittest.TestCase):
         self.assertIn("qualify-reviewed", swift)
         self.assertIn("require_qualification", (ROOT / "operator_stage.py").read_text("utf-8"))
         self.assertIn("verifiedReleaseArtifact", swift)
+        self.assertIn("ReleaseIdentity.verify", swift)
+        self.assertIn("sender.trackingClick", swift)
+        self.assertIn("BoundedCapture", swift)
+        self.assertIn('"verify-reviewed"', swift)
+        self.assertNotIn("readDataToEndOfFile()", swift)
         self.assertIn("v6_consolidate_sha256", swift)
         self.assertIn("operator_stage_sha256", swift)
         self.assertIn("Select this exact operator plan", swift)
@@ -242,6 +247,8 @@ class OperatorQualificationTests(unittest.TestCase):
         manifest = {k: "b" * 64 for k in ("conversation_workflows_sha256",
                     "v6_consolidate_sha256", "operator_stage_sha256",
                     "maintenance_app_info_sha256", "maintenance_app_executable_sha256")}
+        manifest.update(maintenance_python_path=str(Path(sys.executable).resolve()),
+                        maintenance_python_sha256="e" * 64)
         release = {"manifest": manifest, "manifest_sha256": "d" * 64}
         with patch.object(stage.v6, "verify_release", return_value=release), \
              patch.object(stage.v6, "sha256_file", return_value="e" * 64), \

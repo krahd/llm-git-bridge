@@ -372,6 +372,9 @@ def qualification_identity(home: Path, cfg: dict, plan: dict) -> dict:
     python = Path(sys.executable).resolve(strict=True)
     need(python.is_file() and not python.is_relative_to(root),
          "qualifying interpreter is missing or inside the agent root")
+    need(manifest.get("maintenance_python_path") == str(python) and
+         manifest.get("maintenance_python_sha256") == v6.sha256_file(python),
+         "staged maintenance interpreter identity differs")
     version = run(["/usr/bin/sw_vers", "-productVersion"])
     build = run(["/usr/bin/sw_vers", "-buildVersion"])
     need(bool(version and build), "macOS version/build identity unavailable")
@@ -472,7 +475,7 @@ def qualify_reviewed(home: Path, cfg: dict, plan: dict) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed"])
+    parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
@@ -486,6 +489,13 @@ def main(argv: list[str] | None = None) -> int:
     v6.verify_operator_context(v6.Host())
     home = Path.home().resolve()
     cfg_path, cfg = read_current_config(home)
+    if args.command == "verify-reviewed":
+        need(bool(args.expected) and args.plan is not None and bool(args.plan_sha256),
+             "exact reviewed installed release is required")
+        plan = reviewed_migration_plan(home, cfg, args.expected, args.plan, args.plan_sha256)
+        result = v6.verify_single_owner(plan, home, v6.Host())
+        print(json.dumps(result, sort_keys=True))
+        return 0
     commit = canonical_sha()
     plan = plan_for(home, cfg, commit)
     if args.command == "preview":
