@@ -59,6 +59,14 @@ class RetirementConsoleTests(unittest.TestCase):
             with self.assertRaises(console.v6.Hold):
                 console.choose(report,io.StringIO(),io.StringIO(value+"\n"))
 
+    def test_candidate_path_cannot_inject_terminal_control_sequences(self):
+        report={"candidates":[{"job_id":"test","repo":"/tmp/\x1b[2J",
+            "integrated_at":"2000-01-01T00:00:00Z"}],"invalid":0,"truncated":False}
+        output=io.StringIO()
+        console.choose(report,output,io.StringIO("\n"))
+        self.assertNotIn("\x1b",output.getvalue())
+        self.assertIn("\\u001b",output.getvalue())
+
     def test_selection_handoff_has_no_prefilled_consent_or_legacy(self):
         selected=console.candidates(self.home,self.root,self.state)["candidates"][0]
         with patch.object(console.w,"gc_jobs",return_value=[]) as gc:

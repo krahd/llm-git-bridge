@@ -261,12 +261,45 @@ class RetireTests(unittest.TestCase):
         self.assertTrue(self.receipt.exists())
 
     def test_malformed_exact_job_never_opens_a_lock_or_reads_metadata(self):
-        with patch.object(w, "_lock") as lock, patch.object(w, "load_job") as load:
+        with patch.object(ret, "_retirement_job_lock") as lock, patch.object(ret, "_load_exact_job") as load:
             for bad in ("../other", "a/b", "/tmp/file", "", "." * 129):
                 with self.assertRaisesRegex(w.WorkspaceError, "exact safe"):
                     self.gc(job=bad, confirm_job=bad)
             lock.assert_not_called()
             load.assert_not_called()
+        self.assertTrue(self.wt.exists())
+
+    def test_symlinked_job_lock_and_metadata_refused_without_touching_target(self):
+        lock = self.state / "workspaces/locks" / ("job-" + self.job["job_id"] + ".lock")
+        protected = self.root / "protected"
+        protected.write_text("preserve")
+        lock.unlink(missing_ok=True)
+        lock.symlink_to(protected)
+        with patch.object(ret,"_require_operator"), patch.object(ret,"_check_handles"):
+            with self.assertRaisesRegex(w.WorkspaceError, "cannot acquire exact"):
+                self.gc()
+        self.assertEqual(protected.read_text(),"preserve")
+        lock.unlink()
+        path = w.job_path(self.state,self.job["job_id"])
+        original = path.read_bytes()
+        path.unlink()
+        target = self.root / "original-job.json"
+        target.write_bytes(original)
+        path.symlink_to(target)
+        with patch.object(ret,"_require_operator"), patch.object(ret,"_check_handles"):
+            with self.assertRaisesRegex(w.WorkspaceError, "retirement inspection failed"):
+                self.gc()
+        self.assertEqual(target.read_bytes(),original)
+        self.assertTrue(self.wt.exists())
+
+    def test_linked_receipt_is_not_preservation_evidence(self):
+        original = self.receipt.read_bytes()
+        target = self.root / "other-receipt"
+        os.link(self.receipt,target)
+        with patch.object(ret,"_require_operator"), patch.object(ret,"_check_handles"):
+            with self.assertRaisesRegex(w.WorkspaceError,"unsafe retirement metadata"):
+                self.gc()
+        self.assertEqual(target.read_bytes(),original)
         self.assertTrue(self.wt.exists())
 
     def test_failed_launchctl_query_is_not_evidence_of_unloaded_service(self):

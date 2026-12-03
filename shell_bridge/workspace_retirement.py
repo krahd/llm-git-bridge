@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import calendar
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -31,6 +32,68 @@ DEFAULT_RETENTION_DAYS = 14
 def _need(w, ok: bool, reason: str) -> None:
     if not ok:
         raise w.WorkspaceError(reason)
+
+
+def _state_directory(w, state: Path, directory: Path) -> None:
+    _need(w, state.is_absolute() and directory.is_relative_to(state) and
+          directory.resolve() == directory, "retirement state directory is redirected")
+    for node in (directory, *directory.parents):
+        info = node.lstat()
+        _need(w, stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+              and not info.st_mode & 0o022, "retirement state directory is not securely owned")
+        if node == state:
+            return
+    raise w.WorkspaceError("retirement state directory escaped its root")
+
+
+def _state_json(w, state: Path, path: Path) -> dict:
+    _state_directory(w, state, path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        _need(w, stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+              and info.st_nlink == 1 and not info.st_mode & 0o022 and
+              info.st_size < 1 << 18, "unsafe retirement metadata file")
+        raw = source.read(1 << 18)
+    _need(w, len(raw) < 1 << 18 and len(raw) == info.st_size,
+          "retirement metadata changed or exceeded size bound")
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            _need(w, key not in result, "duplicate retirement metadata key")
+            result[key] = value
+        return result
+    value = json.loads(raw, object_pairs_hook=unique)
+    _need(w, isinstance(value, dict), "retirement metadata is not an object")
+    return value
+
+
+def _load_exact_job(w, state: Path, jid: str) -> dict:
+    _need(w, isinstance(jid, str) and JOB_ID.fullmatch(jid) is not None, "unsafe exact job ID")
+    value = _state_json(w, state, w.job_path(state, jid))
+    _need(w, value.get("job_id") == jid, "retirement job metadata identity mismatch")
+    return value
+
+
+def _retirement_job_lock(w, state: Path, jid: str):
+    _need(w, isinstance(jid, str) and JOB_ID.fullmatch(jid) is not None, "unsafe exact job ID")
+    directory = state / "workspaces/locks"
+    _state_directory(w, state, directory)
+    fd = os.open(directory / f"job-{jid}.lock",
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        _need(w, stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+              and info.st_nlink == 1 and not info.st_mode & 0o022,
+              "unsafe retirement job lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise w.WorkspaceError("exact retirement job is busy") from exc
+        return os.fdopen(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _bytes(argv: list[str], *, input_data: bytes | None = None, timeout: int = 180) -> bytes:
@@ -181,7 +244,7 @@ def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
           "retention below 14 days is prohibited")
     _need(w, isinstance(job_id, str) and JOB_ID.fullmatch(job_id) is not None,
           "exact job ID required")
-    job = w.load_job(state, job_id)
+    job = _load_exact_job(w, state, job_id)
     repo = w.repo_root(Path(repo_arg))
     _need(w, Path(job.get("repo", "")).resolve() == repo, "repository identity mismatch")
     _need(w, job.get("job_id") == job_id and job.get("state") == "integrated",
@@ -222,7 +285,7 @@ def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
     _need(w, not receipt.is_symlink(), "symlinked integration receipt")
     if receipt.is_file():
         try:
-            value = json.loads(receipt.read_text("utf-8"))
+            value = _state_json(w, state, receipt)
         except (OSError, ValueError, TypeError) as exc:
             raise w.WorkspaceError("invalid immutable integration receipt") from exc
         _need(w, value.get("schema") == 1 and value.get("kind") == "workspace_integration_receipt" and
@@ -268,7 +331,7 @@ def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool) -> 
         _need(w, len(rev) == len(sha) == 1 and HASH.fullmatch(rev[0]) and
               re.fullmatch(r"[0-9a-f]{64}", sha[0]) and receipt_file.is_file(),
               "modern integration unexpectedly missing or invalid receipt")
-        receipt = json.loads(receipt_file.read_text("utf-8"))
+        receipt = _state_json(w, state, receipt_file)
         _need(w, receipt.get("policy_revision") == rev[0] and
               receipt.get("policy_sha256") == sha[0] and
               receipt.get("candidate_tree") == w.git(repo, "rev-parse", integ + "^{tree}").stdout.strip() and
@@ -307,8 +370,8 @@ def _require_operator(w) -> None:
 
 def _check_quiescent_state(w, state: Path) -> None:
     import v6_consolidate as v6
-    _need(w, state.is_dir() and not state.is_symlink() and state.resolve() == state,
-          "production journal is missing or redirected")
+    _state_directory(w, state, state)
+    _need(w, not state.stat().st_mode & 0o077, "production journal is not private")
     try:
         journal = v6.journal_activity(state)
         approvals = v6.approval_activity(state, time.time())
@@ -384,7 +447,7 @@ def _reconcile_removal_intent(w, args, state: Path) -> dict | None:
     This cannot begin a deletion; a missing directory with no durable intent
     remains an unresolved preservation incident rather than a success.
     """
-    job = w.load_job(state, args.job)
+    job = _load_exact_job(w, state, args.job)
     intent = job.get("retirement_intent")
     if not intent or job.get("worktree_released_at"):
         return None
@@ -427,7 +490,7 @@ def _reconcile_removal_intent(w, args, state: Path) -> dict | None:
 
 def _restore_interrupted_lock(w, args, state: Path) -> None:
     """Re-lock an exact worktree left unlocked by process termination."""
-    job = w.load_job(state, args.job)
+    job = _load_exact_job(w, state, args.job)
     intent = job.get("retirement_intent")
     if not intent or job.get("worktree_released_at"):
         return
@@ -536,12 +599,15 @@ def gc_jobs(args, w):
     _require_operator(w)
     state = w.state_root(args.state_dir)
     with _operator_mutation(w, state):
-        lock = w._lock(state / "workspaces" / "locks" / f"job-{args.job}.lock", nonblocking=True)
+        try:
+            lock = _retirement_job_lock(w, state, args.job)
+        except (OSError, ValueError) as exc:
+            raise w.WorkspaceError("cannot acquire exact retirement job lock safely") from exc
         try:
             if interactive:
                 # Interrupted deletion has a different recovery workflow.
                 # Do not reinterpret a new UI confirmation as recovery approval.
-                _need(w, not w.load_job(state, args.job).get("retirement_intent"),
+                _need(w, not _load_exact_job(w, state, args.job).get("retirement_intent"),
                       "interrupted retirement requires independent operator reconciliation")
             recovered = _reconcile_removal_intent(w, args, state)
             if recovered is not None:

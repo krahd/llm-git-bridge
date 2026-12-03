@@ -120,7 +120,9 @@ def candidates(home: Path, root: Path, state: Path, *, now: float | None = None)
 def choose(report: dict, output, input_) -> dict | None:
     output.write("Exact-job age candidates (NOT permission to delete):\n")
     for number, row in enumerate(report["candidates"], 1):
-        output.write(f"{number}: {row['job_id']} | {row['repo']} | {row['integrated_at']}\n")
+        # Render paths as escaped data, never terminal-control sequences.
+        safe_repo = json.dumps(row["repo"], ensure_ascii=True)
+        output.write(f"{number}: {row['job_id']} | {safe_repo} | {row['integrated_at']}\n")
     if report["truncated"]:
         output.write("Only the first 100 age candidates are shown.\n")
     if report["invalid"]:
