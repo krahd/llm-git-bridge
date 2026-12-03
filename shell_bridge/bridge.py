@@ -2289,6 +2289,21 @@ def installed_build_identity() -> dict:
         for key, path in expected.items():
             if not path.is_file() or manifest.get(key) != hashlib.sha256(path.read_bytes()).hexdigest():
                 valid = False
+        # Newer releases also pin independent operator UI assets. Older
+        # manifests remain readable; newly declared entries must match.
+        optional = {
+            "conversation_workflows_sha256": install / "conversation_workflows.py",
+            "v6_consolidate_sha256": install / "v6_consolidate.py",
+            "maintenance_app_info_sha256":
+                install / "Local Executor Maintenance.app/Contents/Info.plist",
+            "maintenance_app_executable_sha256":
+                install / "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance",
+        }
+        for key, path in optional.items():
+            if key in manifest and (
+                    not path.is_file() or
+                    manifest[key] != hashlib.sha256(path.read_bytes()).hexdigest()):
+                valid = False
         return {"build_source_commit": source if isinstance(source, str) else None,
                 "build_manifest_sha256": hashlib.sha256(raw).hexdigest(),
                 "build_code_integrity": "matches_manifest" if valid else "mismatch"}
