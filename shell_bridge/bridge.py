@@ -481,6 +481,32 @@ def _trusted_workspace_coordinator(command: str, allowed_root: Path, state_dir: 
             return False
     return True
 
+CONVERSATION_PREAPPROVED_ACTIONS = frozenset({
+    "bridge-health", "bridge-disk", "bridge-worktrees", "bridge-static"
+})
+
+
+def conversation_inspection_preapproved(request: dict, cfg: dict, plan: dict) -> bool:
+    """Exact read-only operator-installed actions; never a general approval bypass.
+
+    resolve_write_plan already verified the installed executable and its
+    operator-pinned digest. This additionally binds preapproval to the exact
+    local policy opt-in, action name and trusted operation identity.
+    Executing repository tests is *never* silently preapproved.
+    """
+    operation = request.get("trusted_operation")
+    return (
+        cfg.get("preapproved_conversation_inspection") is True
+        and isinstance(operation, dict)
+        and operation.get("name") == "conversation-workflows"
+        and operation.get("action") in CONVERSATION_PREAPPROVED_ACTIONS
+        and plan.get("effective") == "trusted_operation"
+        and plan.get("trusted_operation_name") == "conversation-workflows"
+        and plan.get("trusted_operation_action") == operation.get("action")
+        and bool(plan.get("trusted_operation_sha256"))
+    )
+
+
 def resolve_write_plan(request: dict, cfg: dict) -> dict:
     allowed_root = Path(cfg["allowed_root"]).expanduser().resolve()
     state_dir = Path(cfg["state_dir"]).expanduser().resolve()
@@ -1479,6 +1505,13 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
             "required": False, "category": "pinned_ssh_readonly",
             "mode": "operator_installed_capability", "approved": True,
             "message": "fixed read-only action preapproved at installation",
+        }
+    if conversation_inspection_preapproved(v, cfg, write_plan):
+        category = None
+        confirmation = {
+            "required": False, "category": "conversation_readonly_inspection",
+            "mode": "operator_installed_capability", "approved": True,
+            "message": "exact non-mutating action preapproved by local operator",
         }
     if category is not None:
         confirmation = request_operator_confirmation(
