@@ -474,7 +474,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             return
         }
         process(workspace, ["--state-dir", state, "lifecycle", "--repo", url,
-                             "--candidates", "--candidate-limit", "30"])
+                             "--candidates", "--candidate-limit", "100"])
         append("This is read-only age triage. The operator-only GC gate is unchanged.")
     }
 }
