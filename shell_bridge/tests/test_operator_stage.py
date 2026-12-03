@@ -61,6 +61,31 @@ class OperatorStageTests(unittest.TestCase):
                 with self.assertRaisesRegex(stage.v6.Hold, "already staged"):
                     stage.stage(home, home / "config.json", cfg, source, "c" * 40)
 
+    def test_sync_preview_parses_live_remote_sha_and_never_changes_checkout(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            repo = root / "projects/llm-git-bridge"
+            repo.mkdir(parents=True)
+            source_commit = "a" * 40
+            remote_commit = "b" * 40
+            def fake_run(argv, **kwargs):
+                if argv[:2] == ["/usr/bin/git", "ls-remote"]:
+                    return remote_commit + "\\trefs/heads/main"
+                if argv[-3:] == ["remote", "get-url", "origin"]:
+                    return "https://github.com/krahd/llm-git-bridge.git"
+                if argv[-2:] == ["branch", "--show-current"]:
+                    return "main"
+                if argv[-3:] == ["status", "--porcelain", "--untracked-files=no"]:
+                    return ""
+                if argv[-2:] == ["rev-parse", "HEAD"]:
+                    return source_commit
+                raise AssertionError("unexpected command " + repr(argv))
+            with patch.object(stage, "run", side_effect=fake_run):
+                result = stage.source_sync_preview({"allowed_root": str(root)})
+            self.assertEqual(result["local_commit"], source_commit)
+            self.assertEqual(result["canonical_commit"], remote_commit)
+            self.assertTrue(result["update_required"])
+
     def test_source_identity_is_pinned_to_live_canonical_main(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
