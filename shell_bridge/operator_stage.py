@@ -169,9 +169,11 @@ def stage(home: Path, cfg_path: Path, cfg: dict, source: Path,
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     pstat = parent.lstat()
     need(not parent.is_symlink() and parent.resolve() == parent and
-         pstat.st_uid == os.getuid() and stat.S_ISDIR(pstat.st_mode) and
-         not (pstat.st_mode & 0o077),
-         "operator staging parent must be private, owned and not redirected")
+         pstat.st_uid == os.getuid() and stat.S_ISDIR(pstat.st_mode),
+         "operator staging parent must be owned and not redirected")
+    if pstat.st_mode & 0o077:
+        parent.chmod(0o700)  # Approved local stage tightens an existing owner directory.
+    need(not (parent.stat().st_mode & 0o077), "operator staging parent remains accessible to others")
     with tempfile.TemporaryDirectory(prefix="operator-stage-", dir=parent) as temp:
         immutable = Path(temp) / "source"
         env = {"PATH": PATH, "HOME": str(home), "GIT_LFS_SKIP_SMUDGE": "1",
@@ -203,9 +205,12 @@ def stage(home: Path, cfg_path: Path, cfg: dict, source: Path,
     vault.mkdir(parents=True, exist_ok=True, mode=0o700)
     vstat = vault.lstat()
     need(not vault.is_symlink() and vault.resolve() == vault and
-         vstat.st_uid == os.getuid() and stat.S_ISDIR(vstat.st_mode) and
-         not (vstat.st_mode & 0o077),
-         "operator plan directory is not private or is redirected")
+         vstat.st_uid == os.getuid() and stat.S_ISDIR(vstat.st_mode),
+         "operator plan directory is not owned or is redirected")
+    if vstat.st_mode & 0o077:
+        vault.chmod(0o700)
+    need(not (vault.stat().st_mode & 0o077),
+         "operator plan directory remains accessible to others")
     path = vault / (commit + ".json")
     payload = (json.dumps(plan, sort_keys=True, indent=2) + "\n").encode()
     if path.exists():
