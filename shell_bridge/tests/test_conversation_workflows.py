@@ -136,6 +136,16 @@ time.sleep(2)
                             break
                         time.sleep(.2)
 
+    def test_darwin_empty_group_eperm_requires_residual_check_and_reap(self):
+        from unittest.mock import Mock
+        proc = Mock()
+        with patch.object(flow.os, "killpg", side_effect=PermissionError), \
+             patch.object(flow, "process_snapshot", return_value={}), \
+             patch.object(flow.time, "sleep"):
+            flow._stop_supervisor(proc, 123, True)
+        proc.wait.assert_called_once_with(timeout=3)
+        proc.kill.assert_not_called()
+
     def test_sandbox_is_not_a_host_wide_shell(self):
         with tempfile.TemporaryDirectory() as d:
             base = Path(d).resolve()

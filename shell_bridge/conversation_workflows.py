@@ -222,22 +222,35 @@ def _drain_bridge_group() -> None:
 
 
 def _stop_supervisor(proc: subprocess.Popen, group: int, own_group: bool) -> None:
-    if own_group:
-        # The group leader is our unreaped child: its PID cannot be reused.
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(group, sig)
-            except ProcessLookupError:
-                pass
-            if sig == signal.SIGTERM:
-                time.sleep(0.5)
-        deadline = time.monotonic() + 2
-        while current_group_members(process_snapshot(), group, set()):
-            require(time.monotonic() < deadline, "supervised group still has live processes")
-            time.sleep(0.1)
-    else:
-        _drain_bridge_group()
-    proc.wait(timeout=3)
+    try:
+        if own_group:
+            # The group leader is our unreaped child: its PID cannot be reused.
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(group, sig)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    # Darwin can return EPERM after TERM has already emptied
+                    # the group. Do not equate EPERM with successful cleanup:
+                    # enumerate and recheck any surviving exact-group member.
+                    _signal_group_members(group, set(), sig)
+                if sig == signal.SIGTERM:
+                    time.sleep(0.5)
+            deadline = time.monotonic() + 2
+            while current_group_members(process_snapshot(), group, set()):
+                require(time.monotonic() < deadline, "supervised group still has live processes")
+                time.sleep(0.1)
+        else:
+            _drain_bridge_group()
+    finally:
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            # The direct child is still ours. Do not signal another group.
+            proc.kill()
+            proc.wait(timeout=3)
+            raise Refused("supervisor did not exit after group cleanup")
 
 
 def run_bounded(argv: list[str], cwd: Path, env: dict[str, str],
