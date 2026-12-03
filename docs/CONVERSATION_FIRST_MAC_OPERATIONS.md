@@ -83,9 +83,9 @@ From a locally launched copy of the app, the operator may:
    local macOS version; `migrate` refuses any unqualified commit;
 6. obtain a fresh census fingerprint, inspect the exact plan, and locally
    approve guarded `migrate`;
-6. independently `verify` the installed single owner; or select a run
+7. independently `verify` the installed single owner; or select a run
    directory for explicit `rollback`;
-7. inspect bounded worktree **age candidates**, which never authorises deletion.
+8. inspect bounded worktree **age candidates**, which never authorises deletion.
 
 The staging helper `operator_stage.py` checks canonical GitHub `main`,
 the local clean revision and the installed production identity, then creates
