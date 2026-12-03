@@ -80,7 +80,8 @@ From a locally launched copy of the app, the operator may:
 5. obtain a fresh census fingerprint, inspect the exact plan, and locally
    approve guarded `migrate`;
 6. independently `verify` the installed single owner; or select a run
-   directory for explicit `rollback`;
+   directory for verified pre-bootstrap recovery review; the controller refuses
+   unsealed, changed, partial, post-bootstrap or previously attempted rollback;
 7. inspect bounded worktree **age candidates**, which never authorises deletion.
 
 The staging helper `operator_stage.py` reads the actual loaded keeper's private config and PID-bound manifest health, fetches the reviewed public canonical GitHub revision in a private snapshot, and stages only `--upgrade-stage-only`. It verifies that the loaded keeper and configuration remain unchanged and checks the staged manifest and interpreter. The full direct Mac suites run only in the independent, locally approved app on isolated canonical snapshots, not as mailbox test requests. Incomplete or reused staging paths require reconciliation.

@@ -10,8 +10,11 @@ request through any bridge mailbox. Subcommands:
                          stop and retire every bridge claimant, install the
                          staged, manifest-verified release as the one
                          production LaunchAgent and verify exclusive ownership.
-  rollback --run DIR     reverse the recorded filesystem actions of a run whose
-                         new owner never admitted a request (operator decision).
+  rollback-preview --run DIR
+                         verify a sealed, pre-bootstrap recovery and display
+                         exact actions and a review fingerprint.
+  rollback --run DIR --fingerprint F
+                         reverse only that verified, reviewed preparation.
 
 The migration never deletes journals, approvals, configs, binaries or Git
 state: registrations and superseded install directories are archived under
@@ -21,6 +24,8 @@ quarantine ledger; they are terminal and are never replayed.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import datetime as dt
 import hashlib
 import json
@@ -343,7 +348,7 @@ def census(home: Path, host: Host, *, queues: bool = True) -> dict:
     states = {}
     mailboxes = {}
     for reg in registrations:
-        cfg = reg["config"]
+        cfg = reg.get("config", {})
         state = cfg.get("state_dir")
         if isinstance(state, str) and state not in states:
             sp = Path(state).expanduser()
@@ -457,12 +462,17 @@ class RunLog:
 
     @staticmethod
     def _append(path: Path, record: dict) -> None:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.write(fd, (json.dumps(record, sort_keys=True, default=str) + "\n").encode())
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW |
+                     os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "ab") as out:
+            meta = os.fstat(out.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+                    or meta.st_mode & 0o077 or meta.st_nlink != 1):
+                raise Hold("unsafe operator action log")
+            out.write((json.dumps(record, sort_keys=True, default=str) + "\n").encode())
+            out.flush()
+            os.fsync(out.fileno())
+        _fsync_dir(path.parent)
 
     def event(self, name: str, **data) -> None:
         self._append(self.path, {"at": time.time(), "event": name, **data})
@@ -503,7 +513,9 @@ def rename_aside(source: Path, target: Path, log: RunLog) -> None:
     if target.exists() or target.is_symlink():
         raise Hold(f"rename target exists: {target}")
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    log.action("rename", source=str(source), target=str(target))
+    meta = source.lstat()
+    log.action("rename", source=str(source), target=str(target),
+               device=meta.st_dev, inode=meta.st_ino, mode=stat.S_IFMT(meta.st_mode))
     os.rename(source, target)
     _fsync_dir(source.parent)
     _fsync_dir(target.parent)
@@ -584,6 +596,17 @@ def require_qualified_release(plan: dict, release: dict, identity: dict) -> None
 
 def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
             qualified_identity: dict | None = None) -> dict:
+    home = home.resolve()
+    verify_operator_context(host)
+    _canonical_recovery_plan(home, plan)
+    _require_independent_vault(home, verify_release(plan))
+    with operator_mutation_guard(home):
+        return _migrate_locked(plan, fingerprint, home, host,
+                               qualified_identity=qualified_identity)
+
+
+def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
+                    qualified_identity: dict | None = None) -> dict:
     keeper = plan["keeper_label"]
     if not LABEL_RE.fullmatch(keeper):
         raise Hold("keeper label is not a bridge label")
@@ -595,12 +618,26 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
     if qualified_identity is not None:
         release = verify_release(plan)
         require_qualified_release(plan, release, qualified_identity)
+    _require_independent_vault(home, release)
+    canonical = Path(plan["canonical_install_link"])
+    if canonical.is_symlink():
+        target = Path(os.readlink(canonical))
+        if (target.parent != Path(plan["release_dir"]).parent
+                or not re.fullmatch(r"[a-f0-9]{40}", target.name)
+                or not target.is_dir()):
+            raise Hold("original canonical symlink is not a preserved versioned release")
+    for reg in report["registrations"]:
+        if (Path(reg["file"]).parent != home / "Library/LaunchAgents"
+                or not LABEL_RE.fullmatch(reg.get("label") or "")
+                or not re.fullmatch(r"[0-9a-f]{64}", reg.get("plist_sha256", ""))):
+            raise Hold("unknown registration; reconcile before stopping any owner")
     run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = home / "Library" / "Application Support" / "llm-git-bridge" / "consolidation" / run_id
-    run_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    run_dir = recovery_vault(home, create=True) / run_id
+    run_dir.mkdir(mode=0o700, exist_ok=False)
+    _fsync_dir(run_dir.parent)
     log = RunLog(run_dir)
-    (run_dir / "plan.json").write_text(json.dumps(plan, indent=2, sort_keys=True))
-    (run_dir / "census-before.json").write_text(json.dumps(report, indent=2, sort_keys=True, default=str))
+    write_recovery_record(run_dir / "plan.json", plan)
+    write_recovery_record(run_dir / "census-before.json", report)
     log.event("begin", run_dir=str(run_dir), fingerprint=fingerprint, keeper=keeper,
               release_commit=plan["release_commit"])
     # Preserve every registration and configuration byte-for-byte first.
@@ -608,7 +645,10 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
     copies.mkdir(mode=0o700)
     for i, reg in enumerate(report["registrations"]):
         dest = copies / f"{i:02d}-{Path(reg['file']).name}"
-        dest.write_bytes(Path(reg["file"]).read_bytes())
+        raw = _owned_regular(Path(reg["file"]), 1 << 16)
+        if sha256(raw) != reg["plist_sha256"]:
+            raise Hold("registration changed since census before archival")
+        dest.write_bytes(raw)
         if reg.get("config_path") and Path(reg["config_path"]).is_file():
             (copies / f"{i:02d}-config.json").write_bytes(Path(reg["config_path"]).read_bytes())
     _fsync_dir(copies)
@@ -621,7 +661,7 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
     for label in order:
         if label == "<none>":
             continue
-        stop_service(label, services[label], host, log, disable=(label != keeper))
+        stop_service(label, services[label], host, log, disable=True)
     for pid in report["approval_apps"]:
         log.event("stopping_old_approval_app", pid=pid)
         try:
@@ -632,7 +672,7 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
                    f"approval app {pid} to exit")
 
     after = census(home, host)
-    (run_dir / "census-stopped.json").write_text(json.dumps(after, indent=2, sort_keys=True, default=str))
+    write_recovery_record(run_dir / "census-stopped.json", after)
     if after["daemon_processes"] or after["approval_apps"] or any(
             s["loaded"] for s in after["services"].values()):
         raise Hold("bridge processes or loaded services remain after stop")
@@ -643,18 +683,21 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
         if host.lock_holders(directory):
             raise Hold(f"a process still holds a bridge lock in {directory}")
     _gate_live_work(after, log, "post-stop", plan["state_dir"])
+    if after["registrations"] != report["registrations"]:
+        raise Hold("registrations changed while owners were stopping")
     ledger = journal_activity(Path(plan["state_dir"]), ledger=True)
-    (run_dir / "indeterminate-ledger.json").write_text(json.dumps(
+    write_recovery_record(run_dir / "indeterminate-ledger.json",
         {"state_dir": plan["state_dir"], "note": "terminal historical receipts; never replayed",
-         "receipts": ledger["indeterminate_ledger"]}, indent=2, sort_keys=True))
+         "receipts": ledger["indeterminate_ledger"]})
     log.event("ledger_written", indeterminate=ledger["indeterminate_finished"])
 
     # 2) Retire every registration file out of the auto-start directory.
     retired = run_dir / "retired-launchagents"
     for reg in report["registrations"]:
         source = Path(reg["file"])
-        if source.exists():
-            archive_file(source, retired, log)
+        if sha256(_owned_regular(source, 1 << 16)) != reg["plist_sha256"]:
+            raise Hold("registration changed since stopped census")
+        archive_file(source, retired, log)
     log.event("registrations_archived", count=len(report["registrations"]))
 
     # 3) Install the release at the canonical paths clients use.
@@ -663,23 +706,27 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
     if canonical.is_symlink():
         log.action("remove_symlink", path=str(canonical), target=os.readlink(canonical))
         canonical.unlink()
+        _fsync_dir(canonical.parent)
     elif canonical.exists():
         rename_aside(canonical, releases / f"retired-{run_id}-{canonical.name}", log)
     log.action("create_symlink", path=str(canonical), target=str(release["plist_path"].parent))
     canonical.symlink_to(release["plist_path"].parent)
+    _fsync_dir(canonical.parent)
     for legacy in plan.get("legacy_coordinator_dirs", []):
         legacy_path = Path(legacy).expanduser()
         if legacy_path.exists() or legacy_path.is_symlink():
             rename_aside(legacy_path, releases / f"retired-{run_id}-{legacy_path.name}", log)
-        legacy_path.mkdir(mode=0o700)
         log.action("create_dir", path=str(legacy_path))
+        legacy_path.mkdir(mode=0o700)
+        _fsync_dir(legacy_path.parent)
         shim = legacy_path / "workspace.py"
         log.action("create_symlink", path=str(shim), target=str(canonical / "workspace.py"))
         shim.symlink_to(canonical / "workspace.py")
+        _fsync_dir(legacy_path)
     live_plist = home / "Library" / "LaunchAgents" / f"{keeper}.plist"
     if live_plist.exists() or live_plist.is_symlink():
         raise Hold("keeper registration still present after archival")
-    log.action("create_file", path=str(live_plist))
+    log.action("create_file", path=str(live_plist), sha256=sha256(release["plist_raw"]))
     fd = os.open(live_plist, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as handle:
         handle.write(release["plist_raw"])
@@ -687,10 +734,11 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
         os.fsync(handle.fileno())
     _fsync_dir(live_plist.parent)
     log.event("release_installed", canonical=str(canonical))
+    seal_prebootstrap_recovery(run_dir, home, plan, release, log)
 
-    # 4) Start exactly one owner. From here on, never restart an old owner.
-    host.launchctl("enable", f"gui/{host.uid}/{keeper}")
+    # 4) Record the irreversible boundary BEFORE enabling any owner.
     log.event("point_of_no_automatic_return")
+    host.launchctl("enable", f"gui/{host.uid}/{keeper}")
     host.launchctl("bootstrap", f"gui/{host.uid}", str(live_plist))
     log.event("bootstrapped", label=keeper)
     result = verify_single_owner(plan, home, host, log, run_dir)
@@ -743,38 +791,377 @@ def verify_single_owner(plan: dict, home: Path, host: Host, log: RunLog | None =
     return result
 
 
-def rollback(run_dir: Path, home: Path, host: Host) -> None:
-    """Reverse recorded filesystem actions. Only when no bridge runs at all."""
+RECOVERY_LIMIT = 8 << 20
+RECOVERY_FILES = ("plan.json", "census-before.json", "census-stopped.json",
+                  "recovery-actions.jsonl", "indeterminate-ledger.json")
+
+
+def _private_recovery_dir(home: Path, path: Path) -> None:
+    if not path.is_absolute() or home not in path.parents or path.resolve() != path:
+        raise Hold("redirected or foreign operator recovery directory")
+    for node in (path, *path.parents):
+        if node == home:
+            break
+        meta = node.lstat()
+        if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid()
+                or meta.st_mode & (0o077 if node == path else 0o022)):
+            raise Hold("operator recovery directory is not private and owned")
+
+
+def recovery_vault(home: Path, *, create: bool = False) -> Path:
+    home = home.resolve()
+    vault = home / "Library/Application Support/llm-git-bridge/consolidation"
+    if create:
+        current = home
+        for part in vault.relative_to(home).parts:
+            current = current / part
+            try:
+                current.mkdir(mode=0o700)
+                _fsync_dir(current.parent)
+            except FileExistsError:
+                pass
+            meta = current.lstat()
+            if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid()
+                    or meta.st_mode & 0o022):
+                raise Hold("unsafe operator recovery ancestor")
+    _private_recovery_dir(home, vault)
+    return vault
+
+
+def _require_independent_vault(home: Path, release: dict) -> None:
+    root = release["config"].get("allowed_root")
+    if root is None:  # Legacy direct-operator recovery fixtures/configs.
+        return
+    root = Path(root)
+    vault = home / "Library/Application Support/llm-git-bridge/consolidation"
+    if (not root.is_absolute() or root.resolve() != root
+            or vault.is_relative_to(root) or root.is_relative_to(vault)):
+        raise Hold("operator recovery vault overlaps the agent root")
+
+
+@contextmanager
+def operator_mutation_guard(home: Path):
+    vault = recovery_vault(home, create=True)
+    fd = os.open(vault / ".operator.lock", os.O_RDWR | os.O_CREAT |
+                 os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        meta = os.fstat(fd)
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+                or meta.st_mode & 0o077 or meta.st_nlink != 1):
+            raise Hold("unsafe operator mutation lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Hold("another independent operator mutation is running") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _recovery_bytes(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as inp:
+        meta = os.fstat(inp.fileno())
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+                or meta.st_mode & 0o077 or meta.st_nlink != 1
+                or meta.st_size >= RECOVERY_LIMIT):
+            raise Hold("unsafe or oversized recovery evidence")
+        raw = inp.read(RECOVERY_LIMIT)
+    if len(raw) >= RECOVERY_LIMIT:
+        raise Hold("oversized recovery evidence")
+    return raw
+
+
+def _unique_recovery_object(pairs: list[tuple[str, object]]) -> dict:
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise Hold("duplicate key in recovery evidence")
+        out[key] = value
+    return out
+
+
+def _decode_recovery(raw: bytes) -> dict:
+    obj = json.loads(raw, object_pairs_hook=_unique_recovery_object)
+    if not isinstance(obj, dict):
+        raise Hold("invalid recovery evidence")
+    return obj
+
+
+def write_recovery_record(path: Path, obj: dict) -> None:
+    raw = (json.dumps(obj, sort_keys=True, default=str) + "\n").encode()
+    if len(raw) >= RECOVERY_LIMIT:
+        raise Hold("oversized recovery record")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(raw)
+        out.flush()
+        os.fsync(out.fileno())
+    _fsync_dir(path.parent)
+
+
+def _canonical_recovery_plan(home: Path, plan: dict) -> None:
+    commit = plan.get("release_commit", "")
+    if (not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)
+            or plan.get("keeper_label") != "net.laurenzo.local-executor-bridge"
+            or plan.get("state_dir") != str(home / ".local/state/chatgpt-shell-bridge")
+            or plan.get("release_dir") != str(home / ".local/share/local-executor-bridge-releases" / commit)
+            or plan.get("canonical_install_link") != str(home / ".local/share/local-executor-bridge")
+            or plan.get("legacy_coordinator_dirs") != [str(home / ".local/share/chatgpt-shell-bridge")]):
+        raise Hold("recovery plan is not the canonical fixed production layout")
+
+
+def _action_lines(raw: bytes) -> list[dict]:
+    if not raw.endswith(b"\n"):
+        raise Hold("incomplete recovery action log")
+    rows = [_decode_recovery(line) for line in raw.splitlines()]
+    if not rows or len(rows) > 4096:
+        raise Hold("invalid recovery action count")
+    return rows
+
+
+def _exists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _exact_link(path: Path, target: str) -> None:
+    if not path.is_symlink() or os.readlink(path) != target:
+        raise Hold("recovery symlink identity changed: " + str(path))
+
+
+def _exact_file(path: Path, digest: str) -> None:
+    if sha256(_owned_regular(path, 1 << 16)) != digest:
+        raise Hold("recovery file identity changed: " + str(path))
+
+
+def _exact_archive(path: Path, row: dict) -> None:
+    meta = path.lstat()
+    if (meta.st_uid != os.getuid() or meta.st_dev != row.get("device")
+            or meta.st_ino != row.get("inode") or stat.S_IFMT(meta.st_mode) != row.get("mode")):
+        raise Hold("archived installation identity changed: " + str(path))
+
+
+def _validated_inverse_actions(run_dir: Path, home: Path, plan: dict,
+                               before: dict, release: dict, raw: bytes) -> list[dict]:
+    """Validate the complete fixed action sequence and prepared filesystem before any inverse."""
+    _canonical_recovery_plan(home, plan)
+    rows = _action_lines(raw)
+    remaining = iter(rows)
+    actions = []
+
+    def take(kind: str, **expected) -> dict:
+        row = next(remaining, None)
+        if (row is None or row.get("kind") != kind
+                or any(row.get(k) != v for k, v in expected.items())):
+            raise Hold("unexpected or missing recovery action: " + kind)
+        actions.append(row)
+        return row
+
+    agents = home / "Library/LaunchAgents"
+    canonical = Path(plan["canonical_install_link"])
+    legacy = Path(plan["legacy_coordinator_dirs"][0])
+    releases = canonical.parent / "local-executor-bridge-releases"
+    new_release = Path(plan["release_dir"])
+    live = agents / (plan["keeper_label"] + ".plist")
+    # The operator-controlled archives must not traverse symlinked directories.
+    for directory in (agents, canonical.parent, releases, run_dir / "retired-launchagents"):
+        if directory.resolve() != directory or not directory.is_dir():
+            raise Hold("recovery parent directory redirected")
+        meta = directory.lstat()
+        if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+            raise Hold("unsafe recovery parent directory")
+    seen = set()
+    for reg in before["registrations"]:
+        original = Path(reg["file"])
+        digest = reg["plist_sha256"]
+        if (original.parent != agents or original.suffix != ".plist" or original in seen
+                or not LABEL_RE.fullmatch(reg.get("label") or "")):
+            raise Hold("foreign or duplicate registration in recovery census")
+        seen.add(original)
+        archived = run_dir / "retired-launchagents" / original.name
+        take("link_then_unlink", source=str(original), target=str(archived), sha256=digest)
+        _exact_file(archived, digest)
+        if original != live and _exists(original):
+            raise Hold("registration restored or replaced outside recovery")
+    if not seen or set((run_dir / "retired-launchagents").iterdir()) != {
+            run_dir / "retired-launchagents" / p.name for p in seen}:
+        raise Hold("registration archive does not match original census")
+    # Only these fixed installation paths may be reversed, in this order.
+    position = len(actions)
+    if position < len(rows) and rows[position]["kind"] == "remove_symlink":
+        row = take("remove_symlink", path=str(canonical))
+        target = row.get("target")
+        if (not isinstance(target, str) or Path(target).parent != releases
+                or not re.fullmatch(r"[a-f0-9]{40}", Path(target).name)
+                or not Path(target).is_dir()):
+            raise Hold("original canonical symlink is not a preserved versioned release")
+    elif position < len(rows) and rows[position]["kind"] == "rename":
+        old = releases / ("retired-" + run_dir.name + "-" + canonical.name)
+        row = take("rename", source=str(canonical), target=str(old))
+        _exact_archive(old, row)
+    take("create_symlink", path=str(canonical), target=str(new_release))
+    _exact_link(canonical, str(new_release))
+    position = len(actions)
+    if position < len(rows) and rows[position]["kind"] == "rename":
+        old = releases / ("retired-" + run_dir.name + "-" + legacy.name)
+        row = take("rename", source=str(legacy), target=str(old))
+        _exact_archive(old, row)
+    take("create_dir", path=str(legacy))
+    shim = legacy / "workspace.py"
+    take("create_symlink", path=str(shim), target=str(canonical / "workspace.py"))
+    if legacy.is_symlink() or not legacy.is_dir() or set(legacy.iterdir()) != {shim}:
+        raise Hold("legacy shim directory contains foreign data")
+    _exact_link(shim, str(canonical / "workspace.py"))
+    digest = sha256(release["plist_raw"])
+    take("create_file", path=str(live), sha256=digest)
+    _exact_file(live, digest)
+    if next(remaining, None) is not None:
+        raise Hold("extra recovery action")
+    return actions
+
+
+def seal_prebootstrap_recovery(run_dir: Path, home: Path, plan: dict,
+                               release: dict, log: RunLog) -> None:
+    evidence = {name: _recovery_bytes(run_dir / name) for name in RECOVERY_FILES}
+    _validated_inverse_actions(run_dir, home, plan, _decode_recovery(evidence["census-before.json"]),
+                               release, evidence["recovery-actions.jsonl"])
+    write_recovery_record(run_dir / "rollback-prepared.json", {
+        "schema": 1, "run_id": run_dir.name,
+        "manifest_sha256": release["manifest_sha256"],
+        "evidence": {name: sha256(raw) for name, raw in evidence.items()},
+    })
+    log.event("rollback_prepared")
+
+
+def recovery_snapshot(run_dir: Path, home: Path, host: Host) -> tuple[dict, list[dict]]:
     verify_operator_context(host)
+    home = home.resolve()
+    vault = recovery_vault(home)
+    if run_dir.parent != vault or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", run_dir.name):
+        raise Hold("not an exact managed recovery run")
+    _private_recovery_dir(home, run_dir)
     report = census(home, host, queues=False)
-    if report["daemon_processes"] or any(s["loaded"] for s in report["services"].values()):
+    if (report["daemon_processes"] or report["approval_apps"]
+            or any(s["loaded"] for s in report["services"].values())):
         raise Hold("stop and disable every bridge service before a filesystem rollback")
-    plan = json.loads((run_dir / "plan.json").read_text())
-    journal = journal_activity(Path(plan["state_dir"]))
-    if journal["started_unfinished"] or journal["active_markers"]:
-        raise Hold("journal has in-flight evidence; reconcile before rollback")
-    actions = [json.loads(l) for l in (run_dir / "recovery-actions.jsonl").read_text().splitlines()]
+    if _exists(run_dir / "rollback-started.json"):
+        raise Hold("rollback already attempted; preserve evidence")
+    events_raw = _recovery_bytes(run_dir / "events.jsonl")
+    events = _action_lines(events_raw)
+    names = [row.get("event") for row in events]
+    if (names[0] != "begin" or events[0].get("run_dir") != str(run_dir)
+            or names[-1] != "rollback_prepared" or names.count("rollback_prepared") != 1
+            or any(n in names for n in ("point_of_no_automatic_return", "bootstrapped",
+                                       "complete", "rollback_begin", "rollback_step"))):
+        raise Hold("ambiguous, post-bootstrap or already-attempted rollback; preserve evidence")
+    evidence = {name: _recovery_bytes(run_dir / name) for name in RECOVERY_FILES}
+    seal_raw = _recovery_bytes(run_dir / "rollback-prepared.json")
+    seal = _decode_recovery(seal_raw)
+    plan = _decode_recovery(evidence["plan.json"])
+    _canonical_recovery_plan(home, plan)
+    release = verify_release(plan)
+    _require_independent_vault(home, release)
+    expected = {"schema": 1, "run_id": run_dir.name,
+                "manifest_sha256": release["manifest_sha256"],
+                "evidence": {name: sha256(raw) for name, raw in evidence.items()}}
+    if seal != expected:
+        raise Hold("sealed recovery evidence changed")
+    before = _decode_recovery(evidence["census-before.json"])
+    stopped = _decode_recovery(evidence["census-stopped.json"])
+    if (events[0].get("fingerprint") != before["fingerprint"]
+            or events[0].get("release_commit") != plan["release_commit"]):
+        raise Hold("run identity differs from original census/plan")
+    disabled = host.disabled_labels()
+    if any(disabled.get(label) is not True for label in before["services"]):
+        raise Hold("all original bridge labels must remain disabled")
+    live = home / "Library/LaunchAgents" / (plan["keeper_label"] + ".plist")
+    if [r["file"] for r in report["registrations"]] != [str(live)]:
+        raise Hold("unexpected registration appeared since preparation")
+    for path, old in stopped["states"].items():
+        if (journal_activity(Path(path)) != old["journal"]
+                or approval_activity(Path(path), host.now()) != old["approvals"]
+                or old["journal"]["started_unfinished"] or old["journal"]["active_markers"]
+                or old["approvals"]["unexpired"] or old["approvals"]["unverifiable"]):
+            raise Hold("journal or approval evidence changed since stop")
+    ledger = _decode_recovery(evidence["indeterminate-ledger.json"])
+    if (ledger.get("state_dir") != plan["state_dir"] or
+            ledger.get("receipts") != journal_activity(Path(plan["state_dir"]),
+                                                       ledger=True)["indeterminate_ledger"]):
+        raise Hold("historical indeterminate ledger changed")
+    for directory in (Path("/tmp") / f"chatgpt-shell-bridge-{host.uid}",
+                      home / ".local/state/local-executor-bridge-locks",
+                      host.user_temp_dir() / f"chatgpt-shell-bridge-{host.uid}"):
+        if host.lock_holders(directory):
+            raise Hold("bridge lock still held")
+    actions = _validated_inverse_actions(run_dir, home, plan, before, release,
+                                        evidence["recovery-actions.jsonl"])
+    fingerprint = sha256((sha256(events_raw) + sha256(seal_raw) +
+                          report["fingerprint"]).encode())
+    return {"kind": "prebootstrap_recovery_review", "run": str(run_dir),
+            "release_commit": plan["release_commit"], "fingerprint": fingerprint,
+            "actions": actions, "service_effect": "none; every label remains disabled",
+            "preserves_journals": True}, actions
+
+
+def rollback(run_dir: Path, home: Path, host: Host, fingerprint: str | None = None) -> None:
+    """Reverse only a complete, reviewed pre-bootstrap preparation; never replay."""
+    verify_operator_context(host)
+    with operator_mutation_guard(home.resolve()):
+        _rollback_locked(run_dir, home, host, fingerprint)
+
+
+def _rollback_locked(run_dir: Path, home: Path, host: Host, fingerprint: str | None) -> None:
+    review, actions = recovery_snapshot(run_dir, home, host)
+    if fingerprint != review["fingerprint"]:
+        raise Hold("recovery review fingerprint is missing or stale")
     log = RunLog(run_dir)
-    log.event("rollback_begin", actions=len(actions))
+    # Durable STARTED marker prevents any repeat after a crash or partial recovery.
+    write_recovery_record(run_dir / "rollback-started.json", {"fingerprint": fingerprint})
+    log.event("rollback_begin", fingerprint=fingerprint, actions=len(actions))
     for action in reversed(actions):
         kind = action["kind"]
-        if kind in ("create_symlink", "create_file"):
+        if kind == "create_symlink":
             path = Path(action["path"])
-            if path.is_symlink() or path.is_file():
-                path.unlink()
+            _exact_link(path, action["target"])
+            path.unlink()
+            _fsync_dir(path.parent)
+        elif kind == "create_file":
+            path = Path(action["path"])
+            _exact_file(path, action["sha256"])
+            # Preserve the generated registration too, rather than discarding it.
+            rollback_log = RunLog(run_dir)
+            rollback_log.actions_path = run_dir / "rollback-actions.jsonl"
+            archive_file(path, run_dir / "rollback-generated", rollback_log)
         elif kind == "create_dir":
-            Path(action["path"]).rmdir()
+            path = Path(action["path"])
+            if path.is_symlink() or not path.is_dir() or any(path.iterdir()):
+                raise Hold("generated shim directory is no longer empty")
+            path.rmdir()
+            _fsync_dir(path.parent)
         elif kind == "remove_symlink":
-            Path(action["path"]).symlink_to(action["target"])
+            path = Path(action["path"])
+            if _exists(path):
+                raise Hold("canonical path occupied during recovery")
+            path.symlink_to(action["target"])
+            _fsync_dir(path.parent)
         elif kind == "rename":
-            os.rename(action["target"], action["source"])
+            source, target = Path(action["source"]), Path(action["target"])
+            _exact_archive(target, action)
+            if _exists(source):
+                raise Hold("original installation path occupied during recovery")
+            os.rename(target, source)
+            _fsync_dir(source.parent)
+            _fsync_dir(target.parent)
         elif kind == "link_then_unlink":
             source, target = Path(action["source"]), Path(action["target"])
-            if not source.exists():
-                os.link(target, source)
+            _exact_file(target, action["sha256"])
+            if _exists(source):
+                raise Hold("original registration path occupied during recovery")
+            os.link(target, source, follow_symlinks=False)
+            _fsync_dir(source.parent)
         log.event("rollback_step", kind=kind, path=action.get("path") or action.get("source"))
     log.event("rollback_filesystem_restored",
-              note="services remain disabled; re-enable and bootstrap ONE owner manually")
+              note="services remain disabled; reconcile and bootstrap ONE owner locally")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -788,8 +1175,11 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--fingerprint", required=True)
     v = sub.add_parser("verify")
     v.add_argument("--plan", required=True)
+    preview = sub.add_parser("rollback-preview")
+    preview.add_argument("--run", required=True)
     r = sub.add_parser("rollback")
     r.add_argument("--run", required=True)
+    r.add_argument("--fingerprint", required=True)
     args = parser.parse_args(argv)
     if sys.platform != "darwin":
         print("HOLD: this operator tool only runs on the macOS host", file=sys.stderr)
@@ -800,13 +1190,18 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(census(home, host, queues=not args.no_queues),
                              indent=2, sort_keys=True, default=str))
         elif args.cmd == "migrate":
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                raise Hold("direct recovery migration requires an interactive operator terminal")
             plan = json.loads(Path(args.plan).read_text())
             print(json.dumps(migrate(plan, args.fingerprint, home, host), indent=2))
         elif args.cmd == "verify":
             plan = json.loads(Path(args.plan).read_text())
             print(json.dumps(verify_single_owner(plan, home, host), indent=2))
+        elif args.cmd == "rollback-preview":
+            review, _ = recovery_snapshot(Path(args.run), home, host)
+            print(json.dumps(review, indent=2, sort_keys=True))
         else:
-            rollback(Path(args.run), home, host)
+            rollback(Path(args.run), home, host, args.fingerprint)
     except (Hold, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
         print(f"CONSOLIDATION_HOLD: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 3

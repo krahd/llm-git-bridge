@@ -364,11 +364,20 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
 
     @objc private func rollback() {
         guard let directory = chooseFile(directory: true) else { return }
-        append("Rollback candidate: " + directory.path)
-        if review("Review operator rollback",
-                  "Reverse only the controller's logged filesystem actions for:\n" +
-                  directory.path + "\nServices remain disabled after rollback.") {
-            process(controller, ["rollback", "--run", directory.path])
+        process(controller, ["rollback-preview", "--run", directory.path]) { status, report in
+            guard status == 0, let data = report.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  value["kind"] as? String == "prebootstrap_recovery_review",
+                  value["run"] as? String == directory.path,
+                  let digest = value["fingerprint"] as? String,
+                  digest.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+                self.append("HOLD: no verified pre-bootstrap recovery; preserve evidence.")
+                return
+            }
+            if self.review("Approve exact pre-bootstrap rollback?", report) {
+                self.process(self.controller, ["rollback", "--run", directory.path,
+                                               "--fingerprint", digest])
+            }
         }
     }
 

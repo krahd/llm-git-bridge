@@ -137,10 +137,17 @@ Every action is logged (fsynced) in `events.jsonl` and every filesystem
 change in `recovery-actions.jsonl` *before* it is relied upon. Before the
 `point_of_no_automatic_return` event nothing has started; after it the
 controller never restarts an old owner — an ambiguous result is a HOLD for
-reconciliation, never two executors. `v6_consolidate.py rollback --run DIR`
-reverses the recorded filesystem actions only when no bridge is loaded and
-the journal shows no in-flight request; services stay disabled and exactly
-one owner must then be bootstrapped deliberately.
+reconciliation, never two executors. Only a complete, sealed **pre-bootstrap**
+preparation is eligible for native rollback. Every original bridge label
+must remain disabled, no bridge or approval process may run, and the
+journal, release, archive and action sequence must still verify. Use the
+independent Maintenance app's recovery review, or the operator terminal's
+`rollback-preview --run DIR` followed by `rollback --run DIR --fingerprint F`
+using the exact reviewed fingerprint. Partial, legacy, post-bootstrap and
+previously attempted recovery runs HOLD for manual reconciliation; never
+replay their action logs. The generated registration is archived, not
+discarded. Services stay disabled; journals and historical receipts are
+preserved.
 
 ### Historical journal evidence
 
