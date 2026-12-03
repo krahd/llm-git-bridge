@@ -70,7 +70,7 @@ class OperatorStageTests(unittest.TestCase):
             remote_commit = "b" * 40
             def fake_run(argv, **kwargs):
                 if argv[:2] == ["/usr/bin/git", "ls-remote"]:
-                    return remote_commit + "\\trefs/heads/main"
+                    return remote_commit + "\trefs/heads/main"
                 if argv[-3:] == ["remote", "get-url", "origin"]:
                     return "https://github.com/krahd/llm-git-bridge.git"
                 if argv[-2:] == ["branch", "--show-current"]:
