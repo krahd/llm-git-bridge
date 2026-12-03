@@ -68,6 +68,20 @@ python3 shell_bridge/workspace.py --state-dir "$HOME/.local/state/chatgpt-shell-
   --job EXACT_JOB_ID --confirm-job EXACT_JOB_ID --enable-maintenance-gc
 ```
 
+### No-copy operator handoff
+
+After a qualified release is installed, the maintenance app's **Open retirement
+Terminal** action reveals its manifest-verified `Retire One Workspace.command`
+in Finder. Double-click the file locally after the bridge has been independently
+unloaded using the existing operator procedure. No shell commands or job IDs
+are copied from a conversation. The console verifies the exact registered and
+directly qualified release, offers at most 100 metadata-only age candidates,
+and asks the operator to select one. The existing GC gate then performs all
+preservation checks and requests the exact typed job confirmation. It does not
+stop or restart the service, reconcile interrupted deletions, offer a legacy
+override, or authorise any action from a mailbox. Service quiescence and
+restoration remain separate operator procedures.
+
 For interactive review, replace the prefilled `--confirm-job EXACT_JOB_ID`
 with `--interactive-confirm`. The tool runs the preservation inspection first,
 then displays the exact repository, checkout, checkpoint, integration SHA and

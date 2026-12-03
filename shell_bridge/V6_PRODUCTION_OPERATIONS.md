@@ -64,7 +64,7 @@ one-owner exclusivity, journals and ambiguous-cutover HOLD semantics. No
 additional LaunchAgent or second mailbox consumer is installed.
 
 Until this UI has passed operator-Mac acceptance, use the Terminal procedure
-below. **The UI does not authorise `workspace.py gc`**, change the retirement
+below. **The UI does not authorise `workspace.py gc`** (it may reveal a fixed local Terminal launcher, which independently retains the full GC gate), change the retirement
 TTY guard, or prove a deployment successful on its own. Source code and CI
 alone do not authorise activating the app for production.
 
