@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,7 +83,7 @@ class BridgeV6SecurityTests(unittest.TestCase):
                 target.write_text(key)
                 manifest[key] = hashlib.sha256(target.read_bytes()).hexdigest()
             (install / "install-manifest.json").write_text(json.dumps(manifest))
-            with unittest.mock.patch.object(bridge, "__file__", str(install / "bridge.py")):
+            with patch.object(bridge, "__file__", str(install / "bridge.py")):
                 self.assertEqual(bridge.installed_build_identity()["build_code_integrity"],
                                  "matches_manifest")
                 (install / files["maintenance_app_executable_sha256"]).write_text("tampered")
