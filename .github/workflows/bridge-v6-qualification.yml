@@ -48,6 +48,8 @@ jobs:
           grep -q 'inventory_only_no_mutation=1' "$RUNNER_TEMP/bridge-runtime-inventory.txt"
       - name: Typecheck native approval application
         run: xcrun swiftc -typecheck -framework AppKit shell_bridge/approval_gui.swift
+      - name: Typecheck independent native operator-maintenance application
+        run: xcrun swiftc -typecheck -framework AppKit -framework CryptoKit shell_bridge/maintenance_app.swift
 
   core-repository-regressions:
     runs-on: ubuntu-latest
