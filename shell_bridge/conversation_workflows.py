@@ -226,7 +226,7 @@ def lifecycle_inventory(root: Path) -> dict:
             result[name] = {"available": False}
             continue
         argv = [sys.executable, str(installed), "--state-dir", str(state),
-                "lifecycle", "--repo", str(repo), "--candidates", "--candidate-limit", "30"]
+                "lifecycle", "--repo", str(repo), "--candidates", "--candidate-limit", "100"]
         cp = subprocess.run(argv, capture_output=True, text=True, timeout=30,
                             env={"PATH": SAFE_PATH, "HOME": str(Path.home()),
                                  "PYTHONDONTWRITEBYTECODE": "1", "GIT_OPTIONAL_LOCKS": "0"})
