@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 /// Independent operator UI. It never reads the bridge mailbox and never
@@ -160,13 +161,43 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         let rendered = String(data: data, encoding: .utf8) ?? ""
         append("PLAN REVIEW: " + url.path + "\n" + rendered)
         if review("Select this exact operator plan?", rendered) {
-            currentPlan = url
-            append("Plan selected for future explicit migration; no changes made.")
+            // Capture the exact reviewed bytes outside any agent-writable Git
+            // root. Re-reading a mutable source plan at migration time would
+            // otherwise create a plan-substitution race after human review.
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let vault = URL(fileURLWithPath: NSHomeDirectory())
+                .appendingPathComponent("Library/Application Support/llm-git-bridge/operator-plans",
+                                        isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: vault,
+                    withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                guard vault.resolvingSymlinksInPath() == vault.standardizedFileURL else {
+                    append("HOLD: operator plan vault contains a symlink.")
+                    return
+                }
+                let pinned = vault.appendingPathComponent(digest + ".json")
+                if FileManager.default.fileExists(atPath: pinned.path) {
+                    guard try Data(contentsOf: pinned) == data else {
+                        append("HOLD: prior operator plan snapshot has changed.")
+                        return
+                    }
+                } else {
+                    try data.write(to: pinned, options: .atomic)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                           ofItemAtPath: pinned.path)
+                }
+                currentPlan = pinned
+                append("Reviewed plan copied into private operator vault: " + digest)
+            } catch {
+                append("HOLD: unable to preserve exact reviewed plan: " + error.localizedDescription)
+            }
         }
     }
 
     private func runWithFreshCensus(_ buildArgs: @escaping (String) -> [String]) {
-        guard currentPlan != nil else { append("Review an operator plan first."); return }
+        guard let selectedPlan = currentPlan else {
+            append("Review an operator plan first."); return
+        }
         process(controller, ["census"]) { code, text in
             guard code == 0, let data = text.data(using: .utf8),
                   let report = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -175,7 +206,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                 self.append("HOLD: census did not establish a verified fingerprint.")
                 return
             }
-            let plan = self.currentPlan!.path
+            let plan = selectedPlan.path
             let next = buildArgs(fingerprint)
             self.append("Selected plan: " + plan)
             if self.review("Execute high-impact operator action?",
@@ -210,8 +241,8 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
 
     @objc private func candidates() {
         guard let directory = chooseFile(directory: true) else { return }
-        let url = directory.standardizedFileURL.path
-        let approved = URL(fileURLWithPath: root).standardizedFileURL.path
+        let url = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let approved = URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL.path
         guard url != approved && url.hasPrefix(approved + "/") else {
             append("HOLD: repository is outside configured allowed root.")
             return
