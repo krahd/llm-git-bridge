@@ -37,6 +37,7 @@ jobs:
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_conversation_workflows.py -q
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_operator_stage.py -q
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_operator_bootstrap.py -q
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_verify_upgrade_stage_source.py -q
       - name: Run canonical repository regression suite
         env:
@@ -71,6 +72,7 @@ jobs:
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_conversation_workflows.py -q
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_operator_stage.py -q
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_operator_bootstrap.py -q
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_verify_upgrade_stage_source.py -q
       - name: Run portable pinned SSH helper and release acceptance regressions
         env:
@@ -100,3 +102,21 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+  maintenance-bootstrap-artifact:
+    needs: [bridge-v6-regressions, core-repository-regressions]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Package exact qualified main for operator-local inert staging
+        run: python3 shell_bridge/operator_bootstrap.py "$GITHUB_SHA" "$RUNNER_TEMP/bridge-maintenance-bootstrap.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge-maintenance-bootstrap-${{ github.sha }}
+          path: ${{ runner.temp }}/bridge-maintenance-bootstrap.zip
+          if-no-files-found: error
+          retention-days: 30
