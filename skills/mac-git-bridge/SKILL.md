@@ -47,6 +47,27 @@ independent operator bootstrap, service cutover and destructive retirement
 boundaries until an independently controlled operator UI is implemented.
 See [conversation-first execution roadmap](https://github.com/krahd/llm-git-bridge/issues/98).
 
+## Installed fixed workflows (after operator opt-in)
+
+Read `health.json`'s advisory `conversation_capabilities` before selecting
+an operator-specific action. If an installed SHA-verified operation named
+`conversation-workflows` is advertised, prefer its fixed
+`bridge-health`, `bridge-disk`, `bridge-worktrees`, `bridge-static`,
+`bridge-core-tests` or `bridge-mac-tests` action instead of asking the
+operator to paste a shell command. Use an original protocol-1 request ID and
+stable logical `operation_id`, `write_scope=auto`, the operator-configured
+`cwd` and a truthful explanation. Every action needs native approval;
+the daemon re-verifies the installed code immediately before execution.
+
+If this helper is not installed or a Mac test fails under Seatbelt, report
+the actual blocker. Never substitute an unbounded `system` command or
+launch bridge maintenance through its own mailbox. The separate
+operator-owned native maintenance app (only after Mac acceptance) handles
+local source sync, inert staging, census, reviewed migration/verification
+and rollback. Exact-job worktree destruction remains under its independent
+operator-only guard. See
+[operator operations](../../docs/CONVERSATION_FIRST_MAC_OPERATIONS.md).
+
 ## Submit one bounded raw request
 
 Use a unique lower-case ASCII `id` containing only letters, digits, dots, underscores or hyphens (at most 128 characters). Never reuse an ID for a new request.
