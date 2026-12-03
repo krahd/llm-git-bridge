@@ -547,9 +547,9 @@ chmod 700 "$APP_BUNDLE/Contents/MacOS/local-executor-approval"
 MAINTENANCE_BUNDLE="$INSTALL_DIR/Local Executor Maintenance.app"
 mkdir -p "$MAINTENANCE_BUNDLE/Contents/MacOS"
 python3 - "$MAINTENANCE_BUNDLE/Contents/Info.plist" "$PYTHON_BIN" \
-  "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py" "$INSTALL_DIR/workspace.py" "$STATE_DIR" "$ALLOWED_ROOT" "$BRIDGE_VERSION" <<'PYMAINTENANCE'
+  "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/workspace.py" "$STATE_DIR" "$ALLOWED_ROOT" "$BRIDGE_VERSION" <<'PYMAINTENANCE'
 import plistlib,sys
-path,python,controller,stage,workspace,state,allowed,version=sys.argv[1:]
+path,python,controller,stage,workflow,workspace,state,allowed,version=sys.argv[1:]
 obj={
  'CFBundleIdentifier':'net.laurenzo.local-executor-maintenance',
  'CFBundleName':'Local Executor Maintenance',
@@ -562,6 +562,7 @@ obj={
  'MaintenancePythonPath':python,
  'MaintenanceControllerPath':controller,
  'MaintenanceStagePath':stage,
+ 'MaintenanceWorkflowPath':workflow,
  'MaintenanceWorkspacePath':workspace,
  'MaintenanceStateDir':state,
  'MaintenanceAllowedRoot':allowed
