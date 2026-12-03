@@ -29,6 +29,15 @@ jobs:
       - name: Compile all bridge and test Python sources before regressions
         run: |
           python3 -m compileall -q shell_bridge src tests
+      - name: Typecheck native approval application
+        run: xcrun swiftc -typecheck -framework AppKit shell_bridge/approval_gui.swift
+      - name: Typecheck independent native operator-maintenance application
+        run: xcrun swiftc -typecheck -framework AppKit -framework CryptoKit shell_bridge/maintenance_app.swift
+      - name: Run focused workflow and staging regressions
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_conversation_workflows.py -q
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_operator_stage.py -q
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_verify_upgrade_stage_source.py -q
       - name: Run canonical repository regression suite
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -46,10 +55,6 @@ jobs:
         run: |
           bash shell_bridge/audit_runtime_processes.sh > "$RUNNER_TEMP/bridge-runtime-inventory.txt"
           grep -q 'inventory_only_no_mutation=1' "$RUNNER_TEMP/bridge-runtime-inventory.txt"
-      - name: Typecheck native approval application
-        run: xcrun swiftc -typecheck -framework AppKit shell_bridge/approval_gui.swift
-      - name: Typecheck independent native operator-maintenance application
-        run: xcrun swiftc -typecheck -framework AppKit -framework CryptoKit shell_bridge/maintenance_app.swift
 
   core-repository-regressions:
     runs-on: ubuntu-latest
@@ -62,6 +67,11 @@ jobs:
             xargs -0 -n 1 bash -n
       - name: Compile canonical Python sources and tests
         run: python3 -m compileall -q src tests shell_bridge
+      - name: Run focused workflow and staging regressions
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_conversation_workflows.py -q
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_operator_stage.py -q
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_verify_upgrade_stage_source.py -q
       - name: Run portable pinned SSH helper and release acceptance regressions
         env:
           PYTHONDONTWRITEBYTECODE: '1'

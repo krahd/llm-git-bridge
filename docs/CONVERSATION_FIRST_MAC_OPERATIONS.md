@@ -23,21 +23,18 @@ conversation can then submit protocol-1 trusted-operation requests with
 | --- | --- |
 | `bridge-health` | Read bounded local health metadata |
 | `bridge-disk` | Read filesystem capacity; does not estimate reclaimable bytes |
-| `bridge-worktrees` | Read existing coordinator lifecycle inventory and bounded candidate IDs |
+| `bridge-worktrees` | Read bounded coordinator state metadata and age candidate IDs, without Git execution |
 | `bridge-static` | Parse bridge Python sources and validate installer shell syntax |
 | `bridge-core-tests` | Run the canonical Python test suite in an isolated Mac sandbox |
-| `bridge-mac-tests` | Run the bridge regression test suite in an isolated Mac sandbox |
+| `bridge-mac-smoke` | Run fixed portable bridge regression modules in an isolated Mac sandbox; not native release acceptance |
 
 Only the fixed `bridge-health` and `bridge-disk` reads may be
 preapproved at operator installation and run without repeated clicks.
-Git-derived inventory/static checks and both test-suite actions require
+Metadata inventory, canonical static checks and both test actions require
 fresh native local approval. This avoids preapproving operations that
 traverse agent-editable source or Git configuration. In either case there
 is no privileged arbitrary shell, selected executable, selected path, selected
-network host or caller-selected test command. The fixed test actions require a
-clean main checkout with canonical `krahd/llm-git-bridge` origin, print the
-exact Git commit, deny external network access and limit filesystem writes to
-a temporary scratch directory. A failed test or Seatbelt denial is a hold, not
+network host or caller-selected test command. The fixed source actions fetch public canonical GitHub main into a private snapshot, never execute Git from an agent-editable checkout, and report the exact source SHA. Candidate tests run without external or loopback network and with scratch-only writes. The remote smoke result is never full native acceptance. A failed test or Seatbelt denial is a hold, not
 permission to rerun unsandboxed. Full Mac acceptance still requires human
 verification of native UI/daemon ownership and test behaviour.
 
@@ -50,10 +47,10 @@ bytes):
   "protocol": 1,
   "id": "qualify-bridge-mac-unique-id",
   "cwd": "/the/operator/allowed/root",
-  "trusted_operation": {"name": "conversation-workflows", "action": "bridge-mac-tests"},
+  "trusted_operation": {"name": "conversation-workflows", "action": "bridge-mac-smoke"},
   "operation_id": "qualify-bridge-mac-unique-id",
   "write_scope": "auto",
-  "explanation": "Run the pinned bridge regression suite in the local Mac sandbox and report the outcome.",
+  "explanation": "Run the fixed bridge smoke modules in the local Mac sandbox and report the outcome.",
   "timeout_seconds": 300
 }
 ```
@@ -86,14 +83,7 @@ From a locally launched copy of the app, the operator may:
    directory for explicit `rollback`;
 7. inspect bounded worktree **age candidates**, which never authorises deletion.
 
-The staging helper `operator_stage.py` checks canonical GitHub `main`,
-the local clean revision and the installed production identity, then creates
-an operator-owned local Git clone before running the installer. It never runs
-an installer script directly from the concurrently agent-writable checkout,
-uses `--upgrade-stage-only`, and independently verifies the release
-manifest. Incomplete or reused installation paths require operator
-reconciliation. Staging registers fixed conversation workflows only after the
-operator has explicitly approved that action.
+The staging helper `operator_stage.py` reads the actual loaded keeper's private config and PID-bound manifest health, fetches the reviewed public canonical GitHub revision in a private snapshot, and stages only `--upgrade-stage-only`. It verifies that the loaded keeper and configuration remain unchanged and checks the staged manifest and interpreter. The full direct Mac suites run only in the independent, locally approved app on isolated canonical snapshots, not as mailbox test requests. Incomplete or reused staging paths require reconciliation.
 
 The existing `v6_consolidate.py` rechecks release identity, operator process
 ancestry, active requests, locks, journal and approval state before every

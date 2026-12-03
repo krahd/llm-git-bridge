@@ -103,7 +103,7 @@ Once a qualified release has been installed with the explicit operator opt-in,
 its advisory `conversation_capabilities.trusted_operations` may list
 `conversation-workflows`. Only then may a client submit one of the fixed
 `bridge-health`, `bridge-disk`, `bridge-worktrees`, `bridge-static`,
-`bridge-core-tests` or `bridge-mac-tests` actions. They require a
+`bridge-core-tests` or `bridge-mac-smoke` actions. They require a
 new logical `operation_id`; only the fixed health and disk reads may be
 operator-preapproved at installation. All other workflow actions require
 fresh native approval. The advertised `preapproved_actions` must match the action

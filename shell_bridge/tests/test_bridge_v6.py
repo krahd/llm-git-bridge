@@ -106,16 +106,19 @@ class BridgeV6SecurityTests(unittest.TestCase):
             return {"effective": "trusted_operation",
                     "trusted_operation_name": "conversation-workflows",
                     "trusted_operation_action": action,
+                    "trusted_operation_release_bound": True,
                     "trusted_operation_sha256": "a" * 64}
         for action in ("bridge-health", "bridge-disk"):
             self.assertTrue(bridge.conversation_inspection_preapproved(
                 request(action), cfg, plan(action)))
         for action in ("bridge-worktrees", "bridge-static", "bridge-core-tests",
-                       "bridge-mac-tests", "shell", "migrate"):
+                       "bridge-mac-tests", "bridge-mac-smoke", "shell", "migrate"):
             self.assertFalse(bridge.conversation_inspection_preapproved(
                 request(action), cfg, plan(action)))
         self.assertFalse(bridge.conversation_inspection_preapproved(
             request("bridge-health"), {}, plan("bridge-health")))
+        self.assertFalse(bridge.conversation_inspection_preapproved(
+            request("bridge-health"), cfg, {**plan("bridge-health"), "trusted_operation_release_bound": False}))
         self.assertFalse(bridge.conversation_inspection_preapproved(
             request("bridge-health"), cfg, {"effective": "system"}))
         self.assertFalse(bridge.conversation_inspection_preapproved(

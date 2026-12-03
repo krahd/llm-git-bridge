@@ -24,7 +24,7 @@ class ConversationWorkflowTests(unittest.TestCase):
     def test_no_user_supplied_shell_or_paths_and_fixed_action_set(self):
         self.assertEqual(set(flow.ACTIONS), {
             "bridge-health", "bridge-disk", "bridge-worktrees",
-            "bridge-core-tests", "bridge-mac-tests", "bridge-static"
+            "bridge-core-tests", "bridge-mac-smoke", "bridge-static"
         })
         with self.assertRaisesRegex(flow.Refused, "exactly one action"):
             flow.main(["helper", "bridge-core-tests", "/tmp/approved", "python -c 'evil'"])
@@ -47,26 +47,34 @@ class ConversationWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(flow.Refused, "missing"):
                 flow.fixed_root(str(root / "missing"))
 
-    def test_checkout_must_be_clean_main_with_canonical_origin(self):
+    def test_canonical_snapshot_uses_fixed_public_source_and_no_local_checkout(self):
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d).resolve()
-            repo = root / "projects/llm-git-bridge"
-            repo.mkdir(parents=True)
-            self.assertEqual(flow.fixed_repo(root), repo)
-            def command(actual_repo, *args):
-                self.assertEqual(actual_repo, repo)
-                return {
-                    ("remote", "get-url", "origin"): "https://github.com/krahd/llm-git-bridge.git",
-                    ("branch", "--show-current"): "main",
-                    ("status", "--porcelain=v1", "--untracked-files=no"): "",
-                    ("rev-parse", "HEAD"): "a" * 40,
-                }[args]
-            with patch.object(flow, "_git", side_effect=command):
-                self.assertEqual(flow.verified_checkout(repo), "a" * 40)
-            with patch.object(flow, "_git", return_value="https://example.invalid/repo"):
-                with self.assertRaisesRegex(flow.Refused, "not canonical"):
-                    flow.verified_checkout(repo)
+            parent = Path(d).resolve()
+            result = lambda stdout="": subprocess.CompletedProcess([], 0, stdout, "")
+            with patch.object(flow.subprocess, "run", side_effect=[
+                    result(), result("a" * 40), result(), result("a" * 40)]) as call:
+                source, head = flow.canonical_source(parent)
+            self.assertEqual(head, "a" * 40)
+            self.assertEqual(source, parent / "source")
+            self.assertIn(flow.CANONICAL_URL, call.call_args_list[0].args[0])
+            self.assertEqual(call.call_args_list[0].kwargs["cwd"], parent)
+            self.assertEqual(call.call_args_list[0].kwargs["env"]["GIT_CONFIG_GLOBAL"], "/dev/null")
+            self.assertNotIn("SSH_AUTH_SOCK", call.call_args_list[0].kwargs["env"])
 
+    def test_bridge_owned_child_does_not_start_an_escaping_session(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            with patch.object(flow.os, "getpgrp", return_value=flow.os.getpid()):
+                result = flow.run_bounded([sys.executable, "-c", "print('ok')"],
+                    base, {"PATH": flow.SAFE_PATH}, 10, base / "out.log", own_group=False)
+            self.assertTrue(result["passed"])
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            with patch.object(flow.os, "getpgrp", return_value=-1):
+                with self.assertRaisesRegex(flow.Refused, "process group"):
+                    flow.run_bounded([sys.executable, "-c", "pass"], base, {}, 10,
+                                     base / "out.log", own_group=False)
+    
     def test_sandbox_is_not_a_host_wide_shell(self):
         with tempfile.TemporaryDirectory() as d:
             base = Path(d).resolve()
@@ -75,7 +83,7 @@ class ConversationWorkflowTests(unittest.TestCase):
             profile = flow.profile(repo, scratch, base / "real-home")
             self.assertIn("(deny network*)", profile)
             self.assertIn("(deny file-write*)", profile)
-            self.assertIn("localhost:41731", profile)
+            self.assertNotIn("allow network-", profile)
             self.assertNotIn('remote ip "*:', profile)
             self.assertIn('(subpath "' + str(scratch) + '")', profile)
             self.assertIn('(subpath "' + str(repo) + '")', profile)

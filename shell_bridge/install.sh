@@ -433,7 +433,7 @@ if os.environ.get("REGISTER_CONVERSATION_WORKFLOWS") == "1":
     else:
         raise SystemExit("refusing agent-writable helper registration")
     actions=["bridge-health","bridge-disk","bridge-worktrees",
-             "bridge-core-tests","bridge-mac-tests","bridge-static"]
+             "bridge-core-tests","bridge-mac-smoke","bridge-static"]
     ops=cfg.get("trusted_operations",{})
     if not isinstance(ops,dict):
         raise SystemExit("trusted operation registry is malformed")

@@ -7,6 +7,7 @@ this file's SHA-256 and obtains a native local approval before execution.
 """
 from __future__ import annotations
 
+import calendar
 import json
 import os
 from pathlib import Path
@@ -20,12 +21,12 @@ import tempfile
 import time
 
 ACTIONS = ("bridge-health", "bridge-disk", "bridge-worktrees",
-           "bridge-core-tests", "bridge-mac-tests", "bridge-static")
-BRIDGE_ORIGINS = {
-    "https://github.com/krahd/llm-git-bridge",
-    "https://github.com/krahd/llm-git-bridge.git",
-    "git@github.com:krahd/llm-git-bridge.git",
-}
+           "bridge-core-tests", "bridge-mac-smoke", "bridge-static")
+CANONICAL_URL = "https://github.com/krahd/llm-git-bridge.git"
+MAC_SMOKE_MODULES = (
+    "test_verify_upgrade_stage_source", "test_operator_stage",
+    "test_conversation_workflows", "test_v6_client_check", "test_v6_consolidate",
+)
 SAFE_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 TEST_TIMEOUT = 245
 MAX_LOG = 8 * 1024 * 1024
@@ -49,43 +50,51 @@ def fixed_root(text: str) -> Path:
     return value
 
 
-def fixed_repo(root: Path) -> Path:
-    repo = root / "projects" / "llm-git-bridge"
-    require(repo.is_dir() and not repo.is_symlink() and repo.resolve() == repo,
-            "expected bridge checkout missing or redirected")
-    return repo
+def canonical_source(parent: Path) -> tuple[Path, str]:
+    """Fetch only public canonical main, never a mutable operator checkout."""
+    source = parent / "source"
+    git_home = parent / "git-home"
+    git_home.mkdir(mode=0o700)
+    env = {"PATH": SAFE_PATH, "HOME": str(git_home),
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/usr/bin/false",
+           "GIT_LFS_SKIP_SMUDGE": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    def git(*args: str) -> str:
+        cp = subprocess.run(["/usr/bin/git", "-c", "credential.helper=",
+                             "-c", "http.followRedirects=false",
+                             "-c", "core.hooksPath=/dev/null", *args],
+                            cwd=parent, env=env, capture_output=True,
+                            text=True, timeout=40)
+        require(cp.returncode == 0, "canonical source snapshot failed")
+        return cp.stdout.strip()
+    git("clone", "--no-checkout", "--depth", "1", "--single-branch",
+        "--branch", "main", "--no-tags", CANONICAL_URL, str(source))
+    head = git("-C", str(source), "rev-parse", "HEAD")
+    require(re.fullmatch(r"[0-9a-f]{40}", head) is not None, "invalid canonical Git HEAD")
+    git("-C", str(source), "checkout", "--detach", head)
+    require(git("-C", str(source), "rev-parse", "HEAD") == head,
+            "canonical snapshot HEAD changed")
+    return source, head
 
 
-def _git(repo: Path, *args: str) -> str:
-    env = {"PATH": SAFE_PATH, "GIT_OPTIONAL_LOCKS": "0",
-           "GIT_CONFIG_GLOBAL": "/dev/null", "HOME": str(Path.home())}
-    cp = subprocess.run(["/usr/bin/git", "-C", str(repo), *args],
-                        env=env, capture_output=True, text=True, timeout=15)
-    require(cp.returncode == 0, "Git preflight failed: " + args[0])
-    return cp.stdout.strip()
+def bridge_owned_group() -> bool:
+    return bool(os.environ.get("CHATGPT_SHELL_BRIDGE_REQUEST_ID"))
 
 
-def verified_checkout(repo: Path) -> str:
-    require(_git(repo, "remote", "get-url", "origin") in BRIDGE_ORIGINS,
-            "checkout origin is not canonical")
-    require(_git(repo, "branch", "--show-current") == "main",
-            "source qualification requires main")
-    require(_git(repo, "status", "--porcelain=v1", "--untracked-files=no") == "",
-            "tracked source changes; qualify a clean checkout")
-    head = _git(repo, "rev-parse", "HEAD")
-    require(re.fullmatch(r"[0-9a-f]{40}", head) is not None, "invalid Git HEAD")
-    return head
+def terminate_bridge_group() -> None:
+    # v6 starts every trusted request in its own process group. Do not create
+    # an escaping child session; on timeout terminate that exact group.
+    require(os.getpgrp() == os.getpid(), "bridge request process group is not isolated")
+    print("CONVERSATION_WORKFLOW_HOLD: bounded child timed out", file=sys.stderr, flush=True)
+    os.killpg(os.getpgrp(), signal.SIGTERM)
 
 
 def profile(repo: Path, scratch: Path, home: Path, *, state: Path | None = None) -> str:
     quote = lambda p: json.dumps(str(p))
-    # An inner macOS Seatbelt test needs a fixed local loopback socket.
-    # External network remains denied; no arbitrary ports are allowed.
+    # These are sandboxed conversation checks, not direct native acceptance.
+    # Neither loopback nor external network is granted to candidate tests.
     rules = [
         "(version 1)", "(allow default)", "(deny network*)",
-        '(allow network-outbound (remote ip "localhost:41731"))',
-        '(allow network-bind (local ip "localhost:41731"))',
-        '(allow network-inbound (local ip "localhost:41731"))',
         "(deny file-write*)",
         f'(allow file-write* (literal "/dev/null") (subpath {quote(scratch)}))',
         f'(deny file-read* (subpath {quote(home)}))',
@@ -105,7 +114,7 @@ def sandbox_env(scratch: Path) -> dict[str, str]:
         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0",
         "GIT_LFS_SKIP_SMUDGE": "1", "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPATH": "src", "LANG": "en_US.UTF-8", "LC_ALL": "C",
-        "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1",
+        "_LOCAL_EXECUTOR_NESTED_VALIDATION": "1",
     }
 
 
@@ -114,15 +123,20 @@ def _limit_log() -> None:
 
 
 def run_bounded(argv: list[str], cwd: Path, env: dict[str, str],
-                timeout: int, log: Path) -> dict:
+                timeout: int, log: Path, *, own_group: bool = True) -> dict:
+    if not own_group:
+        require(os.getpgrp() == os.getpid(), "bridge request process group is not isolated")
     started = time.monotonic()
     with log.open("xb") as output:
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=output, stderr=subprocess.STDOUT,
-                                start_new_session=True, preexec_fn=_limit_log)
+                                start_new_session=own_group, preexec_fn=_limit_log)
         try:
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            if not own_group:
+                terminate_bridge_group()
+                raise Refused("bridge-owned child timed out")
             os.killpg(proc.pid, signal.SIGTERM)
             try:
                 proc.wait(timeout=3)
@@ -142,40 +156,24 @@ def run_tests(action: str, repo: Path, head: str) -> dict:
     require(sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(),
             "local Mac Seatbelt required; refusing unsandboxed tests")
     require(sys.version_info >= (3, 11), "Python 3.11 or newer required")
-    suite = "tests" if action == "bridge-core-tests" else "shell_bridge/tests"
+    require(action in ("bridge-core-tests", "bridge-mac-smoke"), "unknown fixed test action")
     with tempfile.TemporaryDirectory(prefix="conversation-qualify-") as temporary:
-        private = Path(temporary).resolve()
-        isolated = private / "source"
-        scratch = private / "scratch"
-        scratch.mkdir(mode=0o700)
-        # Test immutable Git object content, not a concurrently agent-writable
-        # working tree. Do not smudge LFS or execute hooks from that checkout.
-        clone_env = {"PATH": SAFE_PATH, "HOME": str(scratch),
-                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
-                     "GIT_LFS_SKIP_SMUDGE": "1", "GIT_OPTIONAL_LOCKS": "0"}
-        clone = subprocess.run([
-            "/usr/bin/git", "-c", "core.hooksPath=/dev/null",
-            "clone", "--local", "--no-hardlinks", "--no-checkout",
-            str(repo), str(isolated)],
-            env=clone_env, capture_output=True, timeout=45)
-        require(clone.returncode == 0, "operator-private source snapshot failed")
-        checkout = subprocess.run([
-            "/usr/bin/git", "-C", str(isolated), "-c", "core.hooksPath=/dev/null",
-            "checkout", "--detach", head],
-            env=clone_env, capture_output=True, timeout=45)
-        require(checkout.returncode == 0, "source snapshot checkout failed")
-        actual = subprocess.run(["/usr/bin/git", "-C", str(isolated),
-                                 "rev-parse", "HEAD"],
-                                env=clone_env, capture_output=True, text=True, timeout=15)
-        require(actual.returncode == 0 and actual.stdout.strip() == head,
-                "source snapshot hash mismatch")
+        scratch = Path(temporary).resolve()
         env = sandbox_env(scratch)
+        if action == "bridge-core-tests":
+            args = ["discover", "-s", "tests", "-q"]
+        else:
+            env["PYTHONPATH"] = "src:shell_bridge:shell_bridge/tests"
+            args = ["-q", *MAC_SMOKE_MODULES]
         command = ["/usr/bin/sandbox-exec", "-p",
-                   profile(isolated, scratch, Path.home().resolve()),
-                   sys.executable, "-m", "unittest", "discover", "-s", suite, "-q"]
-        result = run_bounded(command, isolated, env, TEST_TIMEOUT, scratch / "result.log")
+                   profile(repo, scratch, Path.home().resolve()),
+                   sys.executable, "-m", "unittest", *args]
+        result = run_bounded(command, repo, env, TEST_TIMEOUT, scratch / "result.log",
+                             own_group=not bridge_owned_group())
     result.update({"action": action, "source_commit": head,
-                   "environment": "macOS Seatbelt, fixed source read, scratch-only write, no external network"})
+                   "native_release_qualification": False,
+                   "suite": "core" if action == "bridge-core-tests" else list(MAC_SMOKE_MODULES),
+                   "environment": "nested Mac Seatbelt smoke, scratch-only write, no network"})
     return result
 
 
@@ -185,24 +183,47 @@ def static_check(repo: Path, head: str) -> dict:
     for folder in ("src", "tests", "shell_bridge"):
         for py in (repo / folder).rglob("*.py"):
             require(py.is_file() and not py.is_symlink(), "unexpected Python source path")
+            require(py.stat().st_size <= 4 * 1024 * 1024, "Python source exceeds parse limit")
             ast.parse(py.read_text("utf-8"), filename=str(py))
             count += 1
             require(count <= 3000, "source scan exceeds limit")
     cp = subprocess.run(["/bin/bash", "-n", str(repo / "shell_bridge/install.sh")],
-                        capture_output=True, text=True, timeout=15)
+                        capture_output=True, text=True, timeout=15, cwd=repo,
+                        env={"PATH": SAFE_PATH, "HOME": str(repo), "BASH_ENV": "/dev/null"})
     require(cp.returncode == 0, "install.sh has invalid shell syntax")
     return {"action": "bridge-static", "source_commit": head,
             "python_files_parsed": count, "installer_syntax": "passed"}
 
 
+def private_json(path: Path, limit: int) -> dict:
+    home = Path.home().resolve()
+    require(path.is_absolute() and home in path.parents and path.resolve() == path,
+            "private metadata path redirected")
+    for ancestor in path.parents:
+        if ancestor == home:
+            break
+        info = ancestor.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o022, "unsafe metadata directory")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o022 and info.st_size <= limit,
+                "unsafe or oversized metadata file")
+        raw = source.read(limit + 1)
+    require(len(raw) <= limit, "metadata exceeds read limit")
+    value = json.loads(raw)
+    require(isinstance(value, dict), "invalid metadata structure")
+    return value
+
+
+def state_path() -> Path:
+    return Path.home().resolve() / ".local/state/chatgpt-shell-bridge"
+
+
 def read_health() -> dict:
-    path = Path.home() / ".local/state/chatgpt-shell-bridge/health.json"
-    require(path.is_file() and not path.is_symlink(), "local health snapshot unavailable")
-    stat_result = path.stat()
-    require(stat_result.st_size <= 32768 and not stat_result.st_mode & (stat.S_IWGRP | stat.S_IWOTH),
-            "untrusted local health file")
-    health = json.loads(path.read_text("utf-8"))
-    require(isinstance(health, dict), "invalid health structure")
+    health = private_json(state_path() / "health.json", 1 << 20)
     return {key: health.get(key) for key in
             ("bridge_version", "build_source_commit", "build_code_integrity",
              "active_requests", "state", "updated_at")}
@@ -216,25 +237,44 @@ def disk_status(root: Path) -> dict:
 
 
 def lifecycle_inventory(root: Path) -> dict:
-    installed = Path(__file__).resolve().parent / "workspace.py"
-    state = Path.home() / ".local/state/chatgpt-shell-bridge"
-    require(installed.is_file() and not installed.is_symlink(), "installed coordinator unavailable")
-    result = {}
-    for name in ("professional-opportunities", "research"):
-        repo = root / name
-        if not repo.is_dir() or repo.is_symlink() or repo.resolve() != repo:
-            result[name] = {"available": False}
-            continue
-        argv = [sys.executable, str(installed), "--state-dir", str(state),
-                "lifecycle", "--repo", str(repo), "--candidates", "--candidate-limit", "100"]
-        cp = subprocess.run(argv, capture_output=True, text=True, timeout=30,
-                            env={"PATH": SAFE_PATH, "HOME": str(Path.home()),
-                                 "PYTHONDONTWRITEBYTECODE": "1", "GIT_OPTIONAL_LOCKS": "0"})
-        require(cp.returncode == 0 and len(cp.stdout) < 65536,
-                "read-only lifecycle inventory failed")
-        result[name] = json.loads(cp.stdout)
-    return {"worktrees": result, "retirement_authorized": False,
-            "note": "Candidate IDs only; exact-job operator preservation checks still mandatory"}
+    """Bounded operator-state metadata triage only: no Git or checkout execution."""
+    state = state_path()
+    directory = state / "workspaces/jobs"
+    require(directory.is_dir() and directory.resolve() == directory,
+            "workspace metadata directory unavailable or redirected")
+    candidates = []
+    count = invalid = 0
+    cutoff = time.time() - 14 * 86400
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".json"):
+                continue
+            count += 1
+            require(count <= 5000, "workspace metadata exceeds inventory limit")
+            try:
+                job = private_json(Path(entry.path), 65536)
+                jid = job.get("job_id")
+                require(isinstance(jid, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", jid)
+                        and entry.name == jid + ".json", "invalid workspace job identity")
+                repo = Path(job["repo"])
+                require(repo.is_absolute() and repo.is_relative_to(root)
+                        and ".." not in repo.parts, "workspace outside allowed root")
+                if job.get("state") != "integrated" or job.get("worktree_released_at"):
+                    continue
+                date = job["integrated_at"]
+                epoch = calendar.timegm(time.strptime(date, "%Y-%m-%dT%H:%M:%SZ"))
+                if epoch > cutoff:
+                    continue
+                candidates.append({"job_id": jid, "repo_relative": str(repo.relative_to(root)),
+                    "integrated_at": date, "retirement_intent_present": bool(job.get("retirement_intent")),
+                    "preservation_verified": False, "retirement_authorized": False})
+            except (OSError, ValueError, KeyError, TypeError, Refused):
+                invalid += 1
+    candidates.sort(key=lambda item: (item["integrated_at"], item["job_id"]))
+    return {"records": count, "invalid_records": invalid, "inventory_complete": invalid == 0,
+            "candidate_total": len(candidates), "candidates_truncated": len(candidates) > 100,
+            "candidates": candidates[:100], "retirement_authorized": False,
+            "note": "Metadata-only age triage; no remote, checkout, LFS or preservation verification"}
 
 
 def main(argv: list[str]) -> int:
@@ -249,10 +289,12 @@ def main(argv: list[str]) -> int:
     elif action == "bridge-worktrees":
         result = lifecycle_inventory(root)
     else:
-        checkout = fixed_repo(root)
-        commit = verified_checkout(checkout)
-        result = (static_check(checkout, commit) if action == "bridge-static"
-                  else run_tests(action, checkout, commit))
+        if bridge_owned_group():
+            require(os.getpgrp() == os.getpid(), "bridge request process group is not isolated")
+        with tempfile.TemporaryDirectory(prefix="conversation-source-") as temp:
+            checkout, commit = canonical_source(Path(temp).resolve())
+            result = (static_check(checkout, commit) if action == "bridge-static"
+                      else run_tests(action, checkout, commit))
     print(json.dumps(result, sort_keys=True))
     return 0 if result.get("passed", True) else 3
 
@@ -260,6 +302,11 @@ def main(argv: list[str]) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main(sys.argv))
+    except subprocess.TimeoutExpired as exc:
+        if bridge_owned_group():
+            terminate_bridge_group()
+        print("CONVERSATION_WORKFLOW_HOLD:", str(exc), file=sys.stderr)
+        raise SystemExit(3)
     except (OSError, ValueError, subprocess.SubprocessError, Refused) as exc:
         print("CONVERSATION_WORKFLOW_HOLD:", str(exc), file=sys.stderr)
         raise SystemExit(3)
