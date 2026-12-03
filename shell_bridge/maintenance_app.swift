@@ -377,7 +377,9 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                       let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       value["source_commit"] as? String == commit,
                       value["action"] as? String == action,
-                      (value["passed"] as? Bool ?? true) else {
+                      (action == "bridge-static"
+                        ? value["installer_syntax"] as? String == "passed"
+                        : value["passed"] as? Bool == true) else {
                     self.append("HOLD: Mac qualification failed at " + action +
                                 ". No release approval record created.")
                     return
