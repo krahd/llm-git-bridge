@@ -97,6 +97,24 @@ capability only when none is installed. The catalogue itself does **not**
 register new actions, change local policy, upgrade a service or create a
 second executor. See [conversation-first execution roadmap](https://github.com/krahd/llm-git-bridge/issues/98).
 
+## Fixed conversation workflows (operator-installed opt-in)
+
+Once a qualified release has been installed with the explicit operator opt-in,
+its advisory `conversation_capabilities.trusted_operations` may list
+`conversation-workflows`. Only then may a client submit one of the fixed
+`bridge-health`, `bridge-disk`, `bridge-worktrees`, `bridge-static`,
+`bridge-core-tests` or `bridge-mac-tests` actions. They require a
+new logical `operation_id` and native per-invocation operator approval;
+no agent controls executable paths, shell arguments, test selectors or remote
+network endpoints. A capability missing from the installed health report is
+**not** available merely because its source code appears on GitHub.
+
+The full safety/installation and independent operator-UI contract is in
+[Conversation-first Mac operations](CONVERSATION_FIRST_MAC_OPERATIONS.md).
+The release app is a locally launched, non-daemon frontend to the existing
+verified migration controller; it is not a remote trusted operation.
+Actual retirement remains operator Terminal-only.
+
 ## Modes and durable Git work
 
 - `read_only`: bounded filesystem reads, no persistent write or network.
