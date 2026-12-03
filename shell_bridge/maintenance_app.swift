@@ -37,6 +37,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
 
         let actions: [(String, Selector)] = [
             ("Read-only census", #selector(census)),
+            ("Sync canonical source", #selector(syncSource)),
             ("Stage checked-out release", #selector(stageRelease)),
             ("Review upgrade plan", #selector(choosePlan)),
             ("Migrate reviewed release", #selector(migrate)),
@@ -127,6 +128,29 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
 
     @objc private func census() {
         process(controller, ["census"])
+    }
+
+    @objc private func syncSource() {
+        process(stageScript, ["sync-preview"]) { status, text in
+            guard status == 0,
+                  let bytes = text.data(using: .utf8),
+                  let preview = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  let old = preview["local_commit"] as? String, old.count == 40,
+                  let target = preview["canonical_commit"] as? String, target.count == 40 else {
+                self.append("HOLD: canonical GitHub source preview failed.")
+                return
+            }
+            guard old != target else {
+                self.append("Source checkout already matches canonical GitHub main.")
+                return
+            }
+            if self.review("Fast-forward this exact source revision?",
+                           "Local: " + old + "\nCanonical GitHub main: " + target +
+                           "\nNo reset, force or clean. Untracked rollback files remain.") {
+                self.process(self.stageScript,
+                             ["sync", "--expected-local", old, "--expected", target])
+            }
+        }
     }
 
     @objc private func stageRelease() {
