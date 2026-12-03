@@ -14,7 +14,6 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     private var python: String { info["MaintenancePythonPath"] as? String ?? "" }
     private var controller: String { info["MaintenanceControllerPath"] as? String ?? "" }
     private var stageScript: String { info["MaintenanceStagePath"] as? String ?? "" }
-    private var workflow: String { info["MaintenanceWorkflowPath"] as? String ?? "" }
     private var workspace: String { info["MaintenanceWorkspacePath"] as? String ?? "" }
     private var state: String { info["MaintenanceStateDir"] as? String ?? "" }
     private var root: String { info["MaintenanceAllowedRoot"] as? String ?? "" }
@@ -38,8 +37,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
 
         let actions: [(String, Selector)] = [
             ("Read-only census", #selector(census)),
-            ("Sync canonical source", #selector(syncSource)),
-            ("Stage checked-out release", #selector(stageRelease)),
+            ("Stage canonical GitHub release", #selector(stageRelease)),
             ("Qualify release on Mac", #selector(qualifyRelease)),
             ("Review upgrade plan", #selector(choosePlan)),
             ("Migrate reviewed release", #selector(migrate)),
@@ -130,29 +128,6 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
 
     @objc private func census() {
         process(controller, ["census"])
-    }
-
-    @objc private func syncSource() {
-        process(stageScript, ["sync-preview"]) { status, text in
-            guard status == 0,
-                  let bytes = text.data(using: .utf8),
-                  let preview = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-                  let old = preview["local_commit"] as? String, old.count == 40,
-                  let target = preview["canonical_commit"] as? String, target.count == 40 else {
-                self.append("HOLD: canonical GitHub source preview failed.")
-                return
-            }
-            guard old != target else {
-                self.append("Source checkout already matches canonical GitHub main.")
-                return
-            }
-            if self.review("Fast-forward this exact source revision?",
-                           "Local: " + old + "\nCanonical GitHub main: " + target +
-                           "\nNo reset, force or clean. Untracked rollback files remain.") {
-                self.process(self.stageScript,
-                             ["sync", "--expected-local", old, "--expected", target])
-            }
-        }
     }
 
     @objc private func stageRelease() {
@@ -391,8 +366,8 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             append("Exact source already qualified on this macOS installation: " + commit)
             return
         }
-        guard let trustedWorkflow = verifiedReleaseArtifact(
-                "conversation_workflows.py", "conversation_workflows_sha256") else {
+        guard let trustedStage = verifiedReleaseArtifact(
+                "operator_stage.py", "operator_stage_sha256") else {
             append("HOLD: staged release helper is missing, redirected or differs from its manifest.")
             return
         }
@@ -409,7 +384,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                 return
             }
             let action = actions[index]
-            self.process(trustedWorkflow, [action, self.root]) { status, report in
+            self.process(trustedStage, ["qualify", "--expected", commit, "--action", action]) { status, report in
                 guard status == 0, let data = report.data(using: .utf8),
                       let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       value["source_commit"] as? String == commit,

@@ -1,5 +1,7 @@
 """Isolated checks for independent operator-only bridge staging."""
 import importlib.util
+import hashlib
+import plistlib
 import json
 import os
 from pathlib import Path
@@ -59,66 +61,78 @@ class OperatorStageTests(unittest.TestCase):
             Path(plan["release_dir"]).mkdir(parents=True)
             with patch.object(stage, "run", side_effect=AssertionError("must not execute")):
                 with self.assertRaisesRegex(stage.v6.Hold, "already staged"):
-                    stage.stage(home, home / "config.json", cfg, source, "c" * 40)
+                    stage.stage(home, home / "config.json", cfg, "c" * 40)
 
-    def test_sync_preview_parses_live_remote_sha_and_never_changes_checkout(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d).resolve()
-            repo = root / "projects/llm-git-bridge"
-            repo.mkdir(parents=True)
-            source_commit = "a" * 40
-            remote_commit = "b" * 40
-            def fake_run(argv, **kwargs):
-                if argv[:2] == ["/usr/bin/git", "ls-remote"]:
-                    return remote_commit + "\trefs/heads/main"
-                if argv[-3:] == ["remote", "get-url", "origin"]:
-                    return "https://github.com/krahd/llm-git-bridge.git"
-                if argv[-2:] == ["branch", "--show-current"]:
-                    return "main"
-                if argv[-3:] == ["status", "--porcelain", "--untracked-files=no"]:
-                    return ""
-                if argv[-2:] == ["rev-parse", "HEAD"]:
-                    return source_commit
-                raise AssertionError("unexpected command " + repr(argv))
-            with patch.object(stage, "run", side_effect=fake_run):
-                result = stage.source_sync_preview({"allowed_root": str(root)})
-            self.assertEqual(result["local_commit"], source_commit)
-            self.assertEqual(result["canonical_commit"], remote_commit)
-            self.assertTrue(result["update_required"])
+    def test_canonical_preview_parses_exact_public_main_ref(self):
+        with patch.object(stage, "run", return_value="b" * 40 + "\trefs/heads/main") as call:
+            self.assertEqual(stage.canonical_sha(), "b" * 40)
+        self.assertIn(stage.CANONICAL_URL, call.call_args.args[0])
+        for bad in ("", "b" * 40 + "\trefs/heads/other",
+                    "a" * 40 + "\trefs/heads/main\n" + "b" * 40 + "\trefs/heads/main"):
+            with patch.object(stage, "run", return_value=bad):
+                with self.assertRaises(stage.v6.Hold):
+                    stage.canonical_sha()
 
-    def test_source_identity_is_pinned_to_live_canonical_main(self):
+    def test_private_snapshot_refuses_changed_remote_before_checkout(self):
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d).resolve()
-            repo = root / "projects/llm-git-bridge"
-            repo.mkdir(parents=True)
-            cfg = {"allowed_root": str(root)}
-            def fake_run(argv, **kwargs):
-                if argv[:2] == ["/usr/bin/git", "ls-remote"]:
-                    return "f" * 40 + "\trefs/heads/main"
-                if argv[-3:] == ["remote", "get-url", "origin"]:
-                    return "https://github.com/krahd/llm-git-bridge.git"
-                if argv[-2:] == ["branch", "--show-current"]:
-                    return "main"
-                if argv[-3:] == ["status", "--porcelain", "--untracked-files=no"]:
-                    return ""
-                if argv[-2:] == ["rev-parse", "HEAD"]:
-                    return "a" * 40
-                if argv[-2:] == ["rev-parse", "refs/remotes/origin/main"]:
-                    return "a" * 40
-                raise AssertionError("unexpected command " + str(argv))
-            with patch.object(stage, "run", side_effect=fake_run):
-                with self.assertRaisesRegex(stage.v6.Hold, "GitHub main is different"):
-                    stage.source_snapshot(cfg)
+            parent = Path(d).resolve()
+            with patch.object(stage, "run", side_effect=["", "b" * 40]) as call:
+                with self.assertRaisesRegex(stage.v6.Hold, "main moved"):
+                    stage.snapshot(parent, "a" * 40)
+            self.assertEqual(call.call_count, 2)
+            self.assertIn(stage.CANONICAL_URL, call.call_args_list[0].args[0])
+            self.assertNotIn("checkout", call.call_args_list[-1].args[0])
+
+    def test_loaded_versioned_config_not_stale_alias(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d).resolve()
+            commit = "a" * 40
+            config = home / ".config/local-executor-bridge-releases" / commit / "config.json"
+            state = home / ".local/state/chatgpt-shell-bridge"
+            root = home / "repos"
+            code = home / ".local/share/local-executor-bridge-releases" / commit / "bridge.py"
+            plist = home / "Library/LaunchAgents" / (stage.KEEPER + ".plist")
+            root.mkdir()
+            def private(path, data):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                path.chmod(0o600)
+            cfg = dict(zip(stage.IDENTITY, ("drive:", "Bridge", "root", "reqs", "results",
+                                           "instance", str(state), str(root))))
+            cfg["shell"] = "/bin/zsh"
+            private(config, json.dumps(cfg).encode())
+            private(code, b"installed bridge")
+            manifest = json.dumps({"source_commit": commit,
+                "bridge_sha256": hashlib.sha256(code.read_bytes()).hexdigest()}).encode()
+            private(code.parent / "install-manifest.json", manifest)
+            argv = ["/usr/bin/python3", str(code), "daemon", "--config", str(config)]
+            private(plist, plistlib.dumps({"Label": stage.KEEPER, "ProgramArguments": argv}))
+            health = dict(cfg, publisher_pid=42, build_source_commit=commit,
+                build_code_integrity="matches_manifest",
+                build_manifest_sha256=hashlib.sha256(manifest).hexdigest())
+            private(state / "health.json", json.dumps(health).encode())
+            class Host:
+                def launchctl_list(self):
+                    return {stage.KEEPER: 42}
+                def processes(self):
+                    return {42: (1, 42, " ".join(argv))}
+            actual_path, actual = stage.read_current_config(home, Host())
+            self.assertEqual(actual_path, config)
+            self.assertEqual(actual, cfg)
+            health["publisher_pid"] = 43
+            private(state / "health.json", json.dumps(health).encode())
+            with self.assertRaisesRegex(stage.v6.Hold, "health does not identify"):
+                stage.read_current_config(home, Host())
 
     def test_only_operator_app_can_stage_and_no_service_is_started_by_ui(self):
         swift = (ROOT / "maintenance_app.swift").read_text("utf-8")
-        self.assertIn("Stage checked-out release", swift)
+        self.assertIn("Stage canonical GitHub release", swift)
         self.assertIn("Qualify release on Mac", swift)
         self.assertIn("Mac qualification recorded for exact source", swift)
         self.assertIn("verifyQualification(commit)", swift)
         self.assertIn("verifiedReleaseArtifact", swift)
         self.assertIn("v6_consolidate_sha256", swift)
-        self.assertIn("conversation_workflows_sha256", swift)
+        self.assertIn("operator_stage_sha256", swift)
         self.assertIn("Select this exact operator plan", swift)
         self.assertIn("migrate", swift)
         self.assertIn("fingerprint", swift)
@@ -128,6 +142,8 @@ class OperatorStageTests(unittest.TestCase):
         installer = (ROOT / "install.sh").read_text("utf-8")
         self.assertIn("Local Executor Maintenance.app", installer)
         self.assertIn("--upgrade-stage-only", (ROOT / "operator_stage.py").read_text("utf-8"))
+        self.assertIn('"qualify", "--expected", commit, "--action", action', swift)
+        self.assertNotIn("syncSource", swift)
 
 
 if __name__ == "__main__":

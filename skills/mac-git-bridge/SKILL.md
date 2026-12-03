@@ -65,7 +65,7 @@ If this helper is not installed or a Mac test fails under Seatbelt, report
 the actual blocker. Never substitute an unbounded `system` command or
 launch bridge maintenance through its own mailbox. The separate
 operator-owned native maintenance app (only after Mac acceptance) handles
-local source sync, inert staging, census, reviewed migration/verification
+private canonical GitHub staging, census, reviewed migration/verification
 and rollback. Exact-job worktree destruction remains under its independent
 operator-only guard. See
 [operator operations](../../docs/CONVERSATION_FIRST_MAC_OPERATIONS.md).

@@ -71,22 +71,20 @@ not automatically start at login, and cannot be triggered as a remote
 From a locally launched copy of the app, the operator may:
 
 1. inspect a read-only census;
-2. compare local source with canonical GitHub `main`, and approve an exact
-   non-destructive fast-forward without reset, clean or arbitrary hooks;
-3. preview the checked-out canonical source commit and locally approve
-   staging an inert release;
-4. review a full operator plan; the app captures exactly reviewed bytes in
+2. preview the canonical GitHub main revision and locally approve staging that
+   exact commit from a private, fresh HTTPS clone; the operator checkout is untouched;
+3. review a full operator plan; the app captures exactly reviewed bytes in
    a private `operator-plans` directory instead of trusting a mutable
    conversation-generated plan file;
-5. qualify the **exact release commit on the operator Mac** through the app:
+4. qualify the **exact release commit on the operator Mac** through the app:
    immutable source snapshots, fixed static checks and both suites. A private
    qualification record binds the passing results to that commit and the
    local macOS version; `migrate` refuses any unqualified commit;
-6. obtain a fresh census fingerprint, inspect the exact plan, and locally
+5. obtain a fresh census fingerprint, inspect the exact plan, and locally
    approve guarded `migrate`;
-7. independently `verify` the installed single owner; or select a run
+6. independently `verify` the installed single owner; or select a run
    directory for explicit `rollback`;
-8. inspect bounded worktree **age candidates**, which never authorises deletion.
+7. inspect bounded worktree **age candidates**, which never authorises deletion.
 
 The staging helper `operator_stage.py` checks canonical GitHub `main`,
 the local clean revision and the installed production identity, then creates
