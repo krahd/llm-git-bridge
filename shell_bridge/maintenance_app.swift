@@ -13,6 +13,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
 
     private var python: String { info["MaintenancePythonPath"] as? String ?? "" }
     private var controller: String { info["MaintenanceControllerPath"] as? String ?? "" }
+    private var stageScript: String { info["MaintenanceStagePath"] as? String ?? "" }
     private var workspace: String { info["MaintenanceWorkspacePath"] as? String ?? "" }
     private var state: String { info["MaintenanceStateDir"] as? String ?? "" }
     private var root: String { info["MaintenanceAllowedRoot"] as? String ?? "" }
@@ -36,6 +37,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
 
         let actions: [(String, Selector)] = [
             ("Read-only census", #selector(census)),
+            ("Stage checked-out release", #selector(stageRelease)),
             ("Review upgrade plan", #selector(choosePlan)),
             ("Migrate reviewed release", #selector(migrate)),
             ("Verify installed owner", #selector(verify)),
@@ -127,6 +129,40 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         process(controller, ["census"])
     }
 
+    @objc private func stageRelease() {
+        process(stageScript, ["preview"]) { code, response in
+            guard code == 0,
+                  let data = response.data(using: .utf8),
+                  let preview = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let commit = preview["source_commit"] as? String,
+                  commit.count == 40,
+                  let releaseDir = preview["release_dir"] as? String else {
+                self.append("HOLD: no verified source-stage preview.")
+                return
+            }
+            let description =
+                "GitHub source revision: " + commit +
+                "\\nRelease: " + releaseDir +
+                "\\nCreate an inert release, with fixed conversation workflows." +
+                "\\nThe live daemon will NOT be changed or restarted."
+            if self.review("Stage exact reviewed release?", description) {
+                self.process(self.stageScript, ["stage", "--expected", commit]) { status, result in
+                    guard status == 0,
+                          let bytes = result.data(using: .utf8),
+                          let staged = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                          staged["status"] as? String == "staged_verified",
+                          staged["commit"] as? String == commit,
+                          let path = staged["plan_path"] as? String else {
+                        self.append("HOLD: no verified staging result; inspect state before retry.")
+                        return
+                    }
+                    self.currentPlan = URL(fileURLWithPath: path)
+                    self.append("Source staged. Operator-owned plan selected. Review full plan before migration.")
+                }
+            }
+        }
+    }
+
     private func chooseFile(directory: Bool) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = directory
@@ -208,9 +244,16 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             }
             let plan = selectedPlan.path
             let next = buildArgs(fingerprint)
-            self.append("Selected plan: " + plan)
+            guard let data = try? Data(contentsOf: selectedPlan),
+                  data.count < 64_000,
+                  let exactPlan = String(data: data, encoding: .utf8) else {
+                self.append("HOLD: reviewed plan is no longer readable.")
+                return
+            }
+            self.append("Selected operator plan: " + plan)
             if self.review("Execute high-impact operator action?",
-                           "Plan: " + plan + "\nCensus fingerprint: " + fingerprint +
+                           "Exact operator plan:\n" + exactPlan +
+                           "\nCensus fingerprint: " + fingerprint +
                            "\nThe existing controller will independently recheck all state.") {
                 self.process(self.controller, next)
             }
