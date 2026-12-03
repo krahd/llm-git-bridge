@@ -349,6 +349,10 @@ if [ "$URSULA_EVAL_OPT_IN" -eq 1 ]; then
   [ -f "$SCRIPT_DIR/ursula_ollama_eval_helper.py" ] && [ ! -L "$SCRIPT_DIR/ursula_ollama_eval_helper.py" ] || {
     echo "ERROR: reviewed Ursula helper source is absent or symlinked" >&2; exit 2;
   }
+  git -C "$SCRIPT_DIR/.." ls-files --error-unmatch -- shell_bridge/ursula_ollama_eval_helper.py >/dev/null &&
+  git -C "$SCRIPT_DIR/.." diff --quiet HEAD -- shell_bridge/ursula_ollama_eval_helper.py || {
+    echo "ERROR: opted-in Ursula helper is not tracked and unchanged at the reviewed source commit" >&2; exit 2;
+  }
   cp "$SCRIPT_DIR/ursula_ollama_eval_helper.py" "$INSTALL_DIR/ursula_ollama_eval_helper.py"
   chmod 700 "$INSTALL_DIR/ursula_ollama_eval_helper.py"
 fi
