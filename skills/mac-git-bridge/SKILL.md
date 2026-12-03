@@ -56,8 +56,8 @@ an operator-specific action. If an installed SHA-verified operation named
 `bridge-core-tests` or `bridge-mac-tests` action instead of asking the
 operator to paste a shell command. Use an original protocol-1 request ID and
 stable logical `operation_id`, `write_scope=auto`, the operator-configured
-`cwd` and a truthful explanation. The four fixed inspection actions may be preapproved once at installation;
-running either test suite still requires native approval. The current health
+`cwd` and a truthful explanation. Only the fixed health and disk reads may be preapproved once at installation;
+all other workflow actions still require native approval. The current health
 catalogue's `preapproved_actions` is only advisory; the daemon verifies the
 installed code immediately before execution.
 

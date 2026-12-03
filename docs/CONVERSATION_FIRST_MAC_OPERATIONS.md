@@ -28,10 +28,11 @@ conversation can then submit protocol-1 trusted-operation requests with
 | `bridge-core-tests` | Run the canonical Python test suite in an isolated Mac sandbox |
 | `bridge-mac-tests` | Run the bridge regression test suite in an isolated Mac sandbox |
 
-Four non-executing actions (`bridge-health`, `bridge-disk`,
-`bridge-worktrees`, `bridge-static`) may be preapproved at operator
-installation and then run without repeated clicks. Both test-suite actions
-always require fresh native local approval. In either case there
+Only the fixed `bridge-health` and `bridge-disk` reads may be
+preapproved at operator installation and run without repeated clicks.
+Git-derived inventory/static checks and both test-suite actions require
+fresh native local approval. This avoids preapproving operations that
+traverse agent-editable source or Git configuration. In either case there
 is no privileged arbitrary shell, selected executable, selected path, selected
 network host or caller-selected test command. The fixed test actions require a
 clean main checkout with canonical `krahd/llm-git-bridge` origin, print the

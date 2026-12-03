@@ -20,6 +20,7 @@ class BridgeV6SecurityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             content = {"bridge.py": b"test bridge", "workspace.py": b"test workspace",
+                       "workspace_retirement.py": b"test lifecycle module",
                        "approval_helper.py": b"test approval",
                        "trusted_operations.py": b"test trusted module",
                        "bridge_mailbox_inspector.py": b"test inspector",
@@ -32,6 +33,7 @@ class BridgeV6SecurityTests(unittest.TestCase):
             m = {"schema": 1, "source_commit": "1" * 40}
             for name, key in (("bridge.py", "bridge_sha256"),
                               ("workspace.py", "workspace_sha256"),
+                              ("workspace_retirement.py", "workspace_retirement_sha256"),
                               ("approval_helper.py", "approval_helper_sha256"),
                               ("trusted_operations.py", "trusted_operations_sha256"),
                               ("bridge_mailbox_inspector.py", "bridge_mailbox_inspector_sha256"),
@@ -47,6 +49,9 @@ class BridgeV6SecurityTests(unittest.TestCase):
                 self.assertEqual(good["build_source_commit"], "1" * 40)
                 self.assertEqual(good["build_code_integrity"], "matches_manifest")
                 self.assertEqual(len(good["build_manifest_sha256"]), 64)
+                (home / "workspace_retirement.py").unlink()
+                self.assertEqual(bridge.installed_build_identity()["build_code_integrity"], "mismatch")
+                (home / "workspace_retirement.py").write_bytes(content["workspace_retirement.py"])
                 (home / "approval_helper.py").write_text("modified helper")
                 self.assertEqual(bridge.installed_build_identity()["build_code_integrity"], "mismatch")
                 (home / "approval_helper.py").write_bytes(content["approval_helper.py"])
@@ -62,6 +67,7 @@ class BridgeV6SecurityTests(unittest.TestCase):
             files = {
                 "bridge_sha256": "bridge.py",
                 "workspace_sha256": "workspace.py",
+                "workspace_retirement_sha256": "workspace_retirement.py",
                 "approval_helper_sha256": "approval_helper.py",
                 "trusted_operations_sha256": "trusted_operations.py",
                 "bridge_mailbox_inspector_sha256": "bridge_mailbox_inspector.py",
@@ -101,10 +107,11 @@ class BridgeV6SecurityTests(unittest.TestCase):
                     "trusted_operation_name": "conversation-workflows",
                     "trusted_operation_action": action,
                     "trusted_operation_sha256": "a" * 64}
-        for action in ("bridge-health", "bridge-disk", "bridge-worktrees", "bridge-static"):
+        for action in ("bridge-health", "bridge-disk"):
             self.assertTrue(bridge.conversation_inspection_preapproved(
                 request(action), cfg, plan(action)))
-        for action in ("bridge-core-tests", "bridge-mac-tests", "shell", "migrate"):
+        for action in ("bridge-worktrees", "bridge-static", "bridge-core-tests",
+                       "bridge-mac-tests", "shell", "migrate"):
             self.assertFalse(bridge.conversation_inspection_preapproved(
                 request(action), cfg, plan(action)))
         self.assertFalse(bridge.conversation_inspection_preapproved(

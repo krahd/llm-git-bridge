@@ -47,6 +47,28 @@ class UpgradeStageSourceTests(unittest.TestCase):
         self.assertEqual(self.config_path.read_bytes(), before)
         self.assertEqual(list(self.state.iterdir()), [])
 
+    def test_commit_versioned_config_is_accepted_without_mutation(self):
+        path = self.home / ".config/local-executor-bridge-releases" / ("a" * 40) / "config.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(self.config_path.read_bytes())
+        path.chmod(0o600)
+        before = path.read_bytes()
+        verify(path, self.expected, home=self.home)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_unversioned_or_redirected_release_config_refused(self):
+        parent = self.home / ".config/local-executor-bridge-releases"
+        invalid = parent / "not-a-revision" / "config.json"
+        invalid.parent.mkdir(parents=True)
+        invalid.write_bytes(self.config_path.read_bytes())
+        invalid.chmod(0o600)
+        with self.assertRaises(StageSourceError):
+            verify(invalid, self.expected, home=self.home)
+        alias = parent / ("b" * 40)
+        alias.symlink_to(invalid.parent, target_is_directory=True)
+        with self.assertRaises(StageSourceError):
+            verify(alias / "config.json", self.expected, home=self.home)
+
     def test_different_production_identity_is_rejected(self):
         for key in self.expected:
             with self.subTest(key=key):

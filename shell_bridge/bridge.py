@@ -482,7 +482,7 @@ def _trusted_workspace_coordinator(command: str, allowed_root: Path, state_dir: 
     return True
 
 CONVERSATION_PREAPPROVED_ACTIONS = frozenset({
-    "bridge-health", "bridge-disk", "bridge-worktrees", "bridge-static"
+    "bridge-health", "bridge-disk"
 })
 
 
@@ -2309,6 +2309,7 @@ def installed_build_identity() -> dict:
         expected = {
             "bridge_sha256": install / "bridge.py",
             "workspace_sha256": install / "workspace.py",
+            "workspace_retirement_sha256": install / "workspace_retirement.py",
             "approval_helper_sha256": install / "approval_helper.py",
             "trusted_operations_sha256": install / "trusted_operations.py",
             "bridge_mailbox_inspector_sha256": install / "bridge_mailbox_inspector.py",

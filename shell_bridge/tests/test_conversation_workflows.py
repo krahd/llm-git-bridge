@@ -118,6 +118,8 @@ class ConversationWorkflowTests(unittest.TestCase):
         install = (SOURCE.parent / "install.sh").read_text("utf-8")
         self.assertIn('REGISTER_CONVERSATION_WORKFLOWS', install)
         self.assertIn('conversation_workflows.py', install)
+        self.assertIn('cp "$SCRIPT_DIR/workspace_retirement.py" "$INSTALL_DIR/workspace_retirement.py"', install)
+        self.assertIn("'workspace_retirement_sha256'", install)
         self.assertIn('refusing agent-writable helper registration', install)
         self.assertIn('"executable_sha256":hashlib.sha256(executable.read_bytes())', install)
 

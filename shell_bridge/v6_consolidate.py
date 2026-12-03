@@ -45,6 +45,7 @@ ID_RE = re.compile(r"[A-Za-z0-9_-]{8,128}\Z")
 MANIFEST_FILES = {
     "bridge_sha256": "bridge.py",
     "workspace_sha256": "workspace.py",
+    "workspace_retirement_sha256": "workspace_retirement.py",
     "approval_helper_sha256": "approval_helper.py",
     "trusted_operations_sha256": "trusted_operations.py",
     "bridge_mailbox_inspector_sha256": "bridge_mailbox_inspector.py",
