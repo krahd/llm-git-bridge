@@ -337,7 +337,8 @@ cp "$SCRIPT_DIR/approval_helper.py" "$INSTALL_DIR/approval_helper.py"
 cp "$SCRIPT_DIR/trusted_operations.py" "$INSTALL_DIR/trusted_operations.py"
 cp "$SCRIPT_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/bridge_mailbox_inspector.py"
 cp "$SCRIPT_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/ssh_pinned_helper.py"
-chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py"
+cp "$SCRIPT_DIR/conversation_workflows.py" "$INSTALL_DIR/conversation_workflows.py"
+chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/conversation_workflows.py"
 SOURCE_COMMIT="$(git -C "$SCRIPT_DIR/.." rev-parse HEAD)"
 SOURCE_UPDATED_AT="$(git -C "$SCRIPT_DIR/.." show -s --format=%cI HEAD)"
 BRIDGE_VERSION="$(tr -d '\r\n' < "$SCRIPT_DIR/VERSION")"
@@ -411,6 +412,40 @@ if os.environ.get("REGISTER_MAILBOX_INSPECTOR") == "1":
         "executable_sha256":hashlib.sha256(executable.read_bytes()).hexdigest(),
         "permitted_roots":[str(Path.home())],
         "permitted_actions":["inspect"],
+    }
+    cfg["trusted_operations"]=ops
+# Operator-installed fixed actions remove recurring Terminal copy/paste.
+# This opt-in runs only in the independent installer, not through the mailbox.
+# The helper code is immutable within the staged release and its exact bytes
+# are SHA-256 pinned in the manifest-covered production config.
+if os.environ.get("REGISTER_CONVERSATION_WORKFLOWS") == "1":
+    executable=Path(install_dir)/"conversation_workflows.py"
+    root=Path(allowed).resolve()
+    if executable.is_symlink() or not executable.is_file():
+        raise SystemExit("fixed conversation workflow helper unavailable")
+    try:
+        executable.resolve().relative_to(root)
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("refusing agent-writable helper registration")
+    actions=["bridge-health","bridge-disk","bridge-worktrees",
+             "bridge-core-tests","bridge-mac-tests","bridge-static"]
+    ops=cfg.get("trusted_operations",{})
+    if not isinstance(ops,dict):
+        raise SystemExit("trusted operation registry is malformed")
+    existing=ops.get("conversation-workflows")
+    if existing is not None and (
+            not isinstance(existing,dict) or
+            existing.get("permitted_roots") != [str(root)] or
+            existing.get("permitted_actions") != actions):
+        raise SystemExit("conflicting conversation workflow registration; manual reconciliation required")
+    ops=dict(ops)
+    ops["conversation-workflows"]={
+        "executable":str(executable),
+        "executable_sha256":hashlib.sha256(executable.read_bytes()).hexdigest(),
+        "permitted_roots":[str(root)],
+        "permitted_actions":actions,
     }
     cfg["trusted_operations"]=ops
 # An opt-in operator-owned, host-pinned SSH policy may register a fixed,
