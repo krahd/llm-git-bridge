@@ -77,7 +77,11 @@ From a locally launched copy of the app, the operator may:
 4. review a full operator plan; the app captures exactly reviewed bytes in
    a private `operator-plans` directory instead of trusting a mutable
    conversation-generated plan file;
-5. obtain a fresh census fingerprint, inspect the exact plan, and locally
+5. qualify the **exact release commit on the operator Mac** through the app:
+   immutable source snapshots, fixed static checks and both suites. A private
+   qualification record binds the passing results to that commit and the
+   local macOS version; `migrate` refuses any unqualified commit;
+6. obtain a fresh census fingerprint, inspect the exact plan, and locally
    approve guarded `migrate`;
 6. independently `verify` the installed single owner; or select a run
    directory for explicit `rollback`;
