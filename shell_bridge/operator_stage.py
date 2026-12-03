@@ -37,7 +37,9 @@ def run(argv: list[str], *, timeout: int = 30, env: dict | None = None) -> str:
     cp = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                         env=env or {"PATH": PATH, "HOME": str(Path.home()),
                                     "GIT_LFS_SKIP_SMUDGE": "1",
-                                    "GIT_OPTIONAL_LOCKS": "0"})
+                                    "GIT_OPTIONAL_LOCKS": "0",
+                                    "GIT_CONFIG_GLOBAL": "/dev/null",
+                                    "GIT_CONFIG_NOSYSTEM": "1"})
     if cp.returncode != 0:
         raise v6.Hold("operator staging precondition or subprocess failed: " + argv[0])
     need(len(cp.stdout) < 128000, "stage subprocess output exceeds limit")
@@ -65,7 +67,8 @@ def source_snapshot(cfg: dict) -> tuple[Path, str]:
     source = Path(cfg["allowed_root"]) / "projects" / "llm-git-bridge"
     need(source.is_dir() and not source.is_symlink() and source.resolve() == source,
          "source bridge checkout missing or redirected")
-    git = lambda *args: run(["/usr/bin/git", "-C", str(source), *args])
+    git = lambda *args: run(["/usr/bin/git", "-C", str(source),
+                             "-c", "core.hooksPath=/dev/null", *args])
     need(git("remote", "get-url", "origin") in EXPECTED_ORIGINS,
          "bridge source has wrong origin")
     need(git("branch", "--show-current") == "main", "source must be main")
@@ -81,6 +84,57 @@ def source_snapshot(cfg: dict) -> tuple[Path, str]:
     need(remote.split("\t", 1)[0] == head,
          "live canonical GitHub main is different; qualification must be repeated")
     return source, head
+
+
+def source_sync_preview(cfg: dict) -> dict:
+    source = Path(cfg["allowed_root"]) / "projects" / "llm-git-bridge"
+    need(source.is_dir() and not source.is_symlink() and source.resolve() == source,
+         "source checkout missing or redirected")
+    git = lambda *args: run(["/usr/bin/git", "-C", str(source),
+                             "-c", "core.hooksPath=/dev/null", *args])
+    need(git("remote", "get-url", "origin") in EXPECTED_ORIGINS, "unexpected source origin")
+    need(git("branch", "--show-current") == "main", "source must be on main")
+    need(git("status", "--porcelain", "--untracked-files=no") == "",
+         "tracked source is dirty")
+    local = git("rev-parse", "HEAD")
+    remote = run(["/usr/bin/git", "ls-remote",
+                  "https://github.com/krahd/llm-git-bridge.git", "refs/heads/main"],
+                 timeout=30).split("\\t", 1)[0]
+    need(re.fullmatch(r"[0-9a-f]{40}", local) is not None and
+         re.fullmatch(r"[0-9a-f]{40}", remote) is not None,
+         "invalid Git revision")
+    return {"local_commit": local, "canonical_commit": remote,
+            "update_required": local != remote,
+            "action": "fast_forward_only", "never_reset_clean_or_force": True}
+
+
+def source_sync(cfg: dict, expected_local: str, expected_remote: str) -> dict:
+    summary = source_sync_preview(cfg)
+    need(summary["local_commit"] == expected_local and
+         summary["canonical_commit"] == expected_remote,
+         "source changed since operator review")
+    if not summary["update_required"]:
+        return {"status": "already_current", "commit": expected_remote}
+    source = Path(cfg["allowed_root"]) / "projects" / "llm-git-bridge"
+    env = {"PATH": PATH, "HOME": str(Path.home()),
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_OPTIONAL_LOCKS": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
+    git = lambda *args: run(["/usr/bin/git", "-C", str(source),
+                             "-c", "core.hooksPath=/dev/null", *args], env=env)
+    # Fetch only the canonical source URL and exact ref. No arbitrary remotes.
+    git("fetch", "--no-tags", "https://github.com/krahd/llm-git-bridge.git",
+        "refs/heads/main:refs/remotes/origin/main")
+    need(git("rev-parse", "refs/remotes/origin/main") == expected_remote,
+         "fetched remote no longer matches reviewed revision")
+    cp = subprocess.run(["/usr/bin/git", "-C", str(source),
+                         "merge-base", "--is-ancestor", expected_local, expected_remote],
+                        env=env, capture_output=True, timeout=15)
+    need(cp.returncode == 0, "canonical main cannot fast-forward; preserve local changes")
+    git("merge", "--ff-only", expected_remote)
+    need(git("rev-parse", "HEAD") == expected_remote,
+         "fast-forward result differs from approved commit")
+    return {"status": "fast_forwarded", "commit": expected_remote,
+            "untracked_worktrees_preserved": True}
 
 
 def plan_for(home: Path, cfg: dict, commit: str) -> dict:
@@ -114,7 +168,8 @@ def stage(home: Path, cfg_path: Path, cfg: dict, source: Path,
     with tempfile.TemporaryDirectory(prefix="operator-stage-", dir=parent) as temp:
         immutable = Path(temp) / "source"
         env = {"PATH": PATH, "HOME": str(home), "GIT_LFS_SKIP_SMUDGE": "1",
-               "GIT_OPTIONAL_LOCKS": "0"}
+               "GIT_OPTIONAL_LOCKS": "0",
+               "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         run(["/usr/bin/git", "clone", "--local", "--no-hardlinks", "--no-checkout",
              str(source), str(immutable)], timeout=90, env=env)
         run(["/usr/bin/git", "-C", str(immutable), "checkout", "--detach", commit],
@@ -164,13 +219,21 @@ def stage(home: Path, cfg_path: Path, cfg: dict, source: Path,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["preview", "stage"])
+    parser.add_argument("command", choices=["preview", "stage", "sync-preview", "sync"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
+    parser.add_argument("--expected-local", help="exact local SHA from reviewed sync preview")
     args = parser.parse_args(argv)
     need(sys.platform == "darwin", "operator staging requires macOS")
     v6.verify_operator_context(v6.Host())
     home = Path.home().resolve()
     cfg_path, cfg = read_current_config(home)
+    if args.command == "sync-preview":
+        print(json.dumps(source_sync_preview(cfg), sort_keys=True))
+        return 0
+    if args.command == "sync":
+        need(args.expected and args.expected_local, "sync requires two approved revisions")
+        print(json.dumps(source_sync(cfg, args.expected_local, args.expected), sort_keys=True))
+        return 0
     source, commit = source_snapshot(cfg)
     plan = plan_for(home, cfg, commit)
     if args.command == "preview":
