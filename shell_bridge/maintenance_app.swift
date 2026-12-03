@@ -256,11 +256,12 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func runWithFreshCensus(_ buildArgs: @escaping (String) -> [String]) {
+    private func runWithFreshCensus(_ trustedController: String,
+                                    _ buildArgs: @escaping (String) -> [String]) {
         guard let selectedPlan = currentPlan else {
             append("Review an operator plan first."); return
         }
-        process(controller, ["census"]) { code, text in
+        process(trustedController, ["census"]) { code, text in
             guard code == 0, let data = text.data(using: .utf8),
                   let report = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let fingerprint = report["fingerprint"] as? String,
@@ -281,7 +282,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                            "Exact operator plan:\n" + exactPlan +
                            "\nCensus fingerprint: " + fingerprint +
                            "\nThe existing controller will independently recheck all state.") {
-                self.process(self.controller, next)
+                self.process(trustedController, next)
             }
         }
     }
@@ -296,6 +297,37 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             return nil
         }
         return commit
+    }
+
+    private func verifiedReleaseArtifact(_ relative: String, _ digestKey: String) -> String? {
+        guard let selected = currentPlan, let planData = try? Data(contentsOf: selected),
+              planData.count < 64_000,
+              let plan = try? JSONSerialization.jsonObject(with: planData) as? [String: Any],
+              let commit = plan["release_commit"] as? String,
+              commit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
+              let directory = plan["release_dir"] as? String else { return nil }
+        let expectedDirectory = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(".local/share/local-executor-bridge-releases/" + commit,
+                                    isDirectory: true)
+        let base = URL(fileURLWithPath: directory, isDirectory: true)
+        guard base.standardizedFileURL == expectedDirectory.standardizedFileURL,
+              base.resolvingSymlinksInPath() == base.standardizedFileURL else {
+            return nil
+        }
+        let manifestURL = base.appendingPathComponent("install-manifest.json")
+        guard manifestURL.resolvingSymlinksInPath() == manifestURL.standardizedFileURL,
+              let manifestData = try? Data(contentsOf: manifestURL), manifestData.count < 64_000,
+              let manifest = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
+              manifest["source_commit"] as? String == commit,
+              let digest = manifest[digestKey] as? String,
+              digest.count == 64 else { return nil }
+        let file = base.appendingPathComponent(relative)
+        guard file.resolvingSymlinksInPath() == file.standardizedFileURL,
+              let data = try? Data(contentsOf: file), data.count < 2_000_000 else {
+            return nil
+        }
+        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return actual == digest ? file.path : nil
     }
 
     private func qualificationURL(_ commit: String) -> URL {
@@ -359,6 +391,11 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             append("Exact source already qualified on this macOS installation: " + commit)
             return
         }
+        guard let trustedWorkflow = verifiedReleaseArtifact(
+                "conversation_workflows.py", "conversation_workflows_sha256") else {
+            append("HOLD: staged release helper is missing, redirected or differs from its manifest.")
+            return
+        }
         let actions = ["bridge-static", "bridge-core-tests", "bridge-mac-tests"]
         let description = "Run fixed source checks and both Python suites on this Mac.\\n" +
                           "Expected canonical commit: " + commit +
@@ -372,7 +409,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                 return
             }
             let action = actions[index]
-            self.process(self.workflow, [action, self.root]) { status, report in
+            self.process(trustedWorkflow, [action, self.root]) { status, report in
                 guard status == 0, let data = report.data(using: .utf8),
                       let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       value["source_commit"] as? String == commit,
@@ -398,14 +435,24 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             append("HOLD: run Qualify release on Mac for this exact source before migration.")
             return
         }
-        runWithFreshCensus { fingerprint in
+        guard let trustedController = verifiedReleaseArtifact(
+                "v6_consolidate.py", "v6_consolidate_sha256") else {
+            append("HOLD: staged migration controller differs from exact release manifest.")
+            return
+        }
+        runWithFreshCensus(trustedController) { fingerprint in
             ["migrate", "--plan", plan.path, "--fingerprint", fingerprint]
         }
     }
 
     @objc private func verify() {
         guard let plan = currentPlan else { append("No reviewed plan selected."); return }
-        process(controller, ["verify", "--plan", plan.path])
+        guard let trustedController = verifiedReleaseArtifact(
+                "v6_consolidate.py", "v6_consolidate_sha256") else {
+            append("HOLD: no manifest-verified release controller.")
+            return
+        }
+        process(trustedController, ["verify", "--plan", plan.path])
     }
 
     @objc private func rollback() {
