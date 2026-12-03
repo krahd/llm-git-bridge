@@ -104,8 +104,10 @@ its advisory `conversation_capabilities.trusted_operations` may list
 `conversation-workflows`. Only then may a client submit one of the fixed
 `bridge-health`, `bridge-disk`, `bridge-worktrees`, `bridge-static`,
 `bridge-core-tests` or `bridge-mac-tests` actions. They require a
-new logical `operation_id` and native per-invocation operator approval;
-no agent controls executable paths, shell arguments, test selectors or remote
+new logical `operation_id`; four fixed inspection actions may be
+operator-preapproved at installation, while both test actions require fresh
+native approval. The advertised `preapproved_actions` must match the action
+exactly; no agent controls executable paths, shell arguments, test selectors or remote
 network endpoints. A capability missing from the installed health report is
 **not** available merely because its source code appears on GitHub.
 
