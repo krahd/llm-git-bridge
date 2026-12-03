@@ -144,12 +144,36 @@ def run_tests(action: str, repo: Path, head: str) -> dict:
     require(sys.version_info >= (3, 11), "Python 3.11 or newer required")
     suite = "tests" if action == "bridge-core-tests" else "shell_bridge/tests"
     with tempfile.TemporaryDirectory(prefix="conversation-qualify-") as temporary:
-        scratch = Path(temporary).resolve()
+        private = Path(temporary).resolve()
+        isolated = private / "source"
+        scratch = private / "scratch"
+        scratch.mkdir(mode=0o700)
+        # Test immutable Git object content, not a concurrently agent-writable
+        # working tree. Do not smudge LFS or execute hooks from that checkout.
+        clone_env = {"PATH": SAFE_PATH, "HOME": str(scratch),
+                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                     "GIT_LFS_SKIP_SMUDGE": "1", "GIT_OPTIONAL_LOCKS": "0"}
+        clone = subprocess.run([
+            "/usr/bin/git", "-c", "core.hooksPath=/dev/null",
+            "clone", "--local", "--no-hardlinks", "--no-checkout",
+            str(repo), str(isolated)],
+            env=clone_env, capture_output=True, timeout=45)
+        require(clone.returncode == 0, "operator-private source snapshot failed")
+        checkout = subprocess.run([
+            "/usr/bin/git", "-C", str(isolated), "-c", "core.hooksPath=/dev/null",
+            "checkout", "--detach", head],
+            env=clone_env, capture_output=True, timeout=45)
+        require(checkout.returncode == 0, "source snapshot checkout failed")
+        actual = subprocess.run(["/usr/bin/git", "-C", str(isolated),
+                                 "rev-parse", "HEAD"],
+                                env=clone_env, capture_output=True, text=True, timeout=15)
+        require(actual.returncode == 0 and actual.stdout.strip() == head,
+                "source snapshot hash mismatch")
         env = sandbox_env(scratch)
         command = ["/usr/bin/sandbox-exec", "-p",
-                   profile(repo, scratch, Path.home().resolve()),
+                   profile(isolated, scratch, Path.home().resolve()),
                    sys.executable, "-m", "unittest", "discover", "-s", suite, "-q"]
-        result = run_bounded(command, repo, env, TEST_TIMEOUT, scratch / "result.log")
+        result = run_bounded(command, isolated, env, TEST_TIMEOUT, scratch / "result.log")
     result.update({"action": action, "source_commit": head,
                    "environment": "macOS Seatbelt, fixed source read, scratch-only write, no external network"})
     return result
