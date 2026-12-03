@@ -1,0 +1,228 @@
+import AppKit
+import Foundation
+
+/// Independent operator UI. It never reads the bridge mailbox and never
+/// installs a second LaunchAgent. The guarded v6 controller retains authority.
+final class MaintenanceController: NSObject, NSApplicationDelegate {
+    private let info = Bundle.main.infoDictionary ?? [:]
+    private var window: NSWindow!
+    private var output: NSTextView!
+    private var busy = false
+    private var currentPlan: URL?
+
+    private var python: String { info["MaintenancePythonPath"] as? String ?? "" }
+    private var controller: String { info["MaintenanceControllerPath"] as? String ?? "" }
+    private var workspace: String { info["MaintenanceWorkspacePath"] as? String ?? "" }
+    private var state: String { info["MaintenanceStateDir"] as? String ?? "" }
+    private var root: String { info["MaintenanceAllowedRoot"] as? String ?? "" }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        window = NSWindow(contentRect: NSRect(x: 200, y: 180, width: 850, height: 610),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                          backing: .buffered, defer: false)
+        window.title = "Local Executor Bridge — operator maintenance"
+        window.minSize = NSSize(width: 710, height: 480)
+        let content = NSView(frame: window.contentView!.bounds)
+        content.autoresizingMask = [.width, .height]
+        window.contentView = content
+
+        let explanation = NSTextField(labelWithString:
+            "Runs locally after your explicit review. No mailbox requests, daemon self-upgrade or automatic deletion.")
+        explanation.frame = NSRect(x: 22, y: 548, width: 800, height: 25)
+        explanation.autoresizingMask = [.width, .minYMargin]
+        content.addSubview(explanation)
+
+        let actions: [(String, Selector)] = [
+            ("Read-only census", #selector(census)),
+            ("Review upgrade plan", #selector(choosePlan)),
+            ("Migrate reviewed release", #selector(migrate)),
+            ("Verify installed owner", #selector(verify)),
+            ("Review rollback", #selector(rollback)),
+            ("Review worktree candidates", #selector(candidates))
+        ]
+        for (i, item) in actions.enumerated() {
+            let button = NSButton(title: item.0, target: self, action: item.1)
+            button.bezelStyle = .rounded
+            let col = i % 3, row = i / 3
+            button.frame = NSRect(x: 22 + col * 270, y: 503 - row * 45,
+                                  width: 255, height: 32)
+            button.autoresizingMask = [.minYMargin]
+            content.addSubview(button)
+        }
+
+        let scroll = NSScrollView(frame: NSRect(x: 22, y: 22, width: 805, height: 377))
+        scroll.autoresizingMask = [.width, .height]
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        output = NSTextView(frame: scroll.bounds)
+        output.isEditable = false
+        output.isSelectable = true
+        output.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        scroll.documentView = output
+        content.addSubview(scroll)
+        append("Operator-only controller. Actions start only after an explicit local click.\n")
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func append(_ text: String) {
+        DispatchQueue.main.async {
+            self.output.string += text + "\n"
+            self.output.scrollToEndOfDocument(nil)
+        }
+    }
+
+    private func process(_ script: String, _ arguments: [String],
+                         completion: ((Int32, String) -> Void)? = nil) {
+        guard !busy else { append("Another operator action is still running."); return }
+        guard python.hasPrefix("/") && script.hasPrefix("/") else {
+            append("HOLD: installed operator paths are invalid.")
+            return
+        }
+        busy = true
+        let invocation = [script] + arguments
+        append("Executing reviewed local operation: " + arguments.first! + "\n")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: self.python)
+            task.arguments = invocation
+            task.standardInput = FileHandle.nullDevice
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = pipe
+            // Do not inherit credential-bearing environment from a caller.
+            task.environment = [
+                "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                "HOME": NSHomeDirectory(),
+                "PYTHONDONTWRITEBYTECODE": "1"
+            ]
+            var status: Int32 = 3
+            var message = ""
+            do {
+                try task.run()
+                let raw = pipe.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                status = task.terminationStatus
+                if raw.count > 2_000_000 {
+                    message = "HOLD: output exceeded review limit."
+                    status = 3
+                } else {
+                    message = String(decoding: raw, as: UTF8.self)
+                }
+            } catch {
+                message = "HOLD: failed to start operator controller: " + error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                self.busy = false
+                self.append("Exit code: \(status)\n" + message)
+                completion?(status, message)
+            }
+        }
+    }
+
+    @objc private func census() {
+        process(controller, ["census"])
+    }
+
+    private func chooseFile(directory: Bool) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = directory
+        panel.canChooseFiles = !directory
+        panel.allowsMultipleSelection = false
+        panel.message = directory ? "Select one Git repository for read-only lifecycle review" :
+                                    "Select a previously reviewed operator-owned upgrade plan JSON"
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    private func review(_ heading: String, _ text: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = heading
+        alert.informativeText = text
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Approve once")
+        // No default destructive action. The review is this exact local UI.
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    @objc private func choosePlan() {
+        guard let url = chooseFile(directory: false) else { return }
+        guard url.pathExtension == "json", let data = try? Data(contentsOf: url),
+              data.count < 64_000,
+              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              value["keeper_label"] as? String == "net.laurenzo.local-executor-bridge",
+              let release = value["release_commit"] as? String, release.count == 40 else {
+            append("HOLD: invalid or oversized upgrade plan.")
+            return
+        }
+        let rendered = String(data: data, encoding: .utf8) ?? ""
+        append("PLAN REVIEW: " + url.path + "\n" + rendered)
+        if review("Select this exact operator plan?", rendered) {
+            currentPlan = url
+            append("Plan selected for future explicit migration; no changes made.")
+        }
+    }
+
+    private func runWithFreshCensus(_ buildArgs: @escaping (String) -> [String]) {
+        guard currentPlan != nil else { append("Review an operator plan first."); return }
+        process(controller, ["census"]) { code, text in
+            guard code == 0, let data = text.data(using: .utf8),
+                  let report = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let fingerprint = report["fingerprint"] as? String,
+                  fingerprint.count == 64 else {
+                self.append("HOLD: census did not establish a verified fingerprint.")
+                return
+            }
+            let plan = self.currentPlan!.path
+            let next = buildArgs(fingerprint)
+            self.append("Selected plan: " + plan)
+            if self.review("Execute high-impact operator action?",
+                           "Plan: " + plan + "\nCensus fingerprint: " + fingerprint +
+                           "\nThe existing controller will independently recheck all state.") {
+                self.process(self.controller, next)
+            }
+        }
+    }
+
+    @objc private func migrate() {
+        guard let plan = currentPlan else { append("No reviewed plan selected."); return }
+        runWithFreshCensus { fingerprint in
+            ["migrate", "--plan", plan.path, "--fingerprint", fingerprint]
+        }
+    }
+
+    @objc private func verify() {
+        guard let plan = currentPlan else { append("No reviewed plan selected."); return }
+        process(controller, ["verify", "--plan", plan.path])
+    }
+
+    @objc private func rollback() {
+        guard let directory = chooseFile(directory: true) else { return }
+        append("Rollback candidate: " + directory.path)
+        if review("Review operator rollback",
+                  "Reverse only the controller's logged filesystem actions for:\n" +
+                  directory.path + "\nServices remain disabled after rollback.") {
+            process(controller, ["rollback", "--run", directory.path])
+        }
+    }
+
+    @objc private func candidates() {
+        guard let directory = chooseFile(directory: true) else { return }
+        let url = directory.standardizedFileURL.path
+        let approved = URL(fileURLWithPath: root).standardizedFileURL.path
+        guard url != approved && url.hasPrefix(approved + "/") else {
+            append("HOLD: repository is outside configured allowed root.")
+            return
+        }
+        process(workspace, ["--state-dir", state, "lifecycle", "--repo", url,
+                             "--candidates", "--candidate-limit", "30"])
+        append("This is read-only age triage. The operator-only GC gate is unchanged.")
+    }
+}
+
+let app = NSApplication.shared
+let delegate = MaintenanceController()
+app.delegate = delegate
+app.run()
