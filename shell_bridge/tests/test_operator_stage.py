@@ -63,7 +63,7 @@ class OperatorStageTests(unittest.TestCase):
 
     def test_sync_preview_parses_live_remote_sha_and_never_changes_checkout(self):
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
+            root = Path(d).resolve()
             repo = root / "projects/llm-git-bridge"
             repo.mkdir(parents=True)
             source_commit = "a" * 40
@@ -88,7 +88,7 @@ class OperatorStageTests(unittest.TestCase):
 
     def test_source_identity_is_pinned_to_live_canonical_main(self):
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
+            root = Path(d).resolve()
             repo = root / "projects/llm-git-bridge"
             repo.mkdir(parents=True)
             cfg = {"allowed_root": str(root)}
