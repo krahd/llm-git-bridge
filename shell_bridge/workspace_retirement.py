@@ -7,6 +7,7 @@ Receipts, local branches, remote checkpoint branches, and LFS objects survive.
 from __future__ import annotations
 
 import calendar
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ import time
 from pathlib import Path
 
 HASH = re.compile(r"[0-9a-f]{40}\Z")
+JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 LFS_POINTER = re.compile(
     rb"version https://git-lfs.github.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize ([0-9]+)\n?\Z"
 )
@@ -177,7 +179,7 @@ def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
               allow_legacy: bool) -> tuple[dict, Path, Path]:
     _need(w, retention_days >= DEFAULT_RETENTION_DAYS,
           "retention below 14 days is prohibited")
-    _need(w, bool(job_id) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", job_id) is not None,
+    _need(w, isinstance(job_id, str) and JOB_ID.fullmatch(job_id) is not None,
           "exact job ID required")
     job = w.load_job(state, job_id)
     repo = w.repo_root(Path(repo_arg))
@@ -281,20 +283,92 @@ def _require_operator(w) -> None:
     _need(w, sys.stdin.isatty() and sys.stdout.isatty(),
           "local interactive operator terminal required; not a mailbox command")
     _need(w, platform.system() == "Darwin", "retirement is macOS operator-only")
-    _need(w, not os.environ.get("_LOCAL_EXECUTOR_NESTED_VALIDATION"), "bridge process cannot retire worktrees")
-    # The known production service must not be loaded, even if currently idle.
-    cmd = ["/bin/launchctl", "print", f"gui/{os.getuid()}/net.laurenzo.local-executor-bridge"]
-    cp = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        check=False, timeout=15)
-    _need(w, cp.returncode != 0, "production bridge LaunchAgent is loaded; stop via operator procedure")
-    processes = subprocess.run(["/bin/ps", "-axo", "command="], stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, check=False, timeout=20)
-    _need(w, processes.returncode == 0 and not processes.stderr,
-          "cannot verify bridge process quiescence")
-    _need(w, not any(re.search(rb"(?:^|[\s/])bridge\.py\s+daemon(?:\s|$)", line)
-                     for line in processes.stdout.splitlines()),
-          "bridge daemon process still running")
+    _need(w, not any(os.environ.get(key) for key in (
+          "_LOCAL_EXECUTOR_NESTED_VALIDATION", "CHATGPT_SHELL_BRIDGE_REQUEST_ID",
+          "LOCAL_EXECUTOR_CALLER_BRIDGE_INSTANCE_ID", "LOCAL_EXECUTOR_CALLER_STATE_DIR",
+          "LOCAL_EXECUTOR_CALLER_DRIVE_ROOT_FOLDER_ID")),
+          "bridge process cannot retire worktrees")
+    import v6_consolidate as v6
+    host = v6.Host()
+    try:
+        v6.verify_operator_context(host)
+        loaded = host.launchctl_list()
+        # A failed launchctl query is never evidence of absence. The canonical
+        # host adapter checks the exit status and filters known bridge labels.
+        _need(w, not loaded, "production or legacy bridge LaunchAgent is loaded; stop via operator procedure")
+        processes = host.processes()
+        _need(w, not any(v6.DAEMON_RE.search(command)
+                         for _, _, command in processes.values()),
+              "bridge daemon process still running")
+    except (v6.Hold, OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise w.WorkspaceError("cannot establish independent operator quiescence: " + str(exc)) from exc
     _need(w, Path("/usr/sbin/lsof").is_file(), "lsof unavailable for open-handle check")
+
+
+def _check_quiescent_state(w, state: Path) -> None:
+    import v6_consolidate as v6
+    _need(w, state.is_dir() and not state.is_symlink() and state.resolve() == state,
+          "production journal is missing or redirected")
+    try:
+        journal = v6.journal_activity(state)
+        approvals = v6.approval_activity(state, time.time())
+    except (v6.Hold, OSError, ValueError) as exc:
+        raise w.WorkspaceError("cannot inspect live retirement state: " + str(exc)) from exc
+    _need(w, not journal["active_markers"] and not journal["started_unfinished"],
+          "production journal has active or unfinished STARTED requests")
+    _need(w, not approvals["unexpired"] and not approvals["unverifiable"],
+          "production journal has actionable or unverifiable approvals")
+
+
+@contextmanager
+def _operator_mutation(w, state: Path):
+    """Serialize retirement with the canonical independent migration controller."""
+    import v6_consolidate as v6
+    home = Path.home().resolve()
+    _need(w, state == home / ".local/state/chatgpt-shell-bridge",
+          "retirement requires the canonical production journal")
+    try:
+        with v6.operator_mutation_guard(home):
+            _require_operator(w)
+            _check_quiescent_state(w, state)
+            yield
+    except (v6.Hold, OSError, ValueError) as exc:
+        raise w.WorkspaceError("independent operator mutation held: " + str(exc)) from exc
+
+
+def _interactive_confirmation(w, job: dict, repo: Path, wt: Path, stats: dict,
+                              receipt_present: bool) -> None:
+    # The human authorisation is read from the actual controlling terminal,
+    # never from a mailbox, redirected stdin, argument or generated token.
+    review = {"job_id": job["job_id"], "repository": str(repo), "worktree": str(wt),
+              "checkpoint": job["last_remote_checkpoint"],
+              "integration_commit": job["integration_commit"],
+              "receipt_present": receipt_present, "inspection": stats,
+              "effect": "remove this one checkout; preserve local/remote refs, receipts and LFS store"}
+    expected = "RETIRE " + job["job_id"]
+    with open("/dev/tty", "w", encoding="utf-8", buffering=1) as tty:
+        tty.write(json.dumps(review, sort_keys=True, indent=2) + "\n")
+        tty.write("Type " + expected + " to approve this exact inspected job, or anything else to cancel: ")
+        tty.flush()
+    with open("/dev/tty", "r", encoding="utf-8") as tty:
+        answer = tty.readline(160)
+    _need(w, answer.rstrip("\r\n") == expected, "operator cancelled exact-job retirement")
+
+
+def _volume_available(path: Path) -> int | None:
+    try:
+        info = os.statvfs(path)
+        return info.f_bavail * info.f_frsize
+    except OSError:
+        return None
+
+
+def _volume_measurement(before: int | None, after: int | None) -> dict:
+    if before is None or after is None:
+        return {"status": "unavailable", "attribution": "not_measured"}
+    return {"status": "observed", "available_before_bytes": before,
+            "available_after_bytes": after, "available_delta_bytes": after - before,
+            "attribution": "volume_observation_only_not_exclusive_to_retirement"}
 
 
 def _check_handles(w, wt: Path) -> None:
@@ -341,11 +415,14 @@ def _reconcile_removal_intent(w, args, state: Path) -> dict | None:
     job["retirement_reconciled_at"] = w.now_iso()
     job["gc_remote_deleted"] = False
     job["retirement_audit"] = intent.get("inspection", {})
+    job["retirement_audit"]["volume_measurement"] = {
+        "status": "unavailable", "attribution": "interrupted_operation_not_measured"}
     job.pop("retirement_intent", None)
     w.save_job(state, job)
     return {"job": args.job, "retired": True, "reconciled_after_interruption": True,
             "local_branch_kept": True, "remote_branch_kept": True,
-            "receipt_kept": True, "lfs_store_kept": True}
+            "receipt_kept": receipt.is_file(), "lfs_store_kept": True,
+            "metadata": job["retirement_audit"]}
 
 
 def _restore_interrupted_lock(w, args, state: Path) -> None:
@@ -384,18 +461,29 @@ def _retire_locked(w, args, state: Path) -> dict:
     stats = _check_checkout(w, repo, wt)
     _check_handles(w, wt)
     _require_operator(w)
-    # Recheck state and open handles immediately before unlock/remove.
-    _check_checkout(w, repo, wt)
+    if getattr(args, "interactive_confirm", False):
+        _interactive_confirmation(w, job, repo, wt, stats,
+                                  w._receipt_file(state, args.job).is_file())
+    # The entire exact identity and all preservation checks must still hold
+    # after the operator's review. No stale approval may authorise a new job.
+    current, current_repo, current_wt = _snapshot(
+        w, state, args.job, args.repo, args.retention_days, args.allow_legacy)
+    _need(w, current == job and current_repo == repo and current_wt == wt,
+          "exact job metadata or checkout identity changed after inspection")
+    stats = _check_checkout(w, repo, wt)
     _check_handles(w, wt)
     _check_remote(w, state, job, repo, args.allow_legacy)
     _require_operator(w)
+    _check_quiescent_state(w, state)
+    before = _volume_available(wt.parent)
     # A durable exact-job intent is written only *after* all validation.
     # If interrupted between Git removal and final metadata commit, the
     # operator can reconcile absence without resubmitting the deletion.
     job["retirement_intent"] = {"job_id": args.job,
         "checkpoint": job["last_remote_checkpoint"],
         "integration_commit": job["integration_commit"],
-        "inspection": stats, "created_at": w.now_iso()}
+        "inspection": stats, "volume_available_before_bytes": before,
+        "created_at": w.now_iso()}
     w.save_job(state, job)
     w.git(repo, "worktree", "unlock", str(wt))
     try:
@@ -420,28 +508,41 @@ def _retire_locked(w, args, state: Path) -> dict:
     job["gc_remote_deleted"] = False
     job["retirement_audit"] = {"tracked": stats["tracked"], "lfs_objects": stats["lfs_objects"],
                                "verified_lfs_bytes": stats["verified_lfs_bytes"],
-                               "lfs_pointer_only": stats["lfs_pointer_only"]}
+                               "lfs_pointer_only": stats["lfs_pointer_only"],
+                               "volume_measurement": _volume_measurement(
+                                   before, _volume_available(wt.parent))}
     w.save_job(state, job)
     return {"job": args.job, "retired": True, "metadata": job["retirement_audit"],
             "local_branch_kept": True, "remote_branch_kept": True,
-            "receipt_kept": True, "lfs_store_kept": True}
+            "receipt_kept": receipt.is_file(), "lfs_store_kept": True}
 
 
 def gc_jobs(args, w):
     """Maintenance entry point. No broad delete; one exact audited job only."""
     if not getattr(args, "enable_maintenance_gc", False):
         raise w.WorkspaceError("destructive workspace GC is frozen; local operator must opt in")
-    _need(w, bool(getattr(args, "job", None)) and bool(getattr(args, "repo", None)),
-          "exact --repo and --job required; repository-wide GC is prohibited")
+    _need(w, isinstance(getattr(args, "job", None), str) and
+          JOB_ID.fullmatch(args.job) is not None and bool(getattr(args, "repo", None)),
+          "exact safe --repo and --job required; repository-wide GC is prohibited")
     _need(w, not getattr(args, "delete_remote_branch", False),
           "remote branch deletion prohibited during retirement")
-    _need(w, getattr(args, "confirm_job", None) == args.job,
-          "explicit --confirm-job matching exact job ID is required")
+    interactive = getattr(args, "interactive_confirm", False)
+    if interactive:
+        _need(w, getattr(args, "confirm_job", None) is None,
+              "interactive review cannot be combined with prefilled --confirm-job")
+    else:
+        _need(w, getattr(args, "confirm_job", None) == args.job,
+              "explicit --confirm-job matching exact job ID is required")
     _require_operator(w)
     state = w.state_root(args.state_dir)
-    lock = w._lock(state / "workspaces" / "locks" / f"job-{args.job}.lock", nonblocking=True)
-    try:
+    with _operator_mutation(w, state):
+        lock = w._lock(state / "workspaces" / "locks" / f"job-{args.job}.lock", nonblocking=True)
         try:
+            if interactive:
+                # Interrupted deletion has a different recovery workflow.
+                # Do not reinterpret a new UI confirmation as recovery approval.
+                _need(w, not w.load_job(state, args.job).get("retirement_intent"),
+                      "interrupted retirement requires independent operator reconciliation")
             recovered = _reconcile_removal_intent(w, args, state)
             if recovered is not None:
                 return [recovered]
@@ -451,8 +552,8 @@ def gc_jobs(args, w):
             raise
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
             raise w.WorkspaceError("retirement inspection failed; no success claimed: " + str(exc)) from exc
-    finally:
-        lock.close()
+        finally:
+            lock.close()
 
 
 def lifecycle_status(args, w) -> dict:

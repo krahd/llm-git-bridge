@@ -851,6 +851,7 @@ def main():
     p.add_argument("--repo",required=True); p.add_argument("--job",required=True)
     p.add_argument("--retention-days",type=int,default=14)
     p.add_argument("--confirm-job", help="repeat the exact job ID before retirement")
+    p.add_argument("--interactive-confirm",action="store_true",help="inspect first and require exact typed confirmation from the real local terminal")
     p.add_argument("--allow-legacy",action="store_true",help="explicitly allow pre-receipt integration only")
     p.add_argument("--delete-remote-branch",action="store_true",help="unsupported; remote branches are always kept")
     p.add_argument("--enable-maintenance-gc",action="store_true",help="local operator only; never through remote bridge")

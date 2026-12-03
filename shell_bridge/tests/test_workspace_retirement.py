@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import io
 import json
 import os
@@ -15,6 +16,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import workspace as w
 import workspace_retirement as ret
+import v6_consolidate as v6
 
 
 def run(*args):
@@ -23,6 +25,12 @@ def run(*args):
 
 class RetireTests(unittest.TestCase):
     def setUp(self):
+        # Disposable tests may exercise Git removal but never lock the real
+        # operator vault or inspect the actual production journal.
+        guard = patch.object(ret, "_operator_mutation", side_effect=lambda *a: nullcontext())
+        quiet = patch.object(ret, "_check_quiescent_state")
+        guard.start(); quiet.start()
+        self.addCleanup(guard.stop); self.addCleanup(quiet.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.seed = self.root / "seed"
@@ -219,13 +227,13 @@ class RetireTests(unittest.TestCase):
             patch.object(ret.sys, "stdout", tty),
             patch.object(ret.platform, "system", return_value="Darwin"),
             patch.dict(os.environ, {"_LOCAL_EXECUTOR_NESTED_VALIDATION": ""}),
-            patch.object(ret.subprocess, "run",
-                         return_value=subprocess.CompletedProcess([], 0)) as child,
+            patch.object(v6, "verify_operator_context"),
+            patch.object(v6.Host, "launchctl_list",
+                         return_value={"net.laurenzo.local-executor-bridge": 42}) as loaded,
         ):
-            with self.assertRaisesRegex(w.WorkspaceError, "production bridge LaunchAgent is loaded"):
+            with self.assertRaisesRegex(w.WorkspaceError, "bridge LaunchAgent is loaded"):
                 ret._require_operator(w)
-            child.assert_called_once()
-            self.assertEqual(child.call_args.args[0][0], "/bin/launchctl")
+            loaded.assert_called_once()
         self.assertTrue(self.wt.exists())
 
     def test_retire_exact_job_works_with_verified_disposable_git_repo(self):
@@ -251,6 +259,60 @@ class RetireTests(unittest.TestCase):
             with self.assertRaisesRegex(w.WorkspaceError,"already released"):
                 self.gc()
         self.assertTrue(self.receipt.exists())
+
+    def test_malformed_exact_job_never_opens_a_lock_or_reads_metadata(self):
+        with patch.object(w, "_lock") as lock, patch.object(w, "load_job") as load:
+            for bad in ("../other", "a/b", "/tmp/file", "", "." * 129):
+                with self.assertRaisesRegex(w.WorkspaceError, "exact safe"):
+                    self.gc(job=bad, confirm_job=bad)
+            lock.assert_not_called()
+            load.assert_not_called()
+        self.assertTrue(self.wt.exists())
+
+    def test_failed_launchctl_query_is_not_evidence_of_unloaded_service(self):
+        tty = Mock()
+        tty.isatty.return_value = True
+        with patch.object(ret.sys, "stdin", tty), patch.object(ret.sys, "stdout", tty), \
+             patch.object(ret.platform, "system", return_value="Darwin"), \
+             patch.dict(os.environ, {}, clear=True), patch.object(v6, "verify_operator_context"), \
+             patch.object(v6.Host, "launchctl_list", side_effect=v6.Hold("query failed")):
+            with self.assertRaisesRegex(w.WorkspaceError, "cannot establish"):
+                ret._require_operator(w)
+
+    def test_interactive_confirmation_refuses_prefilled_consent(self):
+        with self.assertRaisesRegex(w.WorkspaceError, "prefilled"):
+            self.gc(interactive_confirm=True)
+        self.assertTrue(self.wt.exists())
+
+    def test_interactive_cancellation_preserves_checkout_and_intent_absence(self):
+        with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_interactive_confirmation",
+                          side_effect=w.WorkspaceError("operator cancelled")) as review:
+            with self.assertRaisesRegex(w.WorkspaceError, "operator cancelled"):
+                self.gc(interactive_confirm=True, confirm_job=None)
+            review.assert_called_once()
+        self.assertTrue(self.wt.exists())
+        self.assertFalse(w.load_job(self.state,self.job["job_id"]).get("retirement_intent"))
+
+    def test_interactive_review_cannot_reuse_changed_job_metadata(self):
+        def alter(*args):
+            job = w.load_job(self.state, self.job["job_id"])
+            job["review_race"] = True
+            w.save_job(self.state, job)
+        with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_interactive_confirmation", side_effect=alter):
+            with self.assertRaisesRegex(w.WorkspaceError, "identity changed"):
+                self.gc(interactive_confirm=True, confirm_job=None)
+        self.assertTrue(self.wt.exists())
+
+    def test_volume_measurement_does_not_claim_exclusive_recovered_bytes(self):
+        self.assertEqual(ret._volume_measurement(100, 80)["available_delta_bytes"], -20)
+        self.assertEqual(ret._volume_measurement(None, 80)["status"], "unavailable")
+        with patch.object(ret,"_require_operator"), patch.object(ret,"_check_handles"), \
+             patch.object(ret,"_volume_available",side_effect=[100,150]):
+            result=self.gc()[0]
+        self.assertEqual(result["metadata"]["volume_measurement"]["available_delta_bytes"],50)
+        self.assertIn("not_exclusive",result["metadata"]["volume_measurement"]["attribution"])
 
     def test_wrong_confirmation_cannot_delete(self):
         with patch.object(ret,"_require_operator"), patch.object(ret,"_check_handles"):
@@ -298,6 +360,7 @@ class RetireTests(unittest.TestCase):
         self.assertTrue(result[0]["retired"])
         self.assertFalse(self.wt.exists())
         self.assertFalse(self.receipt.exists())  # Never forge a legacy receipt.
+        self.assertFalse(result[0]["receipt_kept"])  # Never claim a nonexistent receipt survived.
         self.assertTrue(w.load_job(self.state, self.job["job_id"])["worktree_released_at"])
         self.assertEqual(run("git", "-C", str(self.repo), "ls-remote", "origin",
                              f"refs/heads/{job['branch']}").stdout.split()[0],
