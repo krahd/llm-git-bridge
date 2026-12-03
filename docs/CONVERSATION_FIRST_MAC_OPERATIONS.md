@@ -124,3 +124,7 @@ Before claiming the workflow is operational:
   authorised single-job canary and actual reclaimed-byte measurement.
 
 No repo commit or PR completion should be described as installed on the Mac.
+
+### Process verification boundary
+
+Fixed test actions use a private receipt pipe and a supervisor that retains the test group's identity until residual same-group processes have been checked. Timeout or surviving same-group work fails the action and invokes bounded TERM/KILL cleanup. Observed live descendants that leave that group cause an operator hold, not permission to signal unrelated sessions. Process-table sampling cannot establish containment of arbitrary detached or reparented processes; no report asserts that guarantee. Conversation tests still execute only the fixed public canonical snapshot under inherited Seatbelt file/network restrictions. Full direct operator Mac qualification is a separate approved operation, and its test lanes require process-group evidence. Host process-census regressions are not represented as passing in the nested smoke lane.

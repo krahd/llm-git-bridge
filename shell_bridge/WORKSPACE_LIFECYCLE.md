@@ -38,6 +38,22 @@ python3 shell_bridge/workspace.py --state-dir "$HOME/.local/state/chatgpt-shell-
   lifecycle --repo "$HOME/tom-repos/professional-opportunities"
 ```
 
+To triage without deletions, a conversation may request a bounded list of
+age-eligible job IDs using the installed trusted coordinator:
+
+```bash
+python3 shell_bridge/workspace.py --state-dir "$HOME/.local/state/chatgpt-shell-bridge" \
+  lifecycle --repo "$HOME/tom-repos/professional-opportunities" \
+  --candidates --candidate-limit 50
+```
+
+The result returns only job IDs, integration dates, and boolean presence
+flags (no worktree locations, credentials or raw metadata). It always sets
+`preservation_verified: false` and `retirement_authorized: false`. It
+does not contact GitHub, inspect ignored files, hash LFS objects, obtain
+an operator grant, or retire anything. A candidate remains *only a
+candidate*, even if a receipt appears present.
+
 ## Operator-only retirement
 
 The active production daemon must be **stopped using the canonical production

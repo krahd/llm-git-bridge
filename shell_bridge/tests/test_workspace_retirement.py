@@ -142,6 +142,33 @@ class RetireTests(unittest.TestCase):
         self.assertEqual(info["released"],0)
         self.assertTrue(self.wt.exists())
 
+    def test_readonly_candidate_report_is_bounded_and_never_authorizes_gc(self):
+        args = argparse.Namespace(state_dir=str(self.state), repo=str(self.repo),
+                                  candidates=True, candidate_limit=10)
+        report = w.lifecycle_status(args)
+        self.assertEqual(report["candidate_total"], 1)
+        self.assertFalse(report["candidates_truncated"])
+        candidate = report["candidates"][0]
+        self.assertEqual(candidate["job_id"], self.job["job_id"])
+        self.assertTrue(candidate["receipt_present"])
+        self.assertTrue(candidate["worktree_present"])
+        self.assertFalse(candidate["preservation_verified"])
+        self.assertFalse(candidate["retirement_authorized"])
+        self.assertNotIn("worktree", candidate)
+        self.assertTrue(self.wt.exists())
+
+    def test_readonly_candidates_require_exact_repo_and_bounded_limit(self):
+        no_repo = argparse.Namespace(state_dir=str(self.state), repo=None,
+                                     candidates=True, candidate_limit=10)
+        with self.assertRaisesRegex(w.WorkspaceError, "--repo is required"):
+            w.lifecycle_status(no_repo)
+        for limit in (0, 101, -1):
+            args = argparse.Namespace(state_dir=str(self.state), repo=str(self.repo),
+                                      candidates=True, candidate_limit=limit)
+            with self.assertRaisesRegex(w.WorkspaceError, "candidate limit"):
+                w.lifecycle_status(args)
+        self.assertTrue(self.wt.exists())
+
     def test_remote_trusted_coordinator_exposes_inventory_but_not_gc(self):
         import importlib.util
         import types

@@ -222,7 +222,9 @@ class OperatorQualificationTests(unittest.TestCase):
                 "python_version": "3.11.1",
                 "environment": "direct operator Mac, isolated canonical snapshot, no nested bypass",
                 "passed": True, "installer_syntax": "passed",
-                "python_files_parsed": 10, "exit_code": 0}
+                "python_files_parsed": 10, "exit_code": 0,
+                "process_group_verified": True,
+                "arbitrary_descendant_containment_proven": False}
 
     def setup_mocks(self):
         a = patch.object(stage, "qualification_identity", return_value=self.identity)

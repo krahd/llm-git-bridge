@@ -411,7 +411,9 @@ def _qualification_passed(report: dict, identity: dict, action: str) -> bool:
                 report["python_files_parsed"] > 0 and
                 report.get("passed", True) is True)
     return (report.get("passed") is True and
-            type(report.get("exit_code")) is int and report["exit_code"] == 0)
+            type(report.get("exit_code")) is int and report["exit_code"] == 0 and
+            report.get("process_group_verified") is True and
+            report.get("arbitrary_descendant_containment_proven") is False)
 
 
 def read_qualification(path: Path, identity: dict) -> dict:

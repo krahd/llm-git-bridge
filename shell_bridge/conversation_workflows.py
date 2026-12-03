@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import re
 import resource
+import select
 import signal
+import struct
 import stat
 import subprocess
 import sys
@@ -82,11 +84,10 @@ def bridge_owned_group() -> bool:
 
 
 def terminate_bridge_group() -> None:
-    # v6 starts every trusted request in its own process group. Do not create
-    # an escaping child session; on timeout terminate that exact group.
+    # v6 owns this exact request group. Never signal another session.
     require(os.getpgrp() == os.getpid(), "bridge request process group is not isolated")
     print("CONVERSATION_WORKFLOW_HOLD: bounded child timed out", file=sys.stderr, flush=True)
-    os.killpg(os.getpgrp(), signal.SIGTERM)
+    _drain_bridge_group()
 
 
 def profile(repo: Path, scratch: Path, home: Path, *, state: Path | None = None) -> str:
@@ -122,34 +123,201 @@ def _limit_log() -> None:
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_LOG, MAX_LOG))
 
 
+# A fixed internal supervisor retains its process-group identity until the
+# parent has checked the exit receipt and residual processes. Its receipt fd
+# and release pipe are not inherited by the actual test command.
+_SUPERVISOR = """import os, struct, subprocess, sys
+fd = int(sys.argv[1])
+child = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, close_fds=True)
+code = child.wait()
+os.write(fd, struct.pack('!i', code))
+os.close(fd)
+raise SystemExit(0 if sys.stdin.buffer.read(1) == b'R' else 3)
+"""
+
+
+def process_snapshot() -> dict[int, tuple[int, int, str, str]]:
+    cp = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,pgid=,stat=,lstart="],
+                        cwd="/", env={"PATH": SAFE_PATH, "LC_ALL": "C"},
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+    require(cp.returncode == 0 and len(cp.stdout) <= 2 * 1024 * 1024,
+            "cannot verify bounded process census")
+    rows = {}
+    for line in cp.stdout.splitlines():
+        fields = line.split(None, 4)
+        require(len(fields) == 5 and all(x.isdecimal() for x in fields[:3]),
+                "unparseable process census")
+        pid, parent, group = map(int, fields[:3])
+        rows[pid] = (parent, group, fields[3], fields[4])
+    return rows
+
+
+def current_group_members(rows: dict, group: int, exclude: set[int]) -> list[int]:
+    members = []
+    for pid, (_, pgid, status, _) in rows.items():
+        if pid in exclude or pgid != group or status.startswith("Z"):
+            continue
+        try:
+            if os.getpgid(pid) == group:
+                members.append(pid)
+        except ProcessLookupError:
+            pass
+    return sorted(members)
+
+
+def remember_descendants(root: int, rows: dict, seen: dict[int, str]) -> None:
+    if root in rows:
+        require(root not in seen or seen[root] == rows[root][3],
+                "supervisor process identity changed")
+        seen[root] = rows[root][3]
+    parents = {pid for pid, birth in seen.items() if pid in rows and rows[pid][3] == birth}
+    while True:
+        new = {pid for pid, row in rows.items() if row[0] in parents and pid not in parents}
+        if not new:
+            break
+        for pid in new:
+            seen[pid] = rows[pid][3]
+        parents.update(new)
+
+
+def observed_escapes(rows: dict, seen: dict[int, str], group: int) -> list[int]:
+    out = []
+    for pid, birth in seen.items():
+        row = rows.get(pid)
+        if row is None or row[3] != birth or row[2].startswith("Z") or row[1] == group:
+            continue
+        try:
+            if os.getpgid(pid) != group:
+                out.append(pid)
+        except ProcessLookupError:
+            pass
+    return sorted(out)
+
+
+def _signal_group_members(group: int, exclude: set[int], sig: int) -> None:
+    for pid in current_group_members(process_snapshot(), group, exclude):
+        try:
+            if os.getpgid(pid) == group:
+                os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+
+def _drain_bridge_group() -> None:
+    group = os.getpgrp()
+    require(group == os.getpid(), "bridge request process group is not isolated")
+    try:
+        _signal_group_members(group, {group}, signal.SIGTERM)
+        time.sleep(0.5)
+        _signal_group_members(group, {group}, signal.SIGKILL)
+        deadline = time.monotonic() + 2
+        while current_group_members(process_snapshot(), group, {group}):
+            require(time.monotonic() < deadline, "request group still has live processes")
+            time.sleep(0.1)
+    except (OSError, ValueError, subprocess.SubprocessError, Refused):
+        # This exact request-owned group includes ourselves. If enumeration
+        # fails, fail closed rather than report a verified result.
+        os.killpg(group, signal.SIGKILL)
+        raise
+
+
+def _stop_supervisor(proc: subprocess.Popen, group: int, own_group: bool) -> None:
+    if own_group:
+        # The group leader is our unreaped child: its PID cannot be reused.
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(group, sig)
+            except ProcessLookupError:
+                pass
+            if sig == signal.SIGTERM:
+                time.sleep(0.5)
+        deadline = time.monotonic() + 2
+        while current_group_members(process_snapshot(), group, set()):
+            require(time.monotonic() < deadline, "supervised group still has live processes")
+            time.sleep(0.1)
+    else:
+        _drain_bridge_group()
+    proc.wait(timeout=3)
+
+
 def run_bounded(argv: list[str], cwd: Path, env: dict[str, str],
                 timeout: int, log: Path, *, own_group: bool = True) -> dict:
     if not own_group:
         require(os.getpgrp() == os.getpid(), "bridge request process group is not isolated")
     started = time.monotonic()
-    with log.open("xb") as output:
-        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                stdout=output, stderr=subprocess.STDOUT,
-                                start_new_session=own_group, preexec_fn=_limit_log)
-        try:
-            code = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            if not own_group:
-                terminate_bridge_group()
-                raise Refused("bridge-owned child timed out")
-            os.killpg(proc.pid, signal.SIGTERM)
+    read_fd, write_fd = os.pipe()
+    try:
+        with log.open("xb") as output:
+            proc = subprocess.Popen([sys.executable, "-I", "-c", _SUPERVISOR,
+                                     str(write_fd), *argv], cwd=cwd, env=env,
+                                    stdin=subprocess.PIPE, stdout=output,
+                                    stderr=subprocess.STDOUT, pass_fds=(write_fd,),
+                                    start_new_session=own_group, preexec_fn=_limit_log)
+    except BaseException:
+        os.close(read_fd)
+        raise
+    finally:
+        os.close(write_fd)
+    group = proc.pid if own_group else os.getpid()
+    seen = {}
+    released = False
+    try:
+        deadline = started + timeout
+        while True:
+            rows = process_snapshot()
+            remember_descendants(proc.pid, rows, seen)
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "bounded qualification timed out; no success claimed")
+            ready, _, _ = select.select([read_fd], [], [], min(0.5, remaining))
+            if ready:
+                raw = os.read(read_fd, 4)
+                require(len(raw) == 4, "supervisor exited without a complete result")
+                code = struct.unpack("!i", raw)[0]
+                break
+        rows = process_snapshot()
+        remember_descendants(proc.pid, rows, seen)
+        escapes = observed_escapes(rows, seen, group)
+        require(not escapes, "observed test descendants escaped the process group: " + str(escapes))
+        require(not current_group_members(rows, group, {os.getpid(), proc.pid}),
+                "test left live process-group members after exit")
+        proc.stdin.write(b"R")
+        proc.stdin.flush()
+        proc.stdin.close()
+        released = True
+        require(proc.wait(timeout=3) == 0, "supervisor did not acknowledge verified release")
+    except BaseException as exc:
+        # Never signal a released/reaped leader's potentially reused group.
+        if not released:
+            _stop_supervisor(proc, group, own_group)
+            # Observed escaped processes are a hold, not permission to signal
+            # a different session. A census cannot prove arbitrary containment.
+            escapes = observed_escapes(process_snapshot(), seen, group)
+            if escapes:
+                raise Refused("observed test descendants escaped the process group; "
+                              "operator inspection required: " + str(escapes)) from exc
+        else:
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-            raise Refused("bounded qualification timed out; no success claimed")
+                # The supervisor is still our unreaped direct child.
+                proc.kill()
+                proc.wait(timeout=3)
+        raise
+    finally:
+        os.close(read_fd)
+        if proc.stdin is not None and not proc.stdin.closed:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
     size = log.stat().st_size
     with log.open("rb") as source:
         source.seek(max(0, size - REPORT_BYTES))
         tail = source.read(REPORT_BYTES).decode("utf-8", errors="replace")
     return {"exit_code": code, "duration_seconds": round(time.monotonic()-started, 2),
-            "log_bytes": size, "tail": tail, "passed": code == 0}
+            "log_bytes": size, "tail": tail, "passed": code == 0,
+            "process_group_verified": True,
+            "arbitrary_descendant_containment_proven": False}
 
 
 def run_tests(action: str, repo: Path, head: str) -> dict:
@@ -295,6 +463,12 @@ def main(argv: list[str]) -> int:
             checkout, commit = canonical_source(Path(temp).resolve())
             result = (static_check(checkout, commit) if action == "bridge-static"
                       else run_tests(action, checkout, commit))
+    if bridge_owned_group():
+        group = os.getpgrp()
+        require(group == os.getpid(), "bridge request process group is not isolated")
+        if current_group_members(process_snapshot(), group, {group}):
+            _drain_bridge_group()
+            raise Refused("workflow left live request-group processes")
     print(json.dumps(result, sort_keys=True))
     return 0 if result.get("passed", True) else 3
 
@@ -308,5 +482,7 @@ if __name__ == "__main__":
         print("CONVERSATION_WORKFLOW_HOLD:", str(exc), file=sys.stderr)
         raise SystemExit(3)
     except (OSError, ValueError, subprocess.SubprocessError, Refused) as exc:
+        if bridge_owned_group():
+            _drain_bridge_group()
         print("CONVERSATION_WORKFLOW_HOLD:", str(exc), file=sys.stderr)
         raise SystemExit(3)
