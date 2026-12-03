@@ -14,6 +14,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     private var python: String { info["MaintenancePythonPath"] as? String ?? "" }
     private var controller: String { info["MaintenanceControllerPath"] as? String ?? "" }
     private var stageScript: String { info["MaintenanceStagePath"] as? String ?? "" }
+    private var workflow: String { info["MaintenanceWorkflowPath"] as? String ?? "" }
     private var workspace: String { info["MaintenanceWorkspacePath"] as? String ?? "" }
     private var state: String { info["MaintenanceStateDir"] as? String ?? "" }
     private var root: String { info["MaintenanceAllowedRoot"] as? String ?? "" }
@@ -39,6 +40,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Read-only census", #selector(census)),
             ("Sync canonical source", #selector(syncSource)),
             ("Stage checked-out release", #selector(stageRelease)),
+            ("Qualify release on Mac", #selector(qualifyRelease)),
             ("Review upgrade plan", #selector(choosePlan)),
             ("Migrate reviewed release", #selector(migrate)),
             ("Verify installed owner", #selector(verify)),
@@ -284,8 +286,116 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func selectedReleaseCommit() -> String? {
+        guard let plan = currentPlan, let data = try? Data(contentsOf: plan),
+              data.count < 64_000,
+              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              value["keeper_label"] as? String == "net.laurenzo.local-executor-bridge",
+              let commit = value["release_commit"] as? String,
+              commit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil else {
+            return nil
+        }
+        return commit
+    }
+
+    private func qualificationURL(_ commit: String) -> URL {
+        URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Application Support/llm-git-bridge/operator-qualifications",
+                                    isDirectory: true)
+            .appendingPathComponent(commit + ".json")
+    }
+
+    private func verifyQualification(_ commit: String) -> Bool {
+        let url = qualificationURL(commit)
+        guard !FileManager.default.fileExists(atPath: url.path, isDirectory: nil)
+                || url.resolvingSymlinksInPath() == url.standardizedFileURL else { return false }
+        guard let data = try? Data(contentsOf: url), data.count < 16_384,
+              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              value["schema"] as? Int == 1,
+              value["source_commit"] as? String == commit,
+              value["macos_version"] as? String == ProcessInfo.processInfo.operatingSystemVersionString,
+              value["static_passed"] as? Bool == true,
+              value["core_passed"] as? Bool == true,
+              value["mac_passed"] as? Bool == true else {
+            return false
+        }
+        return true
+    }
+
+    private func saveQualification(_ commit: String) -> Bool {
+        let url = qualificationURL(commit)
+        let folder = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: folder,
+                withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            guard folder.resolvingSymlinksInPath() == folder.standardizedFileURL,
+                  !FileManager.default.fileExists(atPath: url.path) else {
+                append("HOLD: qualification vault is redirected or a record already exists.")
+                return false
+            }
+            let record: [String: Any] = [
+                "schema": 1, "source_commit": commit, "static_passed": true,
+                "core_passed": true, "mac_passed": true,
+                "macos_version": ProcessInfo.processInfo.operatingSystemVersionString,
+                "verified_at": ISO8601DateFormatter().string(from: Date())
+            ]
+            let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                   ofItemAtPath: url.path)
+            return true
+        } catch {
+            append("HOLD: unable to preserve qualification: " + error.localizedDescription)
+            return false
+        }
+    }
+
+    @objc private func qualifyRelease() {
+        guard let commit = selectedReleaseCommit() else {
+            append("HOLD: first select an exact reviewed operator release plan.")
+            return
+        }
+        if verifyQualification(commit) {
+            append("Exact source already qualified on this macOS installation: " + commit)
+            return
+        }
+        let actions = ["bridge-static", "bridge-core-tests", "bridge-mac-tests"]
+        let description = "Run fixed source checks and both Python suites on this Mac.\\n" +
+                          "Expected canonical commit: " + commit +
+                          "\\nTests run from an isolated Git snapshot and report failures."
+        guard review("Qualify this exact source on Mac?", description) else { return }
+        func next(_ index: Int) {
+            if index >= actions.count {
+                if self.saveQualification(commit) {
+                    self.append("Mac qualification recorded for exact source: " + commit)
+                }
+                return
+            }
+            let action = actions[index]
+            self.process(self.workflow, [action, self.root]) { status, report in
+                guard status == 0, let data = report.data(using: .utf8),
+                      let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      value["source_commit"] as? String == commit,
+                      value["action"] as? String == action,
+                      (value["passed"] as? Bool ?? true) else {
+                    self.append("HOLD: Mac qualification failed at " + action +
+                                ". No release approval record created.")
+                    return
+                }
+                next(index + 1)
+            }
+        }
+        next(0)
+    }
+
     @objc private func migrate() {
-        guard let plan = currentPlan else { append("No reviewed plan selected."); return }
+        guard let plan = currentPlan, let commit = selectedReleaseCommit() else {
+            append("No valid operator release plan selected."); return
+        }
+        guard verifyQualification(commit) else {
+            append("HOLD: run Qualify release on Mac for this exact source before migration.")
+            return
+        }
         runWithFreshCensus { fingerprint in
             ["migrate", "--plan", plan.path, "--fingerprint", fingerprint]
         }
