@@ -400,6 +400,20 @@ def verify_release(plan: dict) -> dict:
         path = release / rel
         if path.is_symlink() or not path.is_file() or manifest.get(key) != sha256_file(path):
             raise Hold(f"release file does not match manifest: {rel}")
+    # An operator UI is not a mailbox owner. When a release declares such
+    # artifacts, their bytes must nevertheless be intact before cutover.
+    optional = {
+        "conversation_workflows_sha256": "conversation_workflows.py",
+        "v6_consolidate_sha256": "v6_consolidate.py",
+        "maintenance_app_info_sha256": "Local Executor Maintenance.app/Contents/Info.plist",
+        "maintenance_app_executable_sha256":
+            "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance",
+    }
+    for key, rel in optional.items():
+        if key in manifest:
+            candidate = release / rel
+            if candidate.is_symlink() or not candidate.is_file() or manifest[key] != sha256_file(candidate):
+                raise Hold("declared operator maintenance asset differs from release manifest")
     plist_path = release / "launchagent.plist"
     raw_plist = _owned_regular(plist_path, 1 << 16)
     if manifest.get("launchagent_plist_sha256") != sha256(raw_plist):
