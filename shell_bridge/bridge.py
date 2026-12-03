@@ -2375,11 +2375,17 @@ def conversation_capabilities(cfg: dict) -> dict:
                 # Invalid/missing/changed helpers are never advertised as
                 # installed capabilities; their requests still fail closed.
                 continue
-            advertised.append({
+            entry = {
                 "name": operation.name,
                 "actions": list(operation.permitted_actions),
                 "approval": "operator_policy",
-            })
+            }
+            if (operation.name == "conversation-workflows"
+                    and cfg.get("preapproved_conversation_inspection") is True):
+                entry["preapproved_actions"] = sorted(
+                    CONVERSATION_PREAPPROVED_ACTIONS.intersection(operation.permitted_actions)
+                )
+            advertised.append(entry)
     return {
         "schema": 1,
         "advisory_only": True,
