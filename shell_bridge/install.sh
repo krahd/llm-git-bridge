@@ -339,7 +339,8 @@ cp "$SCRIPT_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/bridge_mailbox_inspec
 cp "$SCRIPT_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/ssh_pinned_helper.py"
 cp "$SCRIPT_DIR/conversation_workflows.py" "$INSTALL_DIR/conversation_workflows.py"
 cp "$SCRIPT_DIR/v6_consolidate.py" "$INSTALL_DIR/v6_consolidate.py"
-chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/v6_consolidate.py"
+cp "$SCRIPT_DIR/operator_stage.py" "$INSTALL_DIR/operator_stage.py"
+chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py"
 SOURCE_COMMIT="$(git -C "$SCRIPT_DIR/.." rev-parse HEAD)"
 SOURCE_UPDATED_AT="$(git -C "$SCRIPT_DIR/.." show -s --format=%cI HEAD)"
 BRIDGE_VERSION="$(tr -d '\r\n' < "$SCRIPT_DIR/VERSION")"
@@ -542,9 +543,9 @@ chmod 700 "$APP_BUNDLE/Contents/MacOS/local-executor-approval"
 MAINTENANCE_BUNDLE="$INSTALL_DIR/Local Executor Maintenance.app"
 mkdir -p "$MAINTENANCE_BUNDLE/Contents/MacOS"
 python3 - "$MAINTENANCE_BUNDLE/Contents/Info.plist" "$PYTHON_BIN" \
-  "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/workspace.py" "$STATE_DIR" "$ALLOWED_ROOT" "$BRIDGE_VERSION" <<'PYMAINTENANCE'
+  "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py" "$INSTALL_DIR/workspace.py" "$STATE_DIR" "$ALLOWED_ROOT" "$BRIDGE_VERSION" <<'PYMAINTENANCE'
 import plistlib,sys
-path,python,controller,workspace,state,allowed,version=sys.argv[1:]
+path,python,controller,stage,workspace,state,allowed,version=sys.argv[1:]
 obj={
  'CFBundleIdentifier':'net.laurenzo.local-executor-maintenance',
  'CFBundleName':'Local Executor Maintenance',
@@ -556,6 +557,7 @@ obj={
  'NSHighResolutionCapable':True,
  'MaintenancePythonPath':python,
  'MaintenanceControllerPath':controller,
+ 'MaintenanceStagePath':stage,
  'MaintenanceWorkspacePath':workspace,
  'MaintenanceStateDir':state,
  'MaintenanceAllowedRoot':allowed
@@ -597,6 +599,7 @@ install_dir=os.path.dirname(manifest_path)
 manifest.update({
     'conversation_workflows_sha256':sha256(os.path.join(install_dir,'conversation_workflows.py')),
     'v6_consolidate_sha256':sha256(os.path.join(install_dir,'v6_consolidate.py')),
+    'operator_stage_sha256':sha256(os.path.join(install_dir,'operator_stage.py')),
     'maintenance_app_info_sha256':sha256(os.path.join(install_dir,'Local Executor Maintenance.app/Contents/Info.plist')),
     'maintenance_app_executable_sha256':sha256(os.path.join(install_dir,'Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance')),
 })
