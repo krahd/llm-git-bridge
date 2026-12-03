@@ -55,9 +55,11 @@ Newer qualified releases include a separate `Local Executor Maintenance.app`
 bundled **inertly** under the release directory. Its actions are initiated by
 the local operator, not the bridge daemon or a mailbox request. It can inspect
 census/worktree candidates, review an exact canonical source fast-forward,
-stage inert code, preserve reviewed plans, and invoke the **same**
+stage inert code, qualify an exact source revision using both suites on
+that Mac, preserve reviewed plans, and invoke the **same**
 `v6_consolidate.py` migrate/verify/rollback commands with a fresh census
-fingerprint. The existing controller remains responsible for process ancestry,
+fingerprint. The native UI refuses migration without a matching private
+Mac qualification record. The existing controller remains responsible for process ancestry,
 one-owner exclusivity, journals and ambiguous-cutover HOLD semantics. No
 additional LaunchAgent or second mailbox consumer is installed.
 
