@@ -450,6 +450,10 @@ if os.environ.get("REGISTER_CONVERSATION_WORKFLOWS") == "1":
         "permitted_actions":actions,
     }
     cfg["trusted_operations"]=ops
+    # Consent at this operator-controlled staging step preapproves only
+    # the four exact nonexecuting inspection actions. Source tests execute
+    # repository code and must still obtain a fresh native approval.
+    cfg["preapproved_conversation_inspection"]=True
 # An opt-in operator-owned, host-pinned SSH policy may register a fixed,
 # no-arbitrary-command remote status helper. No host or command is chosen by
 # the agent's request.
