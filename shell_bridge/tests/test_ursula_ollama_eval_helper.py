@@ -91,10 +91,13 @@ class HelperTests(unittest.TestCase):
                 "assert client.recv(2)==b'OK'; "
                 "peer.close(); client.close(); server.close()"
             )
+            # Match the real evaluator's working directory. Inheriting the
+            # bridge checkout outside this profile's allowed subtree can
+            # prevent Python imports before the TCP permissions are tested.
             net = subprocess.run([
                 "/usr/bin/sandbox-exec", "-p", profile, sys.executable,
                 "-c", socket_script
-            ], capture_output=True, text=True, env=env, timeout=10)
+            ], capture_output=True, text=True, env=env, cwd=str(repo), timeout=10)
             self.assertEqual(net.returncode, 0,
                              "Seatbelt blocked pinned local studio TCP: " + net.stderr)
 

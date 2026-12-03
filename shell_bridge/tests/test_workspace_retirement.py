@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -174,8 +175,30 @@ class RetireTests(unittest.TestCase):
         self.assertTrue(orphan.exists())
 
     def test_retire_requires_operator_terminal_even_with_consent(self):
-        with self.assertRaisesRegex(w.WorkspaceError,"local interactive operator"):
-            self.gc()
+        # The test must not depend on whether unittest was started in a real
+        # Terminal (as on an operator Mac) or via captured CI output.
+        with patch.object(ret.sys, "stdin", io.StringIO()):
+            with self.assertRaisesRegex(w.WorkspaceError, "local interactive operator"):
+                self.gc()
+        self.assertTrue(self.wt.exists())
+
+    def test_retire_refuses_loaded_bridge_even_with_interactive_terminal(self):
+        # Independently prove the next fail-closed gate without depending on
+        # the operator's real launchd state or stopping the production daemon.
+        tty = Mock()
+        tty.isatty.return_value = True
+        with (
+            patch.object(ret.sys, "stdin", tty),
+            patch.object(ret.sys, "stdout", tty),
+            patch.object(ret.platform, "system", return_value="Darwin"),
+            patch.dict(os.environ, {"_LOCAL_EXECUTOR_NESTED_VALIDATION": ""}),
+            patch.object(ret.subprocess, "run",
+                         return_value=subprocess.CompletedProcess([], 0)) as child,
+        ):
+            with self.assertRaisesRegex(w.WorkspaceError, "production bridge LaunchAgent is loaded"):
+                ret._require_operator(w)
+            child.assert_called_once()
+            self.assertEqual(child.call_args.args[0][0], "/bin/launchctl")
         self.assertTrue(self.wt.exists())
 
     def test_retire_exact_job_works_with_verified_disposable_git_repo(self):
