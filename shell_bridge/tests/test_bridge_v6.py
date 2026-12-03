@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,7 @@ class BridgeV6SecurityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             content = {"bridge.py": b"test bridge", "workspace.py": b"test workspace",
+                       "workspace_retirement.py": b"test lifecycle module",
                        "approval_helper.py": b"test approval",
                        "trusted_operations.py": b"test trusted module",
                        "bridge_mailbox_inspector.py": b"test inspector",
@@ -31,6 +33,7 @@ class BridgeV6SecurityTests(unittest.TestCase):
             m = {"schema": 1, "source_commit": "1" * 40}
             for name, key in (("bridge.py", "bridge_sha256"),
                               ("workspace.py", "workspace_sha256"),
+                              ("workspace_retirement.py", "workspace_retirement_sha256"),
                               ("approval_helper.py", "approval_helper_sha256"),
                               ("trusted_operations.py", "trusted_operations_sha256"),
                               ("bridge_mailbox_inspector.py", "bridge_mailbox_inspector_sha256"),
@@ -46,6 +49,9 @@ class BridgeV6SecurityTests(unittest.TestCase):
                 self.assertEqual(good["build_source_commit"], "1" * 40)
                 self.assertEqual(good["build_code_integrity"], "matches_manifest")
                 self.assertEqual(len(good["build_manifest_sha256"]), 64)
+                (home / "workspace_retirement.py").unlink()
+                self.assertEqual(bridge.installed_build_identity()["build_code_integrity"], "mismatch")
+                (home / "workspace_retirement.py").write_bytes(content["workspace_retirement.py"])
                 (home / "approval_helper.py").write_text("modified helper")
                 self.assertEqual(bridge.installed_build_identity()["build_code_integrity"], "mismatch")
                 (home / "approval_helper.py").write_bytes(content["approval_helper.py"])
@@ -53,6 +59,73 @@ class BridgeV6SecurityTests(unittest.TestCase):
                 self.assertEqual(bridge.installed_build_identity()["build_code_integrity"], "mismatch")
             finally:
                 bridge.__file__ = original
+
+    def test_declared_maintenance_assets_are_integrity_checked(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            install = Path(td)
+            files = {
+                "bridge_sha256": "bridge.py",
+                "workspace_sha256": "workspace.py",
+                "workspace_retirement_sha256": "workspace_retirement.py",
+                "approval_helper_sha256": "approval_helper.py",
+                "trusted_operations_sha256": "trusted_operations.py",
+                "bridge_mailbox_inspector_sha256": "bridge_mailbox_inspector.py",
+                "ssh_pinned_helper_sha256": "ssh_pinned_helper.py",
+                "approval_app_info_sha256": "Local Executor Approval.app/Contents/Info.plist",
+                "approval_app_executable_sha256":
+                    "Local Executor Approval.app/Contents/MacOS/local-executor-approval",
+                "conversation_workflows_sha256": "conversation_workflows.py",
+                "v6_consolidate_sha256": "v6_consolidate.py",
+                "operator_stage_sha256": "operator_stage.py",
+                "maintenance_app_info_sha256":
+                    "Local Executor Maintenance.app/Contents/Info.plist",
+                "maintenance_app_executable_sha256":
+                    "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance",
+            }
+            manifest = {"schema": 1, "source_commit": "3" * 40}
+            for key, rel in files.items():
+                target = install / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(key)
+                manifest[key] = hashlib.sha256(target.read_bytes()).hexdigest()
+            (install / "install-manifest.json").write_text(json.dumps(manifest))
+            with patch.object(bridge, "__file__", str(install / "bridge.py")):
+                self.assertEqual(bridge.installed_build_identity()["build_code_integrity"],
+                                 "matches_manifest")
+                (install / files["maintenance_app_executable_sha256"]).write_text("tampered")
+                self.assertEqual(bridge.installed_build_identity()["build_code_integrity"],
+                                 "mismatch")
+
+    def test_only_exact_installed_nonexecuting_actions_can_skip_native_approval(self):
+        cfg = {"preapproved_conversation_inspection": True}
+        def request(action):
+            return {"trusted_operation":
+                    {"name": "conversation-workflows", "action": action}}
+        def plan(action):
+            return {"effective": "trusted_operation",
+                    "trusted_operation_name": "conversation-workflows",
+                    "trusted_operation_action": action,
+                    "trusted_operation_release_bound": True,
+                    "trusted_operation_sha256": "a" * 64}
+        for action in ("bridge-health", "bridge-disk"):
+            self.assertTrue(bridge.conversation_inspection_preapproved(
+                request(action), cfg, plan(action)))
+        for action in ("bridge-worktrees", "bridge-static", "bridge-core-tests",
+                       "bridge-mac-tests", "bridge-mac-smoke", "shell", "migrate"):
+            self.assertFalse(bridge.conversation_inspection_preapproved(
+                request(action), cfg, plan(action)))
+        self.assertFalse(bridge.conversation_inspection_preapproved(
+            request("bridge-health"), {}, plan("bridge-health")))
+        self.assertFalse(bridge.conversation_inspection_preapproved(
+            request("bridge-health"), cfg, {**plan("bridge-health"), "trusted_operation_release_bound": False}))
+        self.assertFalse(bridge.conversation_inspection_preapproved(
+            request("bridge-health"), cfg, {"effective": "system"}))
+        self.assertFalse(bridge.conversation_inspection_preapproved(
+            request("bridge-health"), cfg, plan("bridge-disk")))
+        self.assertFalse(bridge.conversation_inspection_preapproved(
+            {"trusted_operation": {"name": "arbitrary-operation", "action": "bridge-health"}},
+            cfg, plan("bridge-health")))
 
     def test_conversation_capabilities_advertise_only_verified_installed_actions(self):
         import hashlib

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -51,9 +52,14 @@ def _remote(value: str) -> str:
 
 def verify(source_path: Path, expected: dict, *, home: Path | None = None) -> None:
     home = (home or Path.home()).absolute()
-    if (source_path.name != "config.json" or
-            source_path.parent.parent != home / ".config" or
-            not _safe_owned(source_path, home, directory=False)):
+    config_root = home / ".config"
+    legacy = source_path.parent.parent == config_root
+    versioned = (
+        source_path.parent.parent == config_root / "local-executor-bridge-releases"
+        and re.fullmatch(r"[0-9a-f]{40}", source_path.parent.name) is not None
+    )
+    if (source_path.name != "config.json" or not (legacy or versioned)
+            or not _safe_owned(source_path, home, directory=False)):
         raise StageSourceError("source config is outside trusted private config directory")
     try:
         source = json.loads(source_path.read_text(encoding="utf-8"))

@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""Operator-local source staging and exact Mac qualification.
+
+Never a mailbox action. Fetch public canonical GitHub main into an operator-
+private snapshot; do not trust or modify an agent-writable source checkout.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+
+import v6_consolidate as v6
+
+CANONICAL_URL = "https://github.com/krahd/llm-git-bridge.git"
+PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+KEEPER = "net.laurenzo.local-executor-bridge"
+HASH = re.compile(r"[0-9a-f]{40}\Z")
+ACTIONS = ("bridge-static", "bridge-core-tests", "bridge-mac-tests")
+IDENTITY = ("remote", "base_path", "drive_root_folder_id", "requests_folder_id",
+            "results_folder_id", "bridge_instance_id", "state_dir", "allowed_root")
+
+
+def need(value: bool, reason: str) -> None:
+    if not value:
+        raise v6.Hold(reason)
+
+
+def git_env(home: Path) -> dict[str, str]:
+    return {"PATH": PATH, "HOME": str(home), "GIT_LFS_SKIP_SMUDGE": "1",
+            "GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "/usr/bin/false", "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def run(argv: list[str], *, timeout: int = 30, env: dict | None = None,
+        cwd: Path = Path("/")) -> str:
+    cp = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                        cwd=cwd, env=env or git_env(Path.home()))
+    if cp.returncode != 0:
+        raise v6.Hold("operator subprocess failed: " + argv[0] +
+                      " (exit " + str(cp.returncode) + ")")
+    need(len(cp.stdout) < 128000, "operator subprocess output exceeds limit")
+    return cp.stdout.strip()
+
+
+def _config_path_is_private(home: Path, path: Path) -> bool:
+    if not path.is_absolute() or home not in path.parents or path.name != "config.json":
+        return False
+    config_root = home / ".config"
+    if not (path.parent == config_root / "local-executor-bridge" or
+            (path.parent.parent == config_root / "local-executor-bridge-releases"
+             and HASH.fullmatch(path.parent.name))):
+        return False
+    for node in (path, *path.parents):
+        if node == home:
+            return True
+        info = node.lstat()
+        if info.st_uid != os.getuid() or stat.S_ISLNK(info.st_mode):
+            return False
+        if node == path:
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                return False
+        elif not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
+            return False
+    return False
+
+
+def read_current_config(home: Path, host: v6.Host | None = None) -> tuple[Path, dict]:
+    """Follow the actually loaded keeper's private config, never a stale alias."""
+    host = host or v6.Host()
+    registration = home / "Library/LaunchAgents" / (KEEPER + ".plist")
+    plist = plistlib.loads(v6._owned_regular(registration, 1 << 16))
+    need(plist.get("Label") == KEEPER, "unexpected production registration label")
+    script, config = v6._daemon_target(v6._program_arguments(plist))
+    need(bool(script and config), "production registration has no fixed daemon/config")
+    pid = host.launchctl_list().get(KEEPER)
+    need(isinstance(pid, int) and pid > 0, "keeper is not loaded; use recovery procedure")
+    process = host.processes().get(pid)
+    need(process is not None and v6._daemon_target(shlex.split(process[2])) == (script, config),
+         "live keeper process differs from its registration")
+    path = Path(config)
+    need(_config_path_is_private(home, path), "live production config is not private and managed")
+    value = json.loads(v6._owned_regular(path, 1 << 16))
+    need(isinstance(value, dict) and all(isinstance(value.get(k), str) and value[k]
+         for k in (*IDENTITY, "shell")), "production identity incomplete")
+    need(value["state_dir"] == str(home / ".local/state/chatgpt-shell-bridge"),
+         "unexpected production journal directory")
+    root = Path(value["allowed_root"])
+    need(root.is_absolute() and root.is_dir() and root.resolve() == root,
+         "allowed root is missing or redirected")
+    health = json.loads(v6._owned_regular(Path(value["state_dir"]) / "health.json", 1 << 20))
+    need(health.get("publisher_pid") == pid and health.get("build_code_integrity") == "matches_manifest",
+         "production health does not identify the loaded keeper")
+    need(all(health.get(k) == value[k] for k in IDENTITY),
+         "production health/config identity mismatch")
+    commit = health.get("build_source_commit")
+    need(isinstance(commit, str) and HASH.fullmatch(commit) is not None,
+         "invalid installed build identity")
+    executable = Path(script).resolve()
+    canonical = home / ".local/share/local-executor-bridge/bridge.py"
+    versioned = home / ".local/share/local-executor-bridge-releases" / commit / "bridge.py"
+    need(executable in (canonical, versioned) and executable.is_file(),
+         "loaded bridge code is outside the recognised installed release")
+    manifest_raw = v6._owned_regular(executable.parent / "install-manifest.json", 1 << 16)
+    manifest = json.loads(manifest_raw)
+    need(manifest.get("source_commit") == commit and
+         hashlib.sha256(manifest_raw).hexdigest() == health.get("build_manifest_sha256") and
+         manifest.get("bridge_sha256") == v6.sha256_file(executable),
+         "loaded release does not match its reported manifest")
+    return path, value
+
+
+def canonical_sha() -> str:
+    raw = run(["/usr/bin/git", "-c", "credential.helper=", "-c", "http.followRedirects=false",
+               "ls-remote", "--exit-code", CANONICAL_URL, "refs/heads/main"])
+    lines = raw.splitlines()
+    need(len(lines) == 1, "canonical main returned an unexpected ref set")
+    parts = lines[0].split("\t")
+    need(len(parts) == 2 and parts[1] == "refs/heads/main" and HASH.fullmatch(parts[0]),
+         "invalid canonical main identity")
+    return parts[0]
+
+
+def private_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info = path.lstat()
+    need(path.resolve() == path and info.st_uid == os.getuid() and
+         stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o077,
+         "operator directory must be private, owned and not redirected")
+    return path
+
+
+def snapshot(parent: Path, expected: str) -> Path:
+    need(HASH.fullmatch(expected) is not None, "invalid reviewed source commit")
+    dest = parent / "source"
+    scratch_home = private_dir(parent / "git-home")
+    env = git_env(scratch_home)
+    run(["/usr/bin/git", "-c", "credential.helper=", "-c", "http.followRedirects=false",
+         "-c", "core.hooksPath=/dev/null", "clone", "--no-checkout", "--depth", "1",
+         "--single-branch", "--branch", "main", "--no-tags", CANONICAL_URL, str(dest)],
+        timeout=120, env=env, cwd=parent)
+    git = lambda *args: run(["/usr/bin/git", "-C", str(dest),
+                             "-c", "core.hooksPath=/dev/null", *args], env=env, cwd=parent)
+    need(git("rev-parse", "HEAD") == expected,
+         "canonical main moved since review; no source checkout or staging performed")
+    git("checkout", "--detach", expected)
+    need(git("rev-parse", "HEAD") == expected and
+         git("status", "--porcelain=v1", "--untracked-files=no") == "",
+         "private canonical snapshot did not verify")
+    return dest
+
+
+def plan_for(home: Path, cfg: dict, commit: str) -> dict:
+    need(HASH.fullmatch(commit) is not None, "invalid release commit")
+    return {
+        "keeper_label": KEEPER,
+        "root_id": cfg["drive_root_folder_id"],
+        "requests_id": cfg["requests_folder_id"],
+        "results_id": cfg["results_folder_id"],
+        "state_dir": cfg["state_dir"],
+        "release_dir": str(home / ".local/share/local-executor-bridge-releases" / commit),
+        "release_commit": commit,
+        "canonical_install_link": str(home / ".local/share/local-executor-bridge"),
+        "legacy_coordinator_dirs": [str(home / ".local/share/chatgpt-shell-bridge")],
+    }
+
+
+def operator_parent(home: Path) -> Path:
+    parent = home / "Library/Application Support/llm-git-bridge"
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info = parent.lstat()
+    need(parent.resolve() == parent and stat.S_ISDIR(info.st_mode) and
+         info.st_uid == os.getuid() and not info.st_mode & 0o022,
+         "operator data parent is redirected or writable by others")
+    return parent
+
+
+def verify_python(release: dict, cfg: dict) -> None:
+    args = v6._program_arguments(plistlib.loads(release["plist_raw"]))
+    actual = Path(sys.executable).resolve()
+    need(bool(args) and Path(args[0]).resolve() == actual and
+         sys.version_info >= (3, 11), "staged runtime differs from qualifying interpreter")
+    need(not actual.is_relative_to(Path(cfg["allowed_root"])),
+         "qualifying Python is inside the agent-writable root")
+
+
+def stage(home: Path, cfg_path: Path, cfg: dict, commit: str) -> dict:
+    plan = plan_for(home, cfg, commit)
+    release = Path(plan["release_dir"])
+    config_dir = home / ".config/local-executor-bridge-releases" / commit
+    root = Path(cfg["allowed_root"])
+    for path in (release, config_dir, home / "Library/Application Support/llm-git-bridge",
+                 Path(sys.executable).resolve()):
+        need(not path.is_relative_to(root) and not root.is_relative_to(path),
+             "operator staging resources overlap agent-writable root")
+    need(not release.exists() and not release.is_symlink() and
+         not config_dir.exists() and not config_dir.is_symlink(),
+         "release already staged or has partial artifacts; inspect before retry")
+    parent = operator_parent(home)
+    scratch = private_dir(parent / "operator-snapshots")
+    health_path = Path(cfg["state_dir"]) / "health.json"
+    before = json.loads(v6._owned_regular(health_path, 1 << 20))
+    before_cfg = hashlib.sha256(v6._owned_regular(cfg_path, 1 << 16)).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="stage-", dir=scratch) as temp:
+        source = snapshot(Path(temp).resolve(), commit)
+        stage_env = git_env(home)
+        stage_env.update({
+            "PATH": str(Path(sys.executable).parent) + ":" + PATH,
+            "INSTALL_DIR": str(release), "CONFIG_DIR": str(config_dir),
+            "PLIST": str(release / "launchagent.plist"),
+            "STATE_DIR": cfg["state_dir"], "SOURCE_CONFIG_FILE": str(cfg_path),
+            "RCLONE_REMOTE": cfg["remote"], "BASE_PATH": cfg["base_path"],
+            "ALLOWED_ROOT": cfg["allowed_root"], "SHELL_BIN": cfg["shell"],
+            "REGISTER_CONVERSATION_WORKFLOWS": "1",
+        })
+        run(["/bin/bash", str(source / "shell_bridge/install.sh"),
+             "--upgrade-stage-only"], timeout=900, env=stage_env, cwd=source)
+    verify_python(v6.verify_release(plan), cfg)
+    after_path, after_cfg = read_current_config(home)
+    after = json.loads(v6._owned_regular(health_path, 1 << 20))
+    need(after_path == cfg_path and after_cfg == cfg and
+         hashlib.sha256(v6._owned_regular(after_path, 1 << 16)).hexdigest() == before_cfg and
+         all(before.get(k) == after.get(k) for k in
+             ("publisher_pid", "build_source_commit", "build_manifest_sha256")),
+         "live keeper changed during inert staging; reconcile before using candidate")
+    vault = private_dir(parent / "operator-plans")
+    path = vault / (commit + ".json")
+    payload = (json.dumps(plan, sort_keys=True, indent=2) + "\n").encode()
+    if path.exists():
+        need(not path.is_symlink() and path.read_bytes() == payload,
+             "existing plan differs; manual reconciliation required")
+    else:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
+                     getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        v6._fsync_dir(vault)
+    return {"status": "staged_verified", "commit": commit, "plan_path": str(path),
+            "live_daemon_unchanged": True, "native_approval_still_required": True}
+
+
+def qualify(home: Path, cfg: dict, commit: str, action: str) -> dict:
+    """Full direct Mac suite, never a remotely triggered nested sandbox smoke."""
+    need(action in ACTIONS, "unknown fixed qualification action")
+    release = v6.verify_release(plan_for(home, cfg, commit))
+    verify_python(release, cfg)
+    import conversation_workflows as flow
+    scratch = private_dir(operator_parent(home) / "operator-snapshots")
+    with tempfile.TemporaryDirectory(prefix="qualify-", dir=scratch) as temp:
+        parent = Path(temp).resolve()
+        source = snapshot(parent, commit)
+        if action == "bridge-static":
+            result = flow.static_check(source, commit)
+        else:
+            test_home = private_dir(parent / "test-home")
+            test_tmp = private_dir(parent / "test-temp")
+            env = git_env(test_home)
+            env.update({"PATH": str(Path(sys.executable).parent) + ":" + PATH,
+                        "TMPDIR": str(test_tmp), "TEMP": str(test_tmp), "TMP": str(test_tmp),
+                        "PYTHONPATH": str(source / "src"), "LC_ALL": "C"})
+            suite = "tests" if action == "bridge-core-tests" else "shell_bridge/tests"
+            result = flow.run_bounded([sys.executable, "-m", "unittest", "discover",
+                                       "-s", suite, "-q"], source, env, 900, parent / "suite.log")
+        result.update({"action": action, "source_commit": commit,
+                       "environment": "direct operator Mac, isolated canonical snapshot, no nested bypass",
+                       "python_version": sys.version.split()[0]})
+        return result
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        need(key not in result, "duplicate reviewed plan key")
+        result[key] = value
+    return result
+
+
+def reviewed_migration_plan(home: Path, cfg: dict, commit: str, path: Path,
+                            digest: str) -> dict:
+    """Consume exact reviewed bytes and independently reconstruct the plan."""
+    need(re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+         "invalid reviewed plan digest")
+    vault = home / "Library/Application Support/llm-git-bridge/operator-plans"
+    root = Path(cfg["allowed_root"])
+    need(path.parent == vault and path.suffix == ".json" and
+         not vault.is_relative_to(root) and not root.is_relative_to(vault),
+         "reviewed plan is outside the independent operator vault")
+    for node in (vault, *vault.parents):
+        if node == home:
+            break
+        info = node.lstat()
+        need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and
+             not info.st_mode & (0o077 if node == vault else 0o022),
+             "operator plan directory is not private and owned")
+    need(vault.resolve() == vault, "operator plan vault is redirected")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+             not info.st_mode & 0o077 and info.st_size < 64000,
+             "reviewed plan is not a private owned regular file")
+        raw = handle.read(64000)
+    need(len(raw) < 64000 and hashlib.sha256(raw).hexdigest() == digest,
+         "reviewed plan bytes changed")
+    plan = json.loads(raw, object_pairs_hook=_unique_object)
+    need(plan == plan_for(home, cfg, commit),
+         "reviewed plan differs from canonical live keeper identity")
+    release = v6.verify_release(plan)
+    expected_config = home / ".config/local-executor-bridge-releases" / commit / "config.json"
+    need(release["config_path"] == expected_config and
+         _config_path_is_private(home, expected_config),
+         "staged config is outside the private reviewed release")
+    need(all(release["config"].get(k) == cfg[k] for k in (*IDENTITY, "shell")),
+         "staged config differs from live keeper identity")
+    verify_python(release, cfg)
+    return plan
+
+
+def _operator_owned_directory(home: Path, path: Path, root: Path,
+                              *, private_leaf: bool = False) -> None:
+    need(path.is_absolute() and home in path.parents and
+         not path.is_relative_to(root) and not root.is_relative_to(path),
+         "operator evidence directory overlaps the agent root or leaves home")
+    for node in (path, *path.parents):
+        if node == home:
+            break
+        info = node.lstat()
+        need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and
+             not info.st_mode & (0o077 if private_leaf and node == path else 0o022),
+             "operator evidence directory is not private/owned")
+    need(path.resolve() == path, "operator evidence directory is redirected")
+
+
+def _private_evidence_bytes(path: Path, limit: int) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+             not info.st_mode & 0o077 and info.st_nlink == 1 and info.st_size < limit,
+             "qualification evidence is not a private owned regular file")
+        raw = handle.read(limit)
+    need(len(raw) < limit, "qualification evidence exceeds size limit")
+    return raw
+
+
+def _canonical_json(value: object) -> bytes:
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
+
+
+def qualification_identity(home: Path, cfg: dict, plan: dict) -> dict:
+    """Bind direct Mac qualification to the exact staged release and runtime."""
+    release_dir = Path(plan["release_dir"])
+    root = Path(cfg["allowed_root"])
+    _operator_owned_directory(home, release_dir, root)
+    release = v6.verify_release(plan)
+    verify_python(release, cfg)
+    manifest = release["manifest"]
+    need(all(
+         re.fullmatch(r"[0-9a-f]{64}", str(manifest.get(k, ""))) for k in (
+             "conversation_workflows_sha256", "v6_consolidate_sha256",
+             "operator_stage_sha256", "maintenance_app_info_sha256",
+             "maintenance_app_executable_sha256")),
+         "qualification requires all verified native maintenance assets")
+    python = Path(sys.executable).resolve(strict=True)
+    need(python.is_file() and not python.is_relative_to(root),
+         "qualifying interpreter is missing or inside the agent root")
+    need(manifest.get("maintenance_python_path") == str(python) and
+         manifest.get("maintenance_python_sha256") == v6.sha256_file(python),
+         "staged maintenance interpreter identity differs")
+    version = run(["/usr/bin/sw_vers", "-productVersion"])
+    build = run(["/usr/bin/sw_vers", "-buildVersion"])
+    need(bool(version and build), "macOS version/build identity unavailable")
+    return {
+        "source_commit": plan["release_commit"],
+        "manifest_sha256": release["manifest_sha256"],
+        "python_path": str(python), "python_sha256": v6.sha256_file(python),
+        "python_version": sys.version, "macos_version": version,
+        "macos_build": build, "kernel_release": os.uname().release,
+        "machine": os.uname().machine,
+    }
+
+
+def _qualification_path(home: Path, cfg: dict, identity: dict,
+                        *, create: bool = False) -> Path:
+    parent = home / "Library/Application Support/llm-git-bridge"
+    root = Path(cfg["allowed_root"])
+    _operator_owned_directory(home, parent, root)
+    vault = parent / "operator-qualifications"
+    if create:
+        vault.mkdir(mode=0o700, exist_ok=True)
+    _operator_owned_directory(home, vault, root, private_leaf=True)
+    return vault / (hashlib.sha256(_canonical_json(identity)).hexdigest() + ".json")
+
+
+def _qualification_passed(report: dict, identity: dict, action: str) -> bool:
+    if not isinstance(report, dict) or not (
+            report.get("action") == action and
+            report.get("source_commit") == identity["source_commit"] and
+            report.get("python_version") == identity["python_version"].split()[0] and
+            report.get("environment") ==
+            "direct operator Mac, isolated canonical snapshot, no nested bypass"):
+        return False
+    if action == "bridge-static":
+        return (report.get("installer_syntax") == "passed" and
+                type(report.get("python_files_parsed")) is int and
+                report["python_files_parsed"] > 0 and
+                report.get("passed", True) is True)
+    return (report.get("passed") is True and
+            type(report.get("exit_code")) is int and report["exit_code"] == 0 and
+            report.get("process_group_verified") is True and
+            report.get("arbitrary_descendant_containment_proven") is False)
+
+
+def read_qualification(path: Path, identity: dict) -> dict:
+    raw = _private_evidence_bytes(path, 1 << 18)
+    record = json.loads(raw, object_pairs_hook=_unique_object)
+    need(isinstance(record, dict) and set(record) == {"schema", "identity", "reports"} and
+         type(record["schema"]) is int and record["schema"] == 2 and
+         record["identity"] == identity,
+         "qualification evidence does not identify this exact release/runtime/OS")
+    reports = record["reports"]
+    need(isinstance(reports, list) and len(reports) == len(ACTIONS) and
+         all(_qualification_passed(report, identity, action)
+             for report, action in zip(reports, ACTIONS)),
+         "qualification evidence is incomplete or failed")
+    return record
+
+
+def require_qualification(home: Path, cfg: dict, plan: dict) -> dict:
+    identity = qualification_identity(home, cfg, plan)
+    try:
+        return read_qualification(_qualification_path(home, cfg, identity), identity)
+    except FileNotFoundError as exc:
+        raise v6.Hold("no direct Mac qualification for this exact release/runtime/OS") from exc
+
+
+def qualify_reviewed(home: Path, cfg: dict, plan: dict) -> dict:
+    """Run each fixed direct suite; publish evidence only after all have passed."""
+    identity = qualification_identity(home, cfg, plan)
+    path = _qualification_path(home, cfg, identity, create=True)
+    if path.exists() or path.is_symlink():
+        read_qualification(path, identity)
+        return {"status": "qualified_verified", "identity": identity,
+                "evidence_path": str(path), "already_qualified": True}
+    reports = []
+    for action in ACTIONS:
+        report = qualify(home, cfg, plan["release_commit"], action)
+        need(_qualification_passed(report, identity, action),
+             "direct Mac qualification failed: " + action)
+        need(qualification_identity(home, cfg, plan) == identity,
+             "release/runtime/OS changed during qualification")
+        reports.append(report)
+    need(_qualification_path(home, cfg, identity) == path,
+         "operator qualification vault changed during testing")
+    raw = _canonical_json({"schema": 2, "identity": identity, "reports": reports})
+    need(len(raw) < 1 << 18, "qualification evidence exceeds size limit")
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    v6._fsync_dir(path.parent)
+    read_qualification(path, identity)
+    return {"status": "qualified_verified", "identity": identity,
+            "evidence_path": str(path), "already_qualified": False}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed"])
+    parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
+    parser.add_argument("--action", choices=ACTIONS)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--plan-sha256")
+    parser.add_argument("--fingerprint")
+    args = parser.parse_args(argv)
+    need(sys.platform == "darwin", "operator staging requires macOS")
+    need(not any(os.environ.get(k) for k in (
+        "CHATGPT_SHELL_BRIDGE_REQUEST_ID", "LOCAL_EXECUTOR_CALLER_BRIDGE_INSTANCE_ID",
+        "_LOCAL_EXECUTOR_NESTED_VALIDATION")), "mailbox or nested validation context refused")
+    v6.verify_operator_context(v6.Host())
+    home = Path.home().resolve()
+    cfg_path, cfg = read_current_config(home)
+    if args.command == "verify-reviewed":
+        need(bool(args.expected) and args.plan is not None and bool(args.plan_sha256),
+             "exact reviewed installed release is required")
+        plan = reviewed_migration_plan(home, cfg, args.expected, args.plan, args.plan_sha256)
+        result = v6.verify_single_owner(plan, home, v6.Host())
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    commit = canonical_sha()
+    plan = plan_for(home, cfg, commit)
+    if args.command == "preview":
+        print(json.dumps({"action": "stage_inert_release", "source_commit": commit,
+                         "release_dir": plan["release_dir"],
+                         "effect": "fetch reviewed canonical GitHub source and stage inert release",
+                         "live_daemon_unchanged": True}, sort_keys=True))
+        return 0
+    need(args.expected == commit, "canonical source moved since operator review")
+    if args.command == "stage":
+        result = stage(home, cfg_path, cfg, commit)
+    elif args.command in ("qualify-reviewed", "migrate-reviewed"):
+        need(args.plan is not None and bool(args.plan_sha256),
+             "exact reviewed plan is required")
+        plan = reviewed_migration_plan(home, cfg, commit, args.plan, args.plan_sha256)
+        if args.command == "qualify-reviewed":
+            result = qualify_reviewed(home, cfg, plan)
+        else:
+            need(bool(args.fingerprint), "exact reviewed census is required")
+            evidence = require_qualification(home, cfg, plan)
+            result = v6.migrate(plan, args.fingerprint, home, v6.Host(),
+                                qualified_identity=evidence["identity"])
+    else:
+        result = qualify(home, cfg, commit, args.action)
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result.get("passed", True) else 3
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (v6.Hold, OSError, ValueError, subprocess.SubprocessError) as exc:
+        print("OPERATOR_STAGE_HOLD: " + str(exc), file=sys.stderr)
+        raise SystemExit(3)

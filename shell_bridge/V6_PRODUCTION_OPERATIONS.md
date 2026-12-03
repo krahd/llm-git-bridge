@@ -49,6 +49,25 @@ Why this is enforced in code, not just policy (issue #39):
 The daemon trusts only the `workspace.py` beside its own resolved
 `bridge.py`, so both client paths resolve to the running coordinator.
 
+## Independent native operator frontend (not a mailbox capability)
+
+Newer qualified releases include a separate `Local Executor Maintenance.app`
+bundled **inertly** under the release directory. Its actions are initiated by
+the local operator, not the bridge daemon or a mailbox request. It can inspect
+census/worktree candidates, stage an exact canonical GitHub source revision
+without editing the local checkout, qualify that revision using both suites on
+that Mac, preserve reviewed plans, and invoke the **same**
+`v6_consolidate.py` migrate/verify/rollback commands with a fresh census
+fingerprint. The native UI refuses migration without a matching private
+Mac qualification record. The existing controller remains responsible for process ancestry,
+one-owner exclusivity, journals and ambiguous-cutover HOLD semantics. No
+additional LaunchAgent or second mailbox consumer is installed.
+
+Until this UI has passed operator-Mac acceptance, use the Terminal procedure
+below. **The UI does not authorise `workspace.py gc`**, change the retirement
+TTY guard, or prove a deployment successful on its own. Source code and CI
+alone do not authorise activating the app for production.
+
 ## Upgrade or consolidation procedure
 
 Run every step in an interactive Terminal on the Mac. **Never** submit any
@@ -118,10 +137,17 @@ Every action is logged (fsynced) in `events.jsonl` and every filesystem
 change in `recovery-actions.jsonl` *before* it is relied upon. Before the
 `point_of_no_automatic_return` event nothing has started; after it the
 controller never restarts an old owner — an ambiguous result is a HOLD for
-reconciliation, never two executors. `v6_consolidate.py rollback --run DIR`
-reverses the recorded filesystem actions only when no bridge is loaded and
-the journal shows no in-flight request; services stay disabled and exactly
-one owner must then be bootstrapped deliberately.
+reconciliation, never two executors. Only a complete, sealed **pre-bootstrap**
+preparation is eligible for native rollback. Every original bridge label
+must remain disabled, no bridge or approval process may run, and the
+journal, release, archive and action sequence must still verify. Use the
+independent Maintenance app's recovery review, or the operator terminal's
+`rollback-preview --run DIR` followed by `rollback --run DIR --fingerprint F`
+using the exact reviewed fingerprint. Partial, legacy, post-bootstrap and
+previously attempted recovery runs HOLD for manual reconciliation; never
+replay their action logs. The generated registration is archived, not
+discarded. Services stay disabled; journals and historical receipts are
+preserved.
 
 ### Historical journal evidence
 

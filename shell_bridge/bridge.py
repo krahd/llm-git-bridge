@@ -481,6 +481,49 @@ def _trusted_workspace_coordinator(command: str, allowed_root: Path, state_dir: 
             return False
     return True
 
+CONVERSATION_PREAPPROVED_ACTIONS = frozenset({
+    "bridge-health", "bridge-disk"
+})
+
+
+def conversation_helper_matches_release(operation, cfg: dict) -> bool:
+    """A symbolic name alone never confers the installed capability."""
+    install = Path(__file__).resolve().parent
+    try:
+        manifest_path = install / "install-manifest.json"
+        if manifest_path.is_symlink():
+            return False
+        manifest = json.loads(manifest_path.read_bytes())
+        return (operation.executable == install / "conversation_workflows.py"
+                and operation.permitted_roots == (Path(cfg["allowed_root"]).resolve(),)
+                and operation.executable_sha256 == manifest.get("conversation_workflows_sha256")
+                and installed_build_identity()["build_code_integrity"] == "matches_manifest")
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def conversation_inspection_preapproved(request: dict, cfg: dict, plan: dict) -> bool:
+    """Exact read-only operator-installed actions; never a general approval bypass.
+
+    resolve_write_plan already verified the installed executable and its
+    operator-pinned digest. This additionally binds preapproval to the exact
+    local policy opt-in, action name and trusted operation identity.
+    Executing repository tests is *never* silently preapproved.
+    """
+    operation = request.get("trusted_operation")
+    return (
+        cfg.get("preapproved_conversation_inspection") is True
+        and isinstance(operation, dict)
+        and operation.get("name") == "conversation-workflows"
+        and operation.get("action") in CONVERSATION_PREAPPROVED_ACTIONS
+        and plan.get("effective") == "trusted_operation"
+        and plan.get("trusted_operation_name") == "conversation-workflows"
+        and plan.get("trusted_operation_action") == operation.get("action")
+        and plan.get("trusted_operation_release_bound") is True
+        and bool(plan.get("trusted_operation_sha256"))
+    )
+
+
 def resolve_write_plan(request: dict, cfg: dict) -> dict:
     allowed_root = Path(cfg["allowed_root"]).expanduser().resolve()
     state_dir = Path(cfg["state_dir"]).expanduser().resolve()
@@ -490,8 +533,12 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
         operation = registered_operation_from_config(
             cfg, requested_op["name"], requested_op["action"], allowed_root
         )
+        release_bound = operation.name == "conversation-workflows"
+        if release_bound and not conversation_helper_matches_release(operation, cfg):
+            raise TrustedOperationPolicyError("conversation workflow is not bound to installed release")
         return {
             "requested": requested, "effective": "trusted_operation",
+            **({"trusted_operation_release_bound": True} if release_bound else {}),
             "write_roots": None, "read_roots": None, "deny_home_reads": False,
             "allow_network": True,
             "confirmation_category": "trusted_operation",
@@ -1480,6 +1527,13 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
             "mode": "operator_installed_capability", "approved": True,
             "message": "fixed read-only action preapproved at installation",
         }
+    if conversation_inspection_preapproved(v, cfg, write_plan):
+        category = None
+        confirmation = {
+            "required": False, "category": "conversation_readonly_inspection",
+            "mode": "operator_installed_capability", "approved": True,
+            "message": "exact non-mutating action preapproved by local operator",
+        }
     if category is not None:
         confirmation = request_operator_confirmation(
             request_id=v["id"], cwd=v["cwd"], command=approval_command, category=category, cfg=cfg,
@@ -1499,15 +1553,24 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
         # Trusted Git lifecycle capabilities have separate restricted network access.
 
     trusted_argv = None
+    execution_cwd = v["cwd"]
     if v.get("trusted_operation") is not None:
         try:
             installed_op = registered_operation_from_config(
                 cfg, v["trusted_operation"]["name"], v["trusted_operation"]["action"], allowed_root
             )
+            if (installed_op.executable_sha256 != write_plan.get("trusted_operation_sha256")
+                    or [str(root) for root in installed_op.permitted_roots] != write_plan.get("trusted_operation_roots")):
+                raise TrustedOperationPolicyError("trusted operation changed after approval")
             trusted_argv = [
                 str(installed_op.executable), v["trusted_operation"]["action"],
                 *(str(root) for root in installed_op.permitted_roots),
             ]
+            if installed_op.name == "conversation-workflows":
+                if not conversation_helper_matches_release(installed_op, cfg):
+                    raise TrustedOperationPolicyError("conversation workflow release changed after approval")
+                trusted_argv = [sys.executable, "-I", *trusted_argv]
+                execution_cwd = installed_op.executable.parent
         except (TrustedOperationPolicyError, OSError, ValueError) as exc:
             result = result_envelope(v["id"], request_sha, "rejected", {
                 "message": f"trusted helper integrity changed before execution: {exc}",
@@ -1539,7 +1602,7 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
 
     try:
         exec_result = run_shell(
-            v["cwd"], v["command"], v["stdin"], v["timeout"],
+            execution_cwd, v["command"], v["stdin"], v["timeout"],
             cfg.get("shell", DEFAULT_SHELL), max_output_bytes,
             request_id=v["id"],
             caller_bridge_instance_id=cfg.get("bridge_instance_id"),
@@ -2276,6 +2339,7 @@ def installed_build_identity() -> dict:
         expected = {
             "bridge_sha256": install / "bridge.py",
             "workspace_sha256": install / "workspace.py",
+            "workspace_retirement_sha256": install / "workspace_retirement.py",
             "approval_helper_sha256": install / "approval_helper.py",
             "trusted_operations_sha256": install / "trusted_operations.py",
             "bridge_mailbox_inspector_sha256": install / "bridge_mailbox_inspector.py",
@@ -2288,6 +2352,22 @@ def installed_build_identity() -> dict:
         valid = valid and isinstance(source, str) and bool(re.fullmatch(r"[0-9a-f]{40}", source))
         for key, path in expected.items():
             if not path.is_file() or manifest.get(key) != hashlib.sha256(path.read_bytes()).hexdigest():
+                valid = False
+        # Newer releases also pin independent operator UI assets. Older
+        # manifests remain readable; newly declared entries must match.
+        optional = {
+            "conversation_workflows_sha256": install / "conversation_workflows.py",
+            "v6_consolidate_sha256": install / "v6_consolidate.py",
+            "operator_stage_sha256": install / "operator_stage.py",
+            "maintenance_app_info_sha256":
+                install / "Local Executor Maintenance.app/Contents/Info.plist",
+            "maintenance_app_executable_sha256":
+                install / "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance",
+        }
+        for key, path in optional.items():
+            if key in manifest and (
+                    not path.is_file() or
+                    manifest[key] != hashlib.sha256(path.read_bytes()).hexdigest()):
                 valid = False
         return {"build_source_commit": source if isinstance(source, str) else None,
                 "build_manifest_sha256": hashlib.sha256(raw).hexdigest(),
@@ -2326,11 +2406,19 @@ def conversation_capabilities(cfg: dict) -> dict:
                 # Invalid/missing/changed helpers are never advertised as
                 # installed capabilities; their requests still fail closed.
                 continue
-            advertised.append({
+            if operation.name == "conversation-workflows" and not conversation_helper_matches_release(operation, cfg):
+                continue
+            entry = {
                 "name": operation.name,
                 "actions": list(operation.permitted_actions),
                 "approval": "operator_policy",
-            })
+            }
+            if (operation.name == "conversation-workflows"
+                    and cfg.get("preapproved_conversation_inspection") is True):
+                entry["preapproved_actions"] = sorted(
+                    CONVERSATION_PREAPPROVED_ACTIONS.intersection(operation.permitted_actions)
+                )
+            advertised.append(entry)
     return {
         "schema": 1,
         "advisory_only": True,

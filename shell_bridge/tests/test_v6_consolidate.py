@@ -207,7 +207,7 @@ class ConsolidationFixture:
 class CensusTests(unittest.TestCase):
     def test_duplicate_declared_label_and_infrastructure_children(self):
         with tempfile.TemporaryDirectory() as td:
-            fx = ConsolidationFixture(Path(td))
+            fx = ConsolidationFixture(Path(td).resolve())
             fx.production_mess()
             report = vc.census(fx.home, fx.host)
             staging = report["services"]["net.laurenzo.local-executor-bridge-v6-staging"]
@@ -223,7 +223,7 @@ class CensusTests(unittest.TestCase):
 
     def test_request_child_in_own_session_is_work(self):
         with tempfile.TemporaryDirectory() as td:
-            fx = ConsolidationFixture(Path(td))
+            fx = ConsolidationFixture(Path(td).resolve())
             fx.registration(KEEPER, "local-executor-bridge",
                             children=[("rclone copy something", True)])
             report = vc.census(fx.home, fx.host)
@@ -231,7 +231,7 @@ class CensusTests(unittest.TestCase):
 
     def test_fingerprint_changes_when_registrations_change(self):
         with tempfile.TemporaryDirectory() as td:
-            fx = ConsolidationFixture(Path(td))
+            fx = ConsolidationFixture(Path(td).resolve())
             fx.registration(KEEPER, "local-executor-bridge")
             first = vc.census(fx.home, fx.host)["fingerprint"]
             self.assertEqual(first, vc.census(fx.home, fx.host)["fingerprint"])
@@ -243,7 +243,7 @@ class MigrationTests(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.addCleanup(self._td.cleanup)
-        self.fx = ConsolidationFixture(Path(self._td.name))
+        self.fx = ConsolidationFixture(Path(self._td.name).resolve())
         self.fx.production_mess()
         self.fx.release()
         self.fx.host.on_bootstrap = self.fx.healthy_on_bootstrap
@@ -359,17 +359,79 @@ class MigrationTests(unittest.TestCase):
             vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, host)
         self.assert_no_service_mutation()
 
-    def test_rollback_restores_recorded_filesystem_state(self):
+    def prepare_without_bootstrap(self):
+        # Simulate interruption after durable preparation, BEFORE any enable/start.
+        from unittest.mock import patch
+        original = vc.RunLog.event
+        def interrupt(log, name, **data):
+            if name == "point_of_no_automatic_return":
+                raise vc.Hold("injected pre-bootstrap interruption")
+            return original(log, name, **data)
+        with patch.object(vc.RunLog, "event", interrupt):
+            with self.assertRaisesRegex(vc.Hold, "injected pre-bootstrap"):
+                vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, self.fx.host)
+        return next(p for p in vc.recovery_vault(self.fx.home).iterdir() if p.is_dir())
+
+    def test_rollback_restores_only_sealed_prebootstrap_state(self):
         before = sorted(p.name for p in self.fx.agents.glob("*.plist"))
         v5_bridge = self.fx.home / ".local/share/chatgpt-shell-bridge/bridge.py"
-        result = vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, self.fx.host)
-        with self.assertRaisesRegex(vc.Hold, "stop and disable every bridge service"):
-            vc.rollback(Path(result["run_dir"]), self.fx.home, self.fx.host)
-        self.fx.host.launchctl("bootout", f"gui/501/{KEEPER}")
-        vc.rollback(Path(result["run_dir"]), self.fx.home, self.fx.host)
+        run = self.prepare_without_bootstrap()
+        review, _ = vc.recovery_snapshot(run, self.fx.home, self.fx.host)
+        with self.assertRaisesRegex(vc.Hold, "missing or stale"):
+            vc.rollback(run, self.fx.home, self.fx.host, "wrong")
+        vc.rollback(run, self.fx.home, self.fx.host, review["fingerprint"])
         self.assertEqual(sorted(p.name for p in self.fx.agents.glob("*.plist")), before)
         self.assertTrue(v5_bridge.is_file())
         self.assertFalse((self.fx.home / ".local/share/local-executor-bridge").is_symlink())
+        self.assertIn(KEEPER, self.fx.host.disabled)
+        self.assertFalse(self.fx.host.loaded)
+        with self.assertRaisesRegex(vc.Hold, "already attempted"):
+            vc.rollback(run, self.fx.home, self.fx.host, review["fingerprint"])
+
+    def test_postbootstrap_rollback_is_held_even_after_operator_stops_owner(self):
+        result = vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, self.fx.host)
+        run = Path(result["run_dir"])
+        with self.assertRaisesRegex(vc.Hold, "stop and disable every bridge service"):
+            vc.recovery_snapshot(run, self.fx.home, self.fx.host)
+        self.fx.host.launchctl("bootout", f"gui/501/{KEEPER}")
+        with self.assertRaisesRegex(vc.Hold, "ambiguous, post-bootstrap"):
+            vc.recovery_snapshot(run, self.fx.home, self.fx.host)
+
+    def test_rollback_rejects_tampered_evidence_before_touching_files(self):
+        run = self.prepare_without_bootstrap()
+        review, _ = vc.recovery_snapshot(run, self.fx.home, self.fx.host)
+        log = run / "recovery-actions.jsonl"
+        log.write_bytes(log.read_bytes() + b'{"kind":"create_file","path":"/other"}\n')
+        with self.assertRaisesRegex(vc.Hold, "sealed recovery evidence changed"):
+            vc.rollback(run, self.fx.home, self.fx.host, review["fingerprint"])
+        self.assertTrue((self.fx.agents / (KEEPER + ".plist")).is_file())
+        self.assertFalse((run / "rollback-started.json").exists())
+
+    def test_rollback_rejects_foreign_shim_data_and_foreign_run(self):
+        run = self.prepare_without_bootstrap()
+        review, _ = vc.recovery_snapshot(run, self.fx.home, self.fx.host)
+        foreign = self.fx.home / ".local/share/chatgpt-shell-bridge/notes.txt"
+        foreign.write_text("preserve me")
+        with self.assertRaisesRegex(vc.Hold, "contains foreign data"):
+            vc.rollback(run, self.fx.home, self.fx.host, review["fingerprint"])
+        self.assertEqual(foreign.read_text(), "preserve me")
+        with self.assertRaisesRegex(vc.Hold, "not an exact managed recovery run"):
+            vc.recovery_snapshot(self.fx.home, self.fx.home, self.fx.host)
+
+    def test_operator_mutation_lock_blocks_second_operator(self):
+        with vc.operator_mutation_guard(self.fx.home):
+            with self.assertRaisesRegex(vc.Hold, "another independent operator"):
+                vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, self.fx.host)
+        self.assert_no_service_mutation()
+
+    def test_changed_registration_after_review_holds(self):
+        run = self.prepare_without_bootstrap()
+        review, _ = vc.recovery_snapshot(run, self.fx.home, self.fx.host)
+        live = self.fx.agents / (KEEPER + ".plist")
+        live.write_bytes(live.read_bytes() + b"\n")
+        with self.assertRaises(vc.Hold):
+            vc.rollback(run, self.fx.home, self.fx.host, review["fingerprint"])
+        self.assertFalse((run / "rollback-started.json").exists())
 
 
 if __name__ == "__main__":

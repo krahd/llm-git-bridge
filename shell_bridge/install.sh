@@ -333,11 +333,15 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cp "$SCRIPT_DIR/bridge.py" "$INSTALL_DIR/bridge.py"
 cp "$SCRIPT_DIR/workspace.py" "$INSTALL_DIR/workspace.py"
+cp "$SCRIPT_DIR/workspace_retirement.py" "$INSTALL_DIR/workspace_retirement.py"
 cp "$SCRIPT_DIR/approval_helper.py" "$INSTALL_DIR/approval_helper.py"
 cp "$SCRIPT_DIR/trusted_operations.py" "$INSTALL_DIR/trusted_operations.py"
 cp "$SCRIPT_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/bridge_mailbox_inspector.py"
 cp "$SCRIPT_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/ssh_pinned_helper.py"
-chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py"
+cp "$SCRIPT_DIR/conversation_workflows.py" "$INSTALL_DIR/conversation_workflows.py"
+cp "$SCRIPT_DIR/v6_consolidate.py" "$INSTALL_DIR/v6_consolidate.py"
+cp "$SCRIPT_DIR/operator_stage.py" "$INSTALL_DIR/operator_stage.py"
+chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/workspace_retirement.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py"
 SOURCE_COMMIT="$(git -C "$SCRIPT_DIR/.." rev-parse HEAD)"
 SOURCE_UPDATED_AT="$(git -C "$SCRIPT_DIR/.." show -s --format=%cI HEAD)"
 BRIDGE_VERSION="$(tr -d '\r\n' < "$SCRIPT_DIR/VERSION")"
@@ -413,6 +417,59 @@ if os.environ.get("REGISTER_MAILBOX_INSPECTOR") == "1":
         "permitted_actions":["inspect"],
     }
     cfg["trusted_operations"]=ops
+# Operator-installed fixed actions remove recurring Terminal copy/paste.
+# This opt-in runs only in the independent installer, not through the mailbox.
+# The helper code is immutable within the staged release and its exact bytes
+# are SHA-256 pinned in the manifest-covered production config.
+if os.environ.get("REGISTER_CONVERSATION_WORKFLOWS") == "1":
+    executable=Path(install_dir)/"conversation_workflows.py"
+    root=Path(allowed).resolve()
+    if executable.is_symlink() or not executable.is_file():
+        raise SystemExit("fixed conversation workflow helper unavailable")
+    try:
+        executable.resolve().relative_to(root)
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("refusing agent-writable helper registration")
+    previous_actions=["bridge-health","bridge-disk","bridge-worktrees",
+                      "bridge-core-tests","bridge-mac-smoke","bridge-static"]
+    actions=previous_actions+["bridge-runtime-status","bridge-config-status"]
+    ops=cfg.get("trusted_operations",{})
+    if not isinstance(ops,dict):
+        raise SystemExit("trusted operation registry is malformed")
+    existing=ops.get("conversation-workflows")
+    if existing is not None and (
+            not isinstance(existing,dict) or
+            existing.get("permitted_roots") != [str(root)] or
+            existing.get("permitted_actions") not in (previous_actions,actions)):
+        raise SystemExit("conflicting conversation workflow registration; manual reconciliation required")
+    if existing is not None:
+        old_exec=Path(existing.get("executable",""))
+        old_release=old_exec.parent
+        release_parent=Path.home()/".local/share/local-executor-bridge-releases"
+        if (old_exec.name!="conversation_workflows.py" or old_release.parent!=release_parent
+                or len(old_release.name)!=40 or any(c not in "0123456789abcdef" for c in old_release.name)
+                or old_exec.resolve()!=old_exec or not old_exec.is_file()
+                or old_exec.is_relative_to(root) or old_exec.stat().st_size>1024*1024):
+            raise SystemExit("existing workflow is not a recognised pinned release; reconcile manually")
+        old_manifest=json.load(open(old_release/"install-manifest.json",encoding="utf-8"))
+        old_digest=hashlib.sha256(old_exec.read_bytes()).hexdigest()
+        if (old_manifest.get("source_commit")!=old_release.name or
+                old_manifest.get("conversation_workflows_sha256")!=old_digest or
+                existing.get("executable_sha256")!=old_digest):
+            raise SystemExit("existing workflow identity differs; reconcile manually")
+    ops=dict(ops)
+    ops["conversation-workflows"]={
+        "executable":str(executable),
+        "executable_sha256":hashlib.sha256(executable.read_bytes()).hexdigest(),
+        "permitted_roots":[str(root)],
+        "permitted_actions":actions,
+    }
+    cfg["trusted_operations"]=ops
+    # Only filesystem capacity and fixed local health reads are preapproved.
+    # Git-derived inspections and source execution retain native approval.
+    cfg["preapproved_conversation_inspection"]=True
 # An opt-in operator-owned, host-pinned SSH policy may register a fixed,
 # no-arbitrary-command remote status helper. No host or command is chosen by
 # the agent's request.
@@ -501,6 +558,39 @@ PYAPPPLIST
 "$SWIFTC_BIN" -sdk "$SWIFT_SDK" "$SCRIPT_DIR/approval_gui.swift" -framework AppKit -framework Foundation -o "$APP_BUNDLE/Contents/MacOS/local-executor-approval"
 chmod 700 "$APP_BUNDLE/Contents/MacOS/local-executor-approval"
 
+# A separate local operator app, never a second daemon or mailbox consumer.
+# It is staged inertly beside the release and is launched only by the operator.
+MAINTENANCE_BUNDLE="$INSTALL_DIR/Local Executor Maintenance.app"
+mkdir -p "$MAINTENANCE_BUNDLE/Contents/MacOS"
+python3 - "$MAINTENANCE_BUNDLE/Contents/Info.plist" "$PYTHON_BIN" \
+  "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/workspace.py" "$STATE_DIR" "$ALLOWED_ROOT" "$BRIDGE_VERSION" "$SOURCE_COMMIT" <<'PYMAINTENANCE'
+import os,plistlib,sys
+path,python,controller,stage,workflow,workspace,state,allowed,version,commit=sys.argv[1:]
+obj={
+ 'CFBundleIdentifier':'net.laurenzo.local-executor-maintenance.'+commit,
+ 'MaintenanceSourceCommit':commit,
+ 'CFBundleName':'Local Executor Maintenance',
+ 'CFBundleDisplayName':'Local Executor Maintenance',
+ 'CFBundlePackageType':'APPL',
+ 'CFBundleExecutable':'local-executor-maintenance',
+ 'CFBundleVersion':version.split('.')[0],
+ 'CFBundleShortVersionString':version if '.' in version else version+'.0',
+ 'NSHighResolutionCapable':True,
+ 'MaintenancePythonPath':os.path.realpath(python),
+ 'MaintenanceControllerPath':controller,
+ 'MaintenanceStagePath':stage,
+ 'MaintenanceWorkflowPath':workflow,
+ 'MaintenanceWorkspacePath':workspace,
+ 'MaintenanceStateDir':state,
+ 'MaintenanceAllowedRoot':allowed
+}
+with open(path,'wb') as output: plistlib.dump(obj,output,sort_keys=True)
+PYMAINTENANCE
+"$SWIFTC_BIN" -sdk "$SWIFT_SDK" "$SCRIPT_DIR/maintenance_app.swift" \
+  -framework AppKit -framework Foundation \
+  -o "$MAINTENANCE_BUNDLE/Contents/MacOS/local-executor-maintenance"
+chmod 700 "$MAINTENANCE_BUNDLE/Contents/MacOS/local-executor-maintenance"
+
 
 PATH_VALUE="$(dirname "$RCLONE_BIN"):$(dirname "$PYTHON_BIN"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 python3 - "$PLIST" "$LABEL" "$PYTHON_BIN" "$INSTALL_DIR/bridge.py" "$CONFIG_DIR/config.json" "$PATH_VALUE" "$STATE_DIR" "$HOME" <<'PY'
@@ -513,9 +603,9 @@ with open(plist,'wb') as f: plistlib.dump(obj,f,fmt=plistlib.FMT_XML,sort_keys=T
 PY
 chmod 600 "$PLIST"
 
-python3 - "$INSTALL_DIR/install-manifest.json" "$CONFIG_DIR/config.json" "$PLIST" "$APP_BUNDLE/Contents/Info.plist" "$APP_BUNDLE/Contents/MacOS/local-executor-approval" <<'PYGENERATED'
+python3 - "$INSTALL_DIR/install-manifest.json" "$CONFIG_DIR/config.json" "$PLIST" "$APP_BUNDLE/Contents/Info.plist" "$APP_BUNDLE/Contents/MacOS/local-executor-approval" "$PYTHON_BIN" <<'PYGENERATED'
 import hashlib,json,os,sys,tempfile
-manifest_path,config_path,plist_path,app_info_path,app_exec_path=sys.argv[1:]
+manifest_path,config_path,plist_path,app_info_path,app_exec_path,python=sys.argv[1:]
 def sha256(path):
     with open(path,'rb') as f:
         return hashlib.sha256(f.read()).hexdigest()
@@ -526,6 +616,17 @@ manifest.update({
     'launchagent_plist_sha256':sha256(plist_path),
     'approval_app_info_sha256':sha256(app_info_path),
     'approval_app_executable_sha256':sha256(app_exec_path),
+})
+install_dir=os.path.dirname(manifest_path)
+manifest.update({
+    'workspace_retirement_sha256':sha256(os.path.join(install_dir,'workspace_retirement.py')),
+    'conversation_workflows_sha256':sha256(os.path.join(install_dir,'conversation_workflows.py')),
+    'v6_consolidate_sha256':sha256(os.path.join(install_dir,'v6_consolidate.py')),
+    'operator_stage_sha256':sha256(os.path.join(install_dir,'operator_stage.py')),
+    'maintenance_python_path':os.path.realpath(python),
+    'maintenance_python_sha256':sha256(os.path.realpath(python)),
+    'maintenance_app_info_sha256':sha256(os.path.join(install_dir,'Local Executor Maintenance.app/Contents/Info.plist')),
+    'maintenance_app_executable_sha256':sha256(os.path.join(install_dir,'Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance')),
 })
 parent=os.path.dirname(manifest_path)
 fd,tmp=tempfile.mkstemp(prefix='.install-manifest.',dir=parent)
