@@ -25,7 +25,8 @@ class ConversationWorkflowTests(unittest.TestCase):
     def test_no_user_supplied_shell_or_paths_and_fixed_action_set(self):
         self.assertEqual(set(flow.ACTIONS), {
             "bridge-health", "bridge-disk", "bridge-worktrees",
-            "bridge-core-tests", "bridge-mac-smoke", "bridge-static"
+            "bridge-core-tests", "bridge-mac-smoke", "bridge-static",
+            "bridge-runtime-status", "bridge-config-status"
         })
         with self.assertRaisesRegex(flow.Refused, "exactly one action"):
             flow.main(["helper", "bridge-core-tests", "/tmp/approved", "python -c 'evil'"])
@@ -206,6 +207,62 @@ time.sleep(2)
         self.assertIn('refusing agent-writable helper registration', install)
         self.assertIn('"executable_sha256":hashlib.sha256(executable.read_bytes())', install)
 
+
+    def test_runtime_status_never_runs_package_manager_or_returns_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with patch.object(flow.sys, "platform", "darwin"), \
+                 patch.object(flow, "trusted_binary", return_value=None) as binary, \
+                 patch.object(flow.subprocess, "run") as run:
+                report = flow.runtime_status(root)
+            run.assert_not_called()
+            self.assertFalse(report["mutations_performed"])
+            self.assertFalse(report["package_manager_executed"])
+            self.assertFalse(any(report["fixed_tool_prerequisites"].values()))
+            self.assertGreaterEqual(binary.call_count, 5)
+            self.assertNotIn(str(root), str(report))
+
+    def test_config_status_rejects_tampered_manifest_and_redacts_private_fields(self):
+        import hashlib
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            root = home / "repos"
+            root.mkdir()
+            commit = "a" * 40
+            install = home / ".local/share/local-executor-bridge-releases" / commit
+            install.mkdir(parents=True)
+            helper = install / "conversation_workflows.py"
+            helper.write_text("fixed")
+            config_dir = home / ".config/local-executor-bridge-releases" / commit
+            config_dir.mkdir(parents=True)
+            state = home / ".local/state/chatgpt-shell-bridge"
+            state.mkdir(parents=True)
+            def write(path, value):
+                raw = json.dumps(value).encode()
+                path.write_bytes(raw)
+                path.chmod(0o600)
+                return hashlib.sha256(raw).hexdigest()
+            helper_digest = hashlib.sha256(helper.read_bytes()).hexdigest()
+            cfg = {"allowed_root": str(root), "state_dir": str(state), "remote": "SECRET",
+                   "trusted_operations": {"conversation-workflows": {
+                       "executable": str(helper), "permitted_roots": [str(root)],
+                       "permitted_actions": list(flow.ACTIONS), "executable_sha256": helper_digest}}}
+            digest = write(config_dir / "config.json", cfg)
+            manifest_digest = write(install / "install-manifest.json", {
+                "source_commit": commit, "config_sha256": digest,
+                "conversation_workflows_sha256": helper_digest})
+            write(state / "health.json", {"build_source_commit": commit,
+                  "build_manifest_sha256": manifest_digest, "build_code_integrity": "matches_manifest"})
+            with patch.object(flow.Path, "home", return_value=home), patch.object(flow, "__file__", str(helper)):
+                report = flow.config_status(root)
+                self.assertTrue(report["configuration_matches_manifest"])
+                self.assertNotIn("SECRET", str(report))
+                self.assertNotIn(str(home), str(report))
+                cfg["remote"] = "changed"
+                write(config_dir / "config.json", cfg)
+                with self.assertRaisesRegex(flow.Refused, "configuration identity mismatch"):
+                    flow.config_status(root)
 
 if __name__ == "__main__":
     unittest.main()

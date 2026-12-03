@@ -48,8 +48,9 @@ class OperatorStageTests(unittest.TestCase):
 
     def test_staging_refuses_existing_artifacts_before_clone_or_service_changes(self):
         with tempfile.TemporaryDirectory() as d:
-            home = Path(d)
+            home = Path(d).resolve()
             cfg = {
+                "allowed_root": str(home / "repos"),
                 "state_dir": str(home / ".local/state/chatgpt-shell-bridge"),
                 "drive_root_folder_id": "root",
                 "requests_folder_id": "reqs",

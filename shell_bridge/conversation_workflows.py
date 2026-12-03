@@ -8,6 +8,7 @@ this file's SHA-256 and obtains a native local approval before execution.
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,8 @@ import tempfile
 import time
 
 ACTIONS = ("bridge-health", "bridge-disk", "bridge-worktrees",
-           "bridge-core-tests", "bridge-mac-smoke", "bridge-static")
+           "bridge-core-tests", "bridge-mac-smoke", "bridge-static",
+           "bridge-runtime-status", "bridge-config-status")
 CANONICAL_URL = "https://github.com/krahd/llm-git-bridge.git"
 MAC_SMOKE_MODULES = (
     "test_verify_upgrade_stage_source", "test_operator_stage",
@@ -376,7 +378,7 @@ def static_check(repo: Path, head: str) -> dict:
             "python_files_parsed": count, "installer_syntax": "passed"}
 
 
-def private_json(path: Path, limit: int) -> dict:
+def private_json_bytes(path: Path, limit: int, *, secret: bool = False) -> tuple[dict, bytes]:
     home = Path.home().resolve()
     require(path.is_absolute() and home in path.parents and path.resolve() == path,
             "private metadata path redirected")
@@ -390,13 +392,18 @@ def private_json(path: Path, limit: int) -> dict:
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(source.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                and not info.st_mode & 0o022 and info.st_size <= limit,
+                and not info.st_mode & (0o077 if secret else 0o022)
+                and info.st_nlink == 1 and info.st_size <= limit,
                 "unsafe or oversized metadata file")
         raw = source.read(limit + 1)
     require(len(raw) <= limit, "metadata exceeds read limit")
     value = json.loads(raw)
     require(isinstance(value, dict), "invalid metadata structure")
-    return value
+    return value, raw
+
+
+def private_json(path: Path, limit: int) -> dict:
+    return private_json_bytes(path, limit)[0]
 
 
 def state_path() -> Path:
@@ -458,6 +465,84 @@ def lifecycle_inventory(root: Path) -> dict:
             "note": "Metadata-only age triage; no remote, checkout, LFS or preservation verification"}
 
 
+def trusted_binary(candidate: Path, root: Path) -> Path | None:
+    """Only fixed installed paths, never PATH-selected or request-selected tools."""
+    try:
+        resolved = candidate.resolve(strict=True)
+        if resolved.is_relative_to(root) or candidate.is_relative_to(root):
+            return None
+        for p in (resolved, *resolved.parents):
+            info = p.lstat()
+            if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+                return None
+            if p == resolved:
+                if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111:
+                    return None
+            elif not stat.S_ISDIR(info.st_mode):
+                return None
+        return resolved
+    except (OSError, RuntimeError):
+        return None
+
+
+def runtime_status(root: Path) -> dict:
+    """Read package prerequisites without running a package manager or writing config."""
+    require(sys.platform == "darwin", "runtime status is a Mac recipe")
+    candidates = {
+        "git": (Path("/usr/bin/git"),),
+        "rclone": (Path("/usr/local/bin/rclone"), Path("/opt/homebrew/bin/rclone")),
+        "swiftc": (Path("/usr/bin/swiftc"),),
+        "sandbox_exec": (Path("/usr/bin/sandbox-exec"),),
+        "launchctl": (Path("/bin/launchctl"),),
+    }
+    found = {name: any(trusted_binary(p, root) is not None for p in options)
+             for name, options in candidates.items()}
+    return {"action": "bridge-runtime-status", "python_version": ".".join(map(str, sys.version_info[:3])),
+            "python_qualified": sys.version_info >= (3, 11),
+            "python_outside_agent_root": not Path(sys.executable).resolve().is_relative_to(root),
+            "fixed_tool_prerequisites": found, "macos_version": os.uname().release,
+            "package_manager_executed": False, "mutations_performed": False,
+            "note": "Presence/ownership checks only; not package-manager inventory or executable qualification"}
+
+
+def config_status(root: Path) -> dict:
+    """Only fixed active release identities and bounded, non-secret policy flags."""
+    home = Path.home().resolve()
+    health = private_json(state_path() / "health.json", 1 << 20)
+    commit = health.get("build_source_commit")
+    require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) is not None,
+            "active release identity unavailable")
+    install = home / ".local/share/local-executor-bridge-releases" / commit
+    require(Path(__file__).resolve() == install / "conversation_workflows.py"
+            and not install.is_relative_to(root) and not root.is_relative_to(install),
+            "helper is not the exact active versioned release")
+    manifest, raw_manifest = private_json_bytes(install / "install-manifest.json", 65536, secret=True)
+    require(manifest.get("source_commit") == commit and
+            hashlib.sha256(raw_manifest).hexdigest() == health.get("build_manifest_sha256") and
+            health.get("build_code_integrity") == "matches_manifest",
+            "active manifest identity mismatch")
+    cfg_path = home / ".config/local-executor-bridge-releases" / commit / "config.json"
+    require(not cfg_path.is_relative_to(root) and not root.is_relative_to(cfg_path.parent),
+            "configuration overlaps agent root")
+    cfg, raw_cfg = private_json_bytes(cfg_path, 65536, secret=True)
+    require(hashlib.sha256(raw_cfg).hexdigest() == manifest.get("config_sha256") and
+            cfg.get("allowed_root") == str(root) and cfg.get("state_dir") == str(state_path()),
+            "active configuration identity mismatch")
+    ops = cfg.get("trusted_operations")
+    require(isinstance(ops, dict), "trusted operation registry invalid")
+    workflow = ops.get("conversation-workflows")
+    require(isinstance(workflow, dict) and workflow.get("executable") == str(install / "conversation_workflows.py") and
+            workflow.get("permitted_roots") == [str(root)] and
+            workflow.get("permitted_actions") == list(ACTIONS) and
+            workflow.get("executable_sha256") == manifest.get("conversation_workflows_sha256"),
+            "fixed workflow registration differs from release")
+    return {"action": "bridge-config-status", "source_commit": commit,
+            "configuration_matches_manifest": True, "fixed_registration_matches_release": True,
+            "recipe_count": len(ACTIONS), "preapproved_health_disk": cfg.get("preapproved_conversation_inspection") is True,
+            "wake_lease_enabled": cfg.get("wake_lease_enabled") is True,
+            "mutations_performed": False}
+
+
 def main(argv: list[str]) -> int:
     require(len(argv) == 3, "expected exactly one action and one operator-pinned root")
     action, root_raw = argv[1:]
@@ -469,6 +554,10 @@ def main(argv: list[str]) -> int:
         result = disk_status(root)
     elif action == "bridge-worktrees":
         result = lifecycle_inventory(root)
+    elif action == "bridge-runtime-status":
+        result = runtime_status(root)
+    elif action == "bridge-config-status":
+        result = config_status(root)
     else:
         if bridge_owned_group():
             require(os.getpgrp() == os.getpid(), "bridge request process group is not isolated")

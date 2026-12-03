@@ -432,8 +432,9 @@ if os.environ.get("REGISTER_CONVERSATION_WORKFLOWS") == "1":
         pass
     else:
         raise SystemExit("refusing agent-writable helper registration")
-    actions=["bridge-health","bridge-disk","bridge-worktrees",
-             "bridge-core-tests","bridge-mac-smoke","bridge-static"]
+    previous_actions=["bridge-health","bridge-disk","bridge-worktrees",
+                      "bridge-core-tests","bridge-mac-smoke","bridge-static"]
+    actions=previous_actions+["bridge-runtime-status","bridge-config-status"]
     ops=cfg.get("trusted_operations",{})
     if not isinstance(ops,dict):
         raise SystemExit("trusted operation registry is malformed")
@@ -441,8 +442,23 @@ if os.environ.get("REGISTER_CONVERSATION_WORKFLOWS") == "1":
     if existing is not None and (
             not isinstance(existing,dict) or
             existing.get("permitted_roots") != [str(root)] or
-            existing.get("permitted_actions") != actions):
+            existing.get("permitted_actions") not in (previous_actions,actions)):
         raise SystemExit("conflicting conversation workflow registration; manual reconciliation required")
+    if existing is not None:
+        old_exec=Path(existing.get("executable",""))
+        old_release=old_exec.parent
+        release_parent=Path.home()/".local/share/local-executor-bridge-releases"
+        if (old_exec.name!="conversation_workflows.py" or old_release.parent!=release_parent
+                or len(old_release.name)!=40 or any(c not in "0123456789abcdef" for c in old_release.name)
+                or old_exec.resolve()!=old_exec or not old_exec.is_file()
+                or old_exec.is_relative_to(root) or old_exec.stat().st_size>1024*1024):
+            raise SystemExit("existing workflow is not a recognised pinned release; reconcile manually")
+        old_manifest=json.load(open(old_release/"install-manifest.json",encoding="utf-8"))
+        old_digest=hashlib.sha256(old_exec.read_bytes()).hexdigest()
+        if (old_manifest.get("source_commit")!=old_release.name or
+                old_manifest.get("conversation_workflows_sha256")!=old_digest or
+                existing.get("executable_sha256")!=old_digest):
+            raise SystemExit("existing workflow identity differs; reconcile manually")
     ops=dict(ops)
     ops["conversation-workflows"]={
         "executable":str(executable),
