@@ -394,7 +394,8 @@ def verify_release(plan: dict) -> dict:
     release = Path(plan["release_dir"]).expanduser()
     if release.is_symlink() or not release.is_dir():
         raise Hold("release directory missing or symlinked")
-    manifest = json.loads(_owned_regular(release / "install-manifest.json", 1 << 16))
+    manifest_raw = _owned_regular(release / "install-manifest.json", 1 << 16)
+    manifest = json.loads(manifest_raw)
     if manifest.get("schema") != 1 or manifest.get("source_commit") != plan["release_commit"]:
         raise Hold("release manifest does not name the planned source commit")
     for key, rel in MANIFEST_FILES.items():
@@ -445,7 +446,7 @@ def verify_release(plan: dict) -> dict:
     if app != str(release / "Local Executor Approval.app"):
         raise Hold("release approval app is not the release's own bundle")
     return {"plist_path": plist_path, "plist_raw": raw_plist, "config_path": Path(config),
-            "config": cfg, "manifest": manifest}
+            "config": cfg, "manifest": manifest, "manifest_sha256": sha256(manifest_raw)}
 
 
 class RunLog:
@@ -563,7 +564,26 @@ def stop_service(label: str, svc: dict, host: Host, log: RunLog, *, disable: boo
     log.event("stopped", label=label)
 
 
-def migrate(plan: dict, fingerprint: str, home: Path, host: Host) -> dict:
+def require_qualified_release(plan: dict, release: dict, identity: dict) -> None:
+    """Recheck the qualified release and runtime at the cutover boundary."""
+    if (identity.get("source_commit") != plan["release_commit"] or
+            identity.get("manifest_sha256") != release.get("manifest_sha256")):
+        raise Hold("release manifest changed since direct Mac qualification")
+    args = _program_arguments(plistlib.loads(release["plist_raw"]))
+    if not args:
+        raise Hold("qualified release has no interpreter")
+    python = Path(args[0]).resolve(strict=True)
+    if (str(python) != identity.get("python_path") or
+            python != Path(sys.executable).resolve(strict=True) or
+            sha256_file(python) != identity.get("python_sha256") or
+            sys.version != identity.get("python_version") or
+            os.uname().release != identity.get("kernel_release") or
+            os.uname().machine != identity.get("machine")):
+        raise Hold("release runtime changed since direct Mac qualification")
+
+
+def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
+            qualified_identity: dict | None = None) -> dict:
     keeper = plan["keeper_label"]
     if not LABEL_RE.fullmatch(keeper):
         raise Hold("keeper label is not a bridge label")
@@ -572,6 +592,9 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host) -> dict:
     report = census(home, host)
     if report["fingerprint"] != fingerprint:
         raise Hold("live census changed since operator review; re-run census")
+    if qualified_identity is not None:
+        release = verify_release(plan)
+        require_qualified_release(plan, release, qualified_identity)
     run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir = home / "Library" / "Application Support" / "llm-git-bridge" / "consolidation" / run_id
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=False)

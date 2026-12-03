@@ -275,11 +275,13 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         return commit
     }
 
-    private func verifiedReleaseArtifact(_ relative: String, _ digestKey: String) -> String? {
+    private func verifiedReleaseArtifact(_ relative: String, _ digestKey: String,
+                                         expectedCommit: String) -> String? {
         guard let selected = currentPlan, let planData = try? Data(contentsOf: selected),
               planData.count < 64_000,
               let plan = try? JSONSerialization.jsonObject(with: planData) as? [String: Any],
               let commit = plan["release_commit"] as? String,
+              commit == expectedCommit,
               commit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
               let directory = plan["release_dir"] as? String else { return nil }
         let expectedDirectory = URL(fileURLWithPath: NSHomeDirectory())
@@ -306,115 +308,42 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         return actual == digest ? file.path : nil
     }
 
-    private func qualificationURL(_ commit: String) -> URL {
-        URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Library/Application Support/llm-git-bridge/operator-qualifications",
-                                    isDirectory: true)
-            .appendingPathComponent(commit + ".json")
-    }
-
-    private func verifyQualification(_ commit: String) -> Bool {
-        let url = qualificationURL(commit)
-        guard !FileManager.default.fileExists(atPath: url.path, isDirectory: nil)
-                || url.resolvingSymlinksInPath() == url.standardizedFileURL else { return false }
-        guard let data = try? Data(contentsOf: url), data.count < 16_384,
-              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              value["schema"] as? Int == 1,
-              value["source_commit"] as? String == commit,
-              value["macos_version"] as? String == ProcessInfo.processInfo.operatingSystemVersionString,
-              value["static_passed"] as? Bool == true,
-              value["core_passed"] as? Bool == true,
-              value["mac_passed"] as? Bool == true else {
-            return false
-        }
-        return true
-    }
-
-    private func saveQualification(_ commit: String) -> Bool {
-        let url = qualificationURL(commit)
-        let folder = url.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(at: folder,
-                withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            guard folder.resolvingSymlinksInPath() == folder.standardizedFileURL,
-                  !FileManager.default.fileExists(atPath: url.path) else {
-                append("HOLD: qualification vault is redirected or a record already exists.")
-                return false
-            }
-            let record: [String: Any] = [
-                "schema": 1, "source_commit": commit, "static_passed": true,
-                "core_passed": true, "mac_passed": true,
-                "macos_version": ProcessInfo.processInfo.operatingSystemVersionString,
-                "verified_at": ISO8601DateFormatter().string(from: Date())
-            ]
-            let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
-            try data.write(to: url, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600],
-                                                   ofItemAtPath: url.path)
-            return true
-        } catch {
-            append("HOLD: unable to preserve qualification: " + error.localizedDescription)
-            return false
-        }
-    }
-
     @objc private func qualifyRelease() {
-        guard let commit = selectedReleaseCommit() else {
-            append("HOLD: first select an exact reviewed operator release plan.")
+        guard let plan = currentPlan, let commit = selectedReleaseCommit(),
+              let data = try? Data(contentsOf: plan), data.count < 64_000,
+              let exactPlan = String(data: data, encoding: .utf8),
+              let trustedStage = verifiedReleaseArtifact(
+                "operator_stage.py", "operator_stage_sha256", expectedCommit: commit) else {
+            append("HOLD: first select an exact reviewed, manifest-verified release plan.")
             return
         }
-        if verifyQualification(commit) {
-            append("Exact source already qualified on this macOS installation: " + commit)
-            return
-        }
-        guard let trustedStage = verifiedReleaseArtifact(
-                "operator_stage.py", "operator_stage_sha256") else {
-            append("HOLD: staged release helper is missing, redirected or differs from its manifest.")
-            return
-        }
-        let actions = ["bridge-static", "bridge-core-tests", "bridge-mac-tests"]
-        let description = "Run fixed source checks and both Python suites on this Mac.\\n" +
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let description = "Run fixed source checks and both direct Python suites on this Mac.\n" +
                           "Expected canonical commit: " + commit +
-                          "\\nTests run from an isolated Git snapshot and report failures."
-        guard review("Qualify this exact source on Mac?", description) else { return }
-        func next(_ index: Int) {
-            if index >= actions.count {
-                if self.saveQualification(commit) {
-                    self.append("Mac qualification recorded for exact source: " + commit)
-                }
+                          "\nExact operator plan:\n" + exactPlan
+        guard review("Qualify this exact release on Mac?", description) else { return }
+        process(trustedStage, ["qualify-reviewed", "--expected", commit,
+                               "--plan", plan.path, "--plan-sha256", digest]) { status, report in
+            guard status == 0, let data = report.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  value["status"] as? String == "qualified_verified",
+                  let identity = value["identity"] as? [String: Any],
+                  identity["source_commit"] as? String == commit else {
+                self.append("HOLD: no verified direct Mac qualification.")
                 return
             }
-            let action = actions[index]
-            self.process(trustedStage, ["qualify", "--expected", commit, "--action", action]) { status, report in
-                guard status == 0, let data = report.data(using: .utf8),
-                      let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      value["source_commit"] as? String == commit,
-                      value["action"] as? String == action,
-                      (action == "bridge-static"
-                        ? value["installer_syntax"] as? String == "passed"
-                        : value["passed"] as? Bool == true) else {
-                    self.append("HOLD: Mac qualification failed at " + action +
-                                ". No release approval record created.")
-                    return
-                }
-                next(index + 1)
-            }
+            self.append("Mac qualification recorded for exact source and staged runtime: " + commit)
         }
-        next(0)
     }
 
     @objc private func migrate() {
         guard currentPlan != nil, let commit = selectedReleaseCommit() else {
             append("No valid operator release plan selected."); return
         }
-        guard verifyQualification(commit) else {
-            append("HOLD: run Qualify release on Mac for this exact source before migration.")
-            return
-        }
         guard let trustedController = verifiedReleaseArtifact(
-                "v6_consolidate.py", "v6_consolidate_sha256"),
+                "v6_consolidate.py", "v6_consolidate_sha256", expectedCommit: commit),
               let trustedStage = verifiedReleaseArtifact(
-                "operator_stage.py", "operator_stage_sha256") else {
+                "operator_stage.py", "operator_stage_sha256", expectedCommit: commit) else {
             append("HOLD: staged migration controller differs from exact release manifest.")
             return
         }
@@ -422,9 +351,11 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func verify() {
-        guard let plan = currentPlan else { append("No reviewed plan selected."); return }
+        guard let plan = currentPlan, let commit = selectedReleaseCommit() else {
+            append("No reviewed plan selected."); return
+        }
         guard let trustedController = verifiedReleaseArtifact(
-                "v6_consolidate.py", "v6_consolidate_sha256") else {
+                "v6_consolidate.py", "v6_consolidate_sha256", expectedCommit: commit) else {
             append("HOLD: no manifest-verified release controller.")
             return
         }

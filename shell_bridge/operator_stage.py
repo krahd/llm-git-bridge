@@ -323,9 +323,154 @@ def reviewed_migration_plan(home: Path, cfg: dict, commit: str, path: Path,
     return plan
 
 
+def _operator_owned_directory(home: Path, path: Path, root: Path,
+                              *, private_leaf: bool = False) -> None:
+    need(path.is_absolute() and home in path.parents and
+         not path.is_relative_to(root) and not root.is_relative_to(path),
+         "operator evidence directory overlaps the agent root or leaves home")
+    for node in (path, *path.parents):
+        if node == home:
+            break
+        info = node.lstat()
+        need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and
+             not info.st_mode & (0o077 if private_leaf and node == path else 0o022),
+             "operator evidence directory is not private/owned")
+    need(path.resolve() == path, "operator evidence directory is redirected")
+
+
+def _private_evidence_bytes(path: Path, limit: int) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+             not info.st_mode & 0o077 and info.st_nlink == 1 and info.st_size < limit,
+             "qualification evidence is not a private owned regular file")
+        raw = handle.read(limit)
+    need(len(raw) < limit, "qualification evidence exceeds size limit")
+    return raw
+
+
+def _canonical_json(value: object) -> bytes:
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
+
+
+def qualification_identity(home: Path, cfg: dict, plan: dict) -> dict:
+    """Bind direct Mac qualification to the exact staged release and runtime."""
+    release_dir = Path(plan["release_dir"])
+    root = Path(cfg["allowed_root"])
+    _operator_owned_directory(home, release_dir, root)
+    release = v6.verify_release(plan)
+    verify_python(release, cfg)
+    manifest = release["manifest"]
+    need(all(
+         re.fullmatch(r"[0-9a-f]{64}", str(manifest.get(k, ""))) for k in (
+             "conversation_workflows_sha256", "v6_consolidate_sha256",
+             "operator_stage_sha256", "maintenance_app_info_sha256",
+             "maintenance_app_executable_sha256")),
+         "qualification requires all verified native maintenance assets")
+    python = Path(sys.executable).resolve(strict=True)
+    need(python.is_file() and not python.is_relative_to(root),
+         "qualifying interpreter is missing or inside the agent root")
+    version = run(["/usr/bin/sw_vers", "-productVersion"])
+    build = run(["/usr/bin/sw_vers", "-buildVersion"])
+    need(bool(version and build), "macOS version/build identity unavailable")
+    return {
+        "source_commit": plan["release_commit"],
+        "manifest_sha256": release["manifest_sha256"],
+        "python_path": str(python), "python_sha256": v6.sha256_file(python),
+        "python_version": sys.version, "macos_version": version,
+        "macos_build": build, "kernel_release": os.uname().release,
+        "machine": os.uname().machine,
+    }
+
+
+def _qualification_path(home: Path, cfg: dict, identity: dict,
+                        *, create: bool = False) -> Path:
+    parent = home / "Library/Application Support/llm-git-bridge"
+    root = Path(cfg["allowed_root"])
+    _operator_owned_directory(home, parent, root)
+    vault = parent / "operator-qualifications"
+    if create:
+        vault.mkdir(mode=0o700, exist_ok=True)
+    _operator_owned_directory(home, vault, root, private_leaf=True)
+    return vault / (hashlib.sha256(_canonical_json(identity)).hexdigest() + ".json")
+
+
+def _qualification_passed(report: dict, identity: dict, action: str) -> bool:
+    if not isinstance(report, dict) or not (
+            report.get("action") == action and
+            report.get("source_commit") == identity["source_commit"] and
+            report.get("python_version") == identity["python_version"].split()[0] and
+            report.get("environment") ==
+            "direct operator Mac, isolated canonical snapshot, no nested bypass"):
+        return False
+    if action == "bridge-static":
+        return (report.get("installer_syntax") == "passed" and
+                type(report.get("python_files_parsed")) is int and
+                report["python_files_parsed"] > 0 and
+                report.get("passed", True) is True)
+    return (report.get("passed") is True and
+            type(report.get("exit_code")) is int and report["exit_code"] == 0)
+
+
+def read_qualification(path: Path, identity: dict) -> dict:
+    raw = _private_evidence_bytes(path, 1 << 18)
+    record = json.loads(raw, object_pairs_hook=_unique_object)
+    need(isinstance(record, dict) and set(record) == {"schema", "identity", "reports"} and
+         type(record["schema"]) is int and record["schema"] == 2 and
+         record["identity"] == identity,
+         "qualification evidence does not identify this exact release/runtime/OS")
+    reports = record["reports"]
+    need(isinstance(reports, list) and len(reports) == len(ACTIONS) and
+         all(_qualification_passed(report, identity, action)
+             for report, action in zip(reports, ACTIONS)),
+         "qualification evidence is incomplete or failed")
+    return record
+
+
+def require_qualification(home: Path, cfg: dict, plan: dict) -> dict:
+    identity = qualification_identity(home, cfg, plan)
+    try:
+        return read_qualification(_qualification_path(home, cfg, identity), identity)
+    except FileNotFoundError as exc:
+        raise v6.Hold("no direct Mac qualification for this exact release/runtime/OS") from exc
+
+
+def qualify_reviewed(home: Path, cfg: dict, plan: dict) -> dict:
+    """Run each fixed direct suite; publish evidence only after all have passed."""
+    identity = qualification_identity(home, cfg, plan)
+    path = _qualification_path(home, cfg, identity, create=True)
+    if path.exists() or path.is_symlink():
+        read_qualification(path, identity)
+        return {"status": "qualified_verified", "identity": identity,
+                "evidence_path": str(path), "already_qualified": True}
+    reports = []
+    for action in ACTIONS:
+        report = qualify(home, cfg, plan["release_commit"], action)
+        need(_qualification_passed(report, identity, action),
+             "direct Mac qualification failed: " + action)
+        need(qualification_identity(home, cfg, plan) == identity,
+             "release/runtime/OS changed during qualification")
+        reports.append(report)
+    need(_qualification_path(home, cfg, identity) == path,
+         "operator qualification vault changed during testing")
+    raw = _canonical_json({"schema": 2, "identity": identity, "reports": reports})
+    need(len(raw) < 1 << 18, "qualification evidence exceeds size limit")
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    v6._fsync_dir(path.parent)
+    read_qualification(path, identity)
+    return {"status": "qualified_verified", "identity": identity,
+            "evidence_path": str(path), "already_qualified": False}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["preview", "stage", "qualify", "migrate-reviewed"])
+    parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
@@ -350,11 +495,17 @@ def main(argv: list[str] | None = None) -> int:
     need(args.expected == commit, "canonical source moved since operator review")
     if args.command == "stage":
         result = stage(home, cfg_path, cfg, commit)
-    elif args.command == "migrate-reviewed":
-        need(args.plan is not None and bool(args.plan_sha256) and
-             bool(args.fingerprint), "exact reviewed plan and census are required")
+    elif args.command in ("qualify-reviewed", "migrate-reviewed"):
+        need(args.plan is not None and bool(args.plan_sha256),
+             "exact reviewed plan is required")
         plan = reviewed_migration_plan(home, cfg, commit, args.plan, args.plan_sha256)
-        result = v6.migrate(plan, args.fingerprint, home, v6.Host())
+        if args.command == "qualify-reviewed":
+            result = qualify_reviewed(home, cfg, plan)
+        else:
+            need(bool(args.fingerprint), "exact reviewed census is required")
+            evidence = require_qualification(home, cfg, plan)
+            result = v6.migrate(plan, args.fingerprint, home, v6.Host(),
+                                qualified_identity=evidence["identity"])
     else:
         result = qualify(home, cfg, commit, args.action)
     print(json.dumps(result, sort_keys=True))
