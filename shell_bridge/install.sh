@@ -56,6 +56,14 @@ trap cleanup EXIT
 
 [ "$(uname -s)" = Darwin ] || { echo "ERROR: this installer is for macOS" >&2; exit 1; }
 need python3; need rclone; need git; need launchctl
+# A privileged model evaluator is opt-in only while staging a new immutable
+# release.  Never patch a live release or silently add this authority.
+URSULA_EVAL_OPT_IN="${REGISTER_URSULA_OLLAMA_EVAL:-0}"
+case "$URSULA_EVAL_OPT_IN" in
+  0) ;;
+  1) [ "$UPGRADE_STAGE" -eq 1 ] || { echo "ERROR: Ursula evaluator enrollment requires --upgrade-stage-only" >&2; exit 2; } ;;
+  *) echo "ERROR: REGISTER_URSULA_OLLAMA_EVAL must be exactly 0 or 1" >&2; exit 2 ;;
+esac
 if [ "$UPGRADE_STAGE" -eq 1 ]; then
   [ -n "${SOURCE_CONFIG_FILE:-}" ] && [ -n "${RCLONE_REMOTE:-}" ] &&
   [ -n "$ALLOWED_ROOT" ] && [ -n "$STATE_DIR" ] && [ -n "$BASE_PATH" ] || {
@@ -337,6 +345,13 @@ cp "$SCRIPT_DIR/approval_helper.py" "$INSTALL_DIR/approval_helper.py"
 cp "$SCRIPT_DIR/trusted_operations.py" "$INSTALL_DIR/trusted_operations.py"
 cp "$SCRIPT_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/bridge_mailbox_inspector.py"
 cp "$SCRIPT_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/ssh_pinned_helper.py"
+if [ "$URSULA_EVAL_OPT_IN" -eq 1 ]; then
+  [ -f "$SCRIPT_DIR/ursula_ollama_eval_helper.py" ] && [ ! -L "$SCRIPT_DIR/ursula_ollama_eval_helper.py" ] || {
+    echo "ERROR: reviewed Ursula helper source is absent or symlinked" >&2; exit 2;
+  }
+  cp "$SCRIPT_DIR/ursula_ollama_eval_helper.py" "$INSTALL_DIR/ursula_ollama_eval_helper.py"
+  chmod 700 "$INSTALL_DIR/ursula_ollama_eval_helper.py"
+fi
 chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py"
 SOURCE_COMMIT="$(git -C "$SCRIPT_DIR/.." rev-parse HEAD)"
 SOURCE_UPDATED_AT="$(git -C "$SCRIPT_DIR/.." show -s --format=%cI HEAD)"
@@ -357,6 +372,8 @@ manifest={
     'bridge_mailbox_inspector_sha256':sha256(inspector_path),
     'ssh_pinned_helper_sha256':sha256(ssh_path),
 }
+if os.environ.get('REGISTER_URSULA_OLLAMA_EVAL','0')=='1':
+    manifest['ursula_ollama_eval_helper_sha256']=sha256(str(__import__('pathlib').Path(bridge_path).parent/'ursula_ollama_eval_helper.py'))
 with open(manifest_path,'w',encoding='utf-8') as f:
     json.dump(manifest,f,indent=2,sort_keys=True)
     f.write('\n')
@@ -411,6 +428,30 @@ if os.environ.get("REGISTER_MAILBOX_INSPECTOR") == "1":
         "executable_sha256":hashlib.sha256(executable.read_bytes()).hexdigest(),
         "permitted_roots":[str(Path.home())],
         "permitted_actions":["inspect"],
+    }
+    cfg["trusted_operations"]=ops
+# An operator may opt into four fixed Blue Hotel tests and two short
+# historical Kleguin tests.  These are not arbitrary shell/network actions:
+# the reviewed helper, installed *inside this immutable release*, constrains
+# its model, scenario, toolchain, file writes, and loopback TCP ports.
+if os.environ.get("REGISTER_URSULA_OLLAMA_EVAL","0")=="1":
+    from pathlib import Path
+    helper=Path(install_dir)/"ursula_ollama_eval_helper.py"
+    repo=Path(allowed)/"projects/ursula/apps/storytelling/prototype-0"
+    if (helper.is_symlink() or not helper.is_file() or not repo.is_dir()
+            or repo.is_symlink() or repo.resolve()!=repo
+            or not str(repo).startswith(str(Path(allowed).resolve())+"/")):
+        raise SystemExit("refusing unverified Ursula helper or repository root")
+    actions=["ollama-status","core-c3","core-abc2","social-c3","kleguin-c3","kleguin-ac3"]
+    ops=cfg.get("trusted_operations",{})
+    if not isinstance(ops,dict) or "ursula-ollama-eval" in ops:
+        raise SystemExit("Ursula evaluator registration already exists or registry is malformed; review before replacing")
+    ops=dict(ops)
+    ops["ursula-ollama-eval"]={
+        "executable":str(helper),
+        "executable_sha256":hashlib.sha256(helper.read_bytes()).hexdigest(),
+        "permitted_roots":[str(repo)],
+        "permitted_actions":actions,
     }
     cfg["trusted_operations"]=ops
 # An opt-in operator-owned, host-pinned SSH policy may register a fixed,
