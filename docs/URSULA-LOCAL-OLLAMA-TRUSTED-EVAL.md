@@ -8,18 +8,60 @@ Local Executor Bridge v6 intentionally blocks raw repository shell commands from
 
 This capability does **not** modify the v6 daemon, permit generic remote shell, or allow an agent to enroll a helper. Only the operator's **interactive Terminal** may provision it.
 
-## Enrollment (one time, outside the mailbox)
+## Safe installation: a guarded, immutable v6 release
 
-1. Review `shell_bridge/ursula_ollama_eval_helper.py`, `shell_bridge/enrol_ursula_ollama_eval.py`, and the changes to Ursula's live evaluation runner. Both canonical repositories should have their validated changes on `main`.
-2. In a local interactive Terminal, update a **clean** checkout of `krahd/llm-git-bridge`; from that checkout run:
-   ```bash
-   python3 shell_bridge/enrol_ursula_ollama_eval.py
-   python3 shell_bridge/enrol_ursula_ollama_eval.py --apply
-   ```
-   The first call shows the intended operation without mutating anything. The second explicitly enrolls and restarts the installed v6 launch agent. The installer refuses a missing/malformed installation, unverified build, active/unfinished requests, existing conflicting helper registration, symlinks, and disabled native approvals. It preserves a local configuration rollback copy.
-3. Verify the bridge's next heartbeat, then submit an `ollama-status` trusted request. The owner must click **Allow** in the native approval queue. Inspect the terminal result and request digest.
+**Do not run `shell_bridge/enrol_ursula_ollama_eval.py --apply` on the
+production Mac.** That older mutable-install helper is incompatible with the
+legitimate `~/.local/share/local-executor-bridge` symlink to the immutable
+`local-executor-bridge-releases/<commit>/` directory. Its historical unit tests
+do not establish a safe release migration. Never unlink the canonical symlink,
+patch the active release's code or config, or run `launchctl kickstart` from
+a mailbox request.
 
-If this qualification fails, keep the bridge sandbox unchanged and return to operator-local Terminal runs; do not work around it with a system-scope raw command or daemon self-upgrade.
+This integration must follow the canonical
+[`shell_bridge/V6_PRODUCTION_OPERATIONS.md`](../shell_bridge/V6_PRODUCTION_OPERATIONS.md)
+procedure in an **interactive operator Terminal**. Its staging and cutover
+checks exist specifically to prevent duplicate owners and loss of queued work.
+
+1. **Prepare source:** Update a clean checkout to the exact CI-validated
+   `origin/main` commit. Review `install.sh`, the pinned helper, and the
+   current registered operations. Inspect the *actual* sole keeper LaunchAgent
+   `net.laurenzo.local-executor-bridge` to obtain the active `--config`
+   path; never assume the legacy config at
+   `~/.config/local-executor-bridge/config.json` is active.
+2. **Stage a fresh release:** Use `install.sh --upgrade-stage-only` with the
+   **canonical production procedure's** `INSTALL_DIR` and `CONFIG_DIR` named
+   for the exact commit, `PLIST` parked inside the release, and the existing
+   `SOURCE_CONFIG_FILE`, `RCLONE_REMOTE`, `BASE_PATH`, `ALLOWED_ROOT`,
+   and `STATE_DIR` copied from the active config. Set
+   **`REGISTER_URSULA_OLLAMA_EVAL=1`** for this stage only. Any other
+   flag value is invalid; the opted-in capability is rejected for a direct
+   or non-upgrade install.
+3. **Verify the inert candidate:** The newly staged release has a real,
+   non-symlinked `ursula_ollama_eval_helper.py` and exact
+   `ursula_ollama_eval_helper_sha256` manifest digest. The separate
+   `config.json` names **only** the six fixed actions listed below and pins
+   the executable to that release's absolute path. Its configuration hash
+   matches the manifest. No new LaunchAgent is loaded, and the production
+   mailbox, original release and durable journal remain untouched.
+4. **Review the cutover:** Prepare the exact plan and perform the read-only
+   `v6_consolidate.py census`. Only an unchanged census plus manifest,
+   approval, single-owner, in-flight-request and pinned-identity gates may
+   allow the separate `migrate --plan ... --fingerprint ...` step. It records
+   reversible installation evidence and preserves historical indeterminate
+   results. Stop on any HOLD; do not disable its guards.
+5. **Accept the live capability:** The new keeper must publish health with
+   the expected release commit and `build_code_integrity=matches_manifest`,
+   retain the same mailbox and journal identities, and be the sole daemon.
+   A unique `ollama-status` trusted operation must receive explicit
+   native **Allow** approval and return the installed model tag. Only then
+   submit a short `core-c3` or `kleguin-ac3` run and verify its ignored
+   report by a second read-only request. Every real-Qwen call still requires
+   explicit operator approval.
+
+Release staging and migration are a **one-time owner-only action**. Afterwards,
+all supported short evaluations can be submitted from this conversation with
+a unique request/operation ID, without copying an `npm` command to Terminal.
 
 ## Exact trusted request contract
 
@@ -50,6 +92,8 @@ Owner-pinned action set:
 | `core-c3` | Run C-only, 3-turn core scenario |
 | `core-abc2` | Run A/B/C, 2-turn core scenario |
 | `social-c3` | Run C-only, 3-turn social scenario |
+| `kleguin-c3` | Run C-only, first 3 adapted Kleguin historical probes |
+| `kleguin-ac3` | Compare A/C on the first 3 Kleguin probes |
 
 All study actions use `qwen3:30b-a3b-instruct-2507-q4_K_M`, a 16,384-token context, and an isolated output under `data/local/evals/`. Tests never overwrite prior evaluations. Each helper invocation is limited to 250 seconds, inside the bridge's maximum 300-second request deadline.
 
