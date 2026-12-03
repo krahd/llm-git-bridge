@@ -54,6 +54,41 @@ class BridgeV6SecurityTests(unittest.TestCase):
             finally:
                 bridge.__file__ = original
 
+    def test_declared_maintenance_assets_are_integrity_checked(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            install = Path(td)
+            files = {
+                "bridge_sha256": "bridge.py",
+                "workspace_sha256": "workspace.py",
+                "approval_helper_sha256": "approval_helper.py",
+                "trusted_operations_sha256": "trusted_operations.py",
+                "bridge_mailbox_inspector_sha256": "bridge_mailbox_inspector.py",
+                "ssh_pinned_helper_sha256": "ssh_pinned_helper.py",
+                "approval_app_info_sha256": "Local Executor Approval.app/Contents/Info.plist",
+                "approval_app_executable_sha256":
+                    "Local Executor Approval.app/Contents/MacOS/local-executor-approval",
+                "conversation_workflows_sha256": "conversation_workflows.py",
+                "v6_consolidate_sha256": "v6_consolidate.py",
+                "maintenance_app_info_sha256":
+                    "Local Executor Maintenance.app/Contents/Info.plist",
+                "maintenance_app_executable_sha256":
+                    "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance",
+            }
+            manifest = {"schema": 1, "source_commit": "3" * 40}
+            for key, rel in files.items():
+                target = install / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(key)
+                manifest[key] = hashlib.sha256(target.read_bytes()).hexdigest()
+            (install / "install-manifest.json").write_text(json.dumps(manifest))
+            with unittest.mock.patch.object(bridge, "__file__", str(install / "bridge.py")):
+                self.assertEqual(bridge.installed_build_identity()["build_code_integrity"],
+                                 "matches_manifest")
+                (install / files["maintenance_app_executable_sha256"]).write_text("tampered")
+                self.assertEqual(bridge.installed_build_identity()["build_code_integrity"],
+                                 "mismatch")
+
     def test_conversation_capabilities_advertise_only_verified_installed_actions(self):
         import hashlib
         with tempfile.TemporaryDirectory() as td:
