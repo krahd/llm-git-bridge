@@ -49,11 +49,12 @@ class ConversationWorkflowTests(unittest.TestCase):
 
     def test_checkout_must_be_clean_main_with_canonical_origin(self):
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
+            root = Path(d).resolve()
             repo = root / "projects/llm-git-bridge"
             repo.mkdir(parents=True)
             self.assertEqual(flow.fixed_repo(root), repo)
-            def command(*args):
+            def command(actual_repo, *args):
+                self.assertEqual(actual_repo, repo)
                 return {
                     ("remote", "get-url", "origin"): "https://github.com/krahd/llm-git-bridge.git",
                     ("branch", "--show-current"): "main",
