@@ -232,7 +232,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     }
 
     private func runWithFreshCensus(_ trustedController: String,
-                                    _ buildArgs: @escaping (String) -> [String]) {
+                                    _ trustedStage: String, commit: String) {
         guard let selectedPlan = currentPlan else {
             append("Review an operator plan first."); return
         }
@@ -245,19 +245,20 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                 return
             }
             let plan = selectedPlan.path
-            let next = buildArgs(fingerprint)
             guard let data = try? Data(contentsOf: selectedPlan),
                   data.count < 64_000,
                   let exactPlan = String(data: data, encoding: .utf8) else {
                 self.append("HOLD: reviewed plan is no longer readable.")
                 return
             }
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             self.append("Selected operator plan: " + plan)
             if self.review("Execute high-impact operator action?",
                            "Exact operator plan:\n" + exactPlan +
                            "\nCensus fingerprint: " + fingerprint +
                            "\nThe existing controller will independently recheck all state.") {
-                self.process(trustedController, next)
+                self.process(trustedStage, ["migrate-reviewed", "--expected", commit,
+                    "--plan", plan, "--plan-sha256", digest, "--fingerprint", fingerprint])
             }
         }
     }
@@ -403,7 +404,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func migrate() {
-        guard let plan = currentPlan, let commit = selectedReleaseCommit() else {
+        guard currentPlan != nil, let commit = selectedReleaseCommit() else {
             append("No valid operator release plan selected."); return
         }
         guard verifyQualification(commit) else {
@@ -411,13 +412,13 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             return
         }
         guard let trustedController = verifiedReleaseArtifact(
-                "v6_consolidate.py", "v6_consolidate_sha256") else {
+                "v6_consolidate.py", "v6_consolidate_sha256"),
+              let trustedStage = verifiedReleaseArtifact(
+                "operator_stage.py", "operator_stage_sha256") else {
             append("HOLD: staged migration controller differs from exact release manifest.")
             return
         }
-        runWithFreshCensus(trustedController) { fingerprint in
-            ["migrate", "--plan", plan.path, "--fingerprint", fingerprint]
-        }
+        runWithFreshCensus(trustedController, trustedStage, commit: commit)
     }
 
     @objc private func verify() {

@@ -124,6 +124,59 @@ class OperatorStageTests(unittest.TestCase):
             with self.assertRaisesRegex(stage.v6.Hold, "health does not identify"):
                 stage.read_current_config(home, Host())
 
+    def test_reviewed_migration_binds_bytes_identity_and_private_vault(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d).resolve()
+            commit = "a" * 40
+            cfg = dict(zip(stage.IDENTITY, ("drive:", "Bridge", "root", "reqs", "results",
+                                           "instance", str(home / "state"), str(home / "repos"))))
+            cfg["shell"] = "/bin/zsh"
+            vault = stage.private_dir(stage.operator_parent(home) / "operator-plans")
+            path = vault / "review.json"
+            plan = stage.plan_for(home, cfg, commit)
+
+            def write(value):
+                raw = json.dumps(value).encode()
+                path.write_bytes(raw)
+                path.chmod(0o600)
+                return hashlib.sha256(raw).hexdigest()
+
+            digest = write(plan)
+            with patch.object(stage.v6, "verify_release",
+                              side_effect=AssertionError("must reject before reading release")):
+                altered = dict(plan, canonical_install_link=str(home / "other"))
+                new_digest = write(altered)
+                with self.assertRaisesRegex(stage.v6.Hold, "bytes changed"):
+                    stage.reviewed_migration_plan(home, cfg, commit, path, digest)
+                with self.assertRaisesRegex(stage.v6.Hold, "canonical live keeper"):
+                    stage.reviewed_migration_plan(home, cfg, commit, path, new_digest)
+                digest = write(plan)
+                path.chmod(0o644)
+                with self.assertRaisesRegex(stage.v6.Hold, "private owned"):
+                    stage.reviewed_migration_plan(home, cfg, commit, path, digest)
+                path.chmod(0o600)
+                vault.chmod(0o755)
+                with self.assertRaisesRegex(stage.v6.Hold, "private and owned"):
+                    stage.reviewed_migration_plan(home, cfg, commit, path, digest)
+                vault.chmod(0o700)
+                raw = b'{"keeper_label":"x","keeper_label":"y"}'
+                path.write_bytes(raw)
+                with self.assertRaisesRegex(stage.v6.Hold, "duplicate reviewed"):
+                    stage.reviewed_migration_plan(home, cfg, commit, path,
+                                                  hashlib.sha256(raw).hexdigest())
+
+            digest = write(plan)
+            expected_config = home / ".config/local-executor-bridge-releases" / commit / "config.json"
+            expected_config.parent.mkdir(parents=True)
+            expected_config.write_text("{}")
+            expected_config.chmod(0o600)
+            release = {"config_path": expected_config, "config": cfg.copy()}
+            with patch.object(stage.v6, "verify_release", return_value=release), patch.object(stage, "verify_python"):
+                self.assertEqual(stage.reviewed_migration_plan(home, cfg, commit, path, digest), plan)
+                release["config"]["allowed_root"] = str(home / "other")
+                with self.assertRaisesRegex(stage.v6.Hold, "staged config differs"):
+                    stage.reviewed_migration_plan(home, cfg, commit, path, digest)
+
     def test_only_operator_app_can_stage_and_no_service_is_started_by_ui(self):
         swift = (ROOT / "maintenance_app.swift").read_text("utf-8")
         self.assertIn("Stage canonical GitHub release", swift)
@@ -134,7 +187,8 @@ class OperatorStageTests(unittest.TestCase):
         self.assertIn("v6_consolidate_sha256", swift)
         self.assertIn("operator_stage_sha256", swift)
         self.assertIn("Select this exact operator plan", swift)
-        self.assertIn("migrate", swift)
+        self.assertIn("migrate-reviewed", swift)
+        self.assertIn('"--plan-sha256", digest', swift)
         self.assertIn("fingerprint", swift)
         self.assertIn("Review rollback", swift)
         self.assertNotIn("launchctl bootstrap", swift)

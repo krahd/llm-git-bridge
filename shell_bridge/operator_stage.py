@@ -274,11 +274,63 @@ def qualify(home: Path, cfg: dict, commit: str, action: str) -> dict:
         return result
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        need(key not in result, "duplicate reviewed plan key")
+        result[key] = value
+    return result
+
+
+def reviewed_migration_plan(home: Path, cfg: dict, commit: str, path: Path,
+                            digest: str) -> dict:
+    """Consume exact reviewed bytes and independently reconstruct the plan."""
+    need(re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+         "invalid reviewed plan digest")
+    vault = home / "Library/Application Support/llm-git-bridge/operator-plans"
+    root = Path(cfg["allowed_root"])
+    need(path.parent == vault and path.suffix == ".json" and
+         not vault.is_relative_to(root) and not root.is_relative_to(vault),
+         "reviewed plan is outside the independent operator vault")
+    for node in (vault, *vault.parents):
+        if node == home:
+            break
+        info = node.lstat()
+        need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and
+             not info.st_mode & (0o077 if node == vault else 0o022),
+             "operator plan directory is not private and owned")
+    need(vault.resolve() == vault, "operator plan vault is redirected")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+             not info.st_mode & 0o077 and info.st_size < 64000,
+             "reviewed plan is not a private owned regular file")
+        raw = handle.read(64000)
+    need(len(raw) < 64000 and hashlib.sha256(raw).hexdigest() == digest,
+         "reviewed plan bytes changed")
+    plan = json.loads(raw, object_pairs_hook=_unique_object)
+    need(plan == plan_for(home, cfg, commit),
+         "reviewed plan differs from canonical live keeper identity")
+    release = v6.verify_release(plan)
+    expected_config = home / ".config/local-executor-bridge-releases" / commit / "config.json"
+    need(release["config_path"] == expected_config and
+         _config_path_is_private(home, expected_config),
+         "staged config is outside the private reviewed release")
+    need(all(release["config"].get(k) == cfg[k] for k in (*IDENTITY, "shell")),
+         "staged config differs from live keeper identity")
+    verify_python(release, cfg)
+    return plan
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["preview", "stage", "qualify"])
+    parser.add_argument("command", choices=["preview", "stage", "qualify", "migrate-reviewed"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--plan-sha256")
+    parser.add_argument("--fingerprint")
     args = parser.parse_args(argv)
     need(sys.platform == "darwin", "operator staging requires macOS")
     need(not any(os.environ.get(k) for k in (
@@ -298,6 +350,11 @@ def main(argv: list[str] | None = None) -> int:
     need(args.expected == commit, "canonical source moved since operator review")
     if args.command == "stage":
         result = stage(home, cfg_path, cfg, commit)
+    elif args.command == "migrate-reviewed":
+        need(args.plan is not None and bool(args.plan_sha256) and
+             bool(args.fingerprint), "exact reviewed plan and census are required")
+        plan = reviewed_migration_plan(home, cfg, commit, args.plan, args.plan_sha256)
+        result = v6.migrate(plan, args.fingerprint, home, v6.Host())
     else:
         result = qualify(home, cfg, commit, args.action)
     print(json.dumps(result, sort_keys=True))
