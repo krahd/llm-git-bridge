@@ -198,6 +198,11 @@ def stage(home: Path, cfg_path: Path, cfg: dict, commit: str) -> dict:
     plan = plan_for(home, cfg, commit)
     release = Path(plan["release_dir"])
     config_dir = home / ".config/local-executor-bridge-releases" / commit
+    root = Path(cfg["allowed_root"])
+    for path in (release, config_dir, home / "Library/Application Support/llm-git-bridge",
+                 Path(sys.executable).resolve()):
+        need(not path.is_relative_to(root) and not root.is_relative_to(path),
+             "operator staging resources overlap agent-writable root")
     need(not release.exists() and not release.is_symlink() and
          not config_dir.exists() and not config_dir.is_symlink(),
          "release already staged or has partial artifacts; inspect before retry")

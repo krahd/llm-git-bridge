@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, mock_open
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,3 +49,22 @@ class BootstrapTests(unittest.TestCase):
             with self.assertRaises(bootstrap.Hold):
                 bootstrap.execute("a" * 40)
             p.assert_not_called()
+
+    def test_stale_main_does_not_checkout_or_stage(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            root = home / "repos"
+            root.mkdir()
+            with patch.object(bootstrap.sys, "platform", "darwin"), \
+                 patch.object(bootstrap.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))), \
+                 patch.object(bootstrap, "preflight", return_value=root), \
+                 patch("builtins.open", mock_open(read_data="STAGE\n")), \
+                 patch.object(bootstrap.subprocess, "run", side_effect=[
+                     SimpleNamespace(returncode=0, stdout=""),
+                     SimpleNamespace(returncode=0, stdout="b" * 40)]) as run:
+                with self.assertRaisesRegex(bootstrap.Hold, "canonical main moved"):
+                    bootstrap.execute("a" * 40)
+                self.assertEqual(run.call_count, 2)
+                self.assertIn("clone", run.call_args_list[0].args[0])
+                self.assertNotIn("checkout", run.call_args_list[1].args[0])

@@ -89,11 +89,13 @@ def execute(expected: str) -> None:
     home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     root = preflight(home)
     # No approval is accepted from argv, stdin, mailbox, or environment.
-    with open("/dev/tty", "r+", encoding="utf-8", buffering=1) as tty:
-        tty.write("\nSource: " + URL + "\nExact CI-qualified main: " + expected +
-                  "\nEffect: stage inert release and open independent operator app."
-                  "\nNo daemon stop/start, migration, or deletion. Type STAGE: ")
-        require(tty.readline().strip() == "STAGE", "operator cancelled")
+    with open("/dev/tty", "w", encoding="utf-8", buffering=1) as output:
+        output.write("\nSource: " + URL + "\nExact CI-qualified main: " + expected +
+                     "\nEffect: stage inert release and open independent operator app."
+                     "\nNo daemon stop/start, migration, or deletion. Type STAGE: ")
+        output.flush()
+    with open("/dev/tty", "r", encoding="utf-8") as tty:
+        require(tty.readline(64).strip() == "STAGE", "operator cancelled")
     with tempfile.TemporaryDirectory(prefix="bridge-operator-bootstrap-") as tmp:
         scratch = Path(tmp).resolve()
         require(separate(scratch, root), "bootstrap scratch overlaps agent root")
