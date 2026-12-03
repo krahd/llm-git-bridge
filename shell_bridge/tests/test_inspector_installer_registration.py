@@ -62,6 +62,56 @@ class InspectorInstallerRegistrationTests(unittest.TestCase):
         self.assertNotIn("bridge-mailbox-inspect",
                          json.loads(self.cfg.read_text()).get("trusted_operations", {}))
 
+    def test_staged_ursula_evaluator_has_exact_hash_actions_and_approval(self):
+        # Exercise the real config generator with a separately staged release
+        # helper. No service or production configuration is modified.
+        source = ROOT / "ursula_ollama_eval_helper.py"
+        helper = self.install / source.name
+        helper.write_bytes(source.read_bytes())
+        helper.chmod(0o700)
+        proto = self.agent_root / "projects/ursula/apps/storytelling/prototype-0"
+        proto.mkdir(parents=True)
+        (proto / "package.json").write_text("{}")
+        env = os.environ.copy()
+        env.pop("REGISTER_PINNED_SSH_POLICY_DIR", None)
+        env.update(HOME=str(self.home), REGISTER_MAILBOX_INSPECTOR="0",
+                   REGISTER_URSULA_OLLAMA_EVAL="1", UPGRADE_STAGE="1")
+        result = subprocess.run([sys.executable, "-c", CONFIG_SCRIPT, *self.args],
+                                text=True, capture_output=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cfg = json.loads(self.cfg.read_text())
+        op = registered_operation_from_config(
+            cfg, "ursula-ollama-eval", "kleguin-ac3", self.agent_root)
+        self.assertEqual(op.executable, helper)
+        self.assertEqual(op.permitted_roots, (proto,))
+        self.assertTrue(op.requires_confirmation)
+        self.assertEqual(op.permitted_actions, (
+            "ollama-status", "core-c3", "core-abc2",
+            "social-c3", "kleguin-c3", "kleguin-ac3"))
+        self.assertEqual(cfg["trusted_operations"]["ursula-ollama-eval"]
+                         ["executable_sha256"], hashlib.sha256(helper.read_bytes()).hexdigest())
+        with self.assertRaisesRegex(Exception, "action not permitted"):
+            registered_operation_from_config(cfg, "ursula-ollama-eval", "shell",
+                                             self.agent_root)
+        # No replacement is permitted when inherited policy already exists.
+        second = subprocess.run([sys.executable, "-c", CONFIG_SCRIPT, *self.args],
+                                text=True, capture_output=True, env=env)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("registration already exists", second.stderr)
+
+    def test_ursula_opt_in_requires_staged_helper_and_canonical_root(self):
+        proto = self.agent_root / "projects/ursula/apps/storytelling/prototype-0"
+        proto.mkdir(parents=True)
+        (proto / "package.json").write_text("{}")
+        env = os.environ.copy()
+        env.pop("REGISTER_PINNED_SSH_POLICY_DIR", None)
+        env.update(HOME=str(self.home), REGISTER_MAILBOX_INSPECTOR="0",
+                   REGISTER_URSULA_OLLAMA_EVAL="1", UPGRADE_STAGE="1")
+        result = subprocess.run([sys.executable, "-c", CONFIG_SCRIPT, *self.args],
+                                capture_output=True, text=True, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unverified Ursula helper", result.stderr)
+
     def test_opt_in_pinned_ssh_registers_only_fixed_actions(self):
         policy_dir = self.home / ".config" / "bridge-ssh-policy"
         policy_dir.mkdir(parents=True)

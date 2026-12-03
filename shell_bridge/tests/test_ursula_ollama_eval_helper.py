@@ -19,7 +19,8 @@ SPEC.loader.exec_module(helper)
 class HelperTests(unittest.TestCase):
     def test_actions_are_exact_and_bounded(self):
         self.assertEqual(set(helper.ACTIONS),
-                         {"ollama-status", "core-c3", "core-abc2", "social-c3"})
+                         {"ollama-status", "core-c3", "core-abc2", "social-c3",
+                          "kleguin-c3", "kleguin-ac3"})
         self.assertEqual(helper.MODEL, "qwen3:30b-a3b-instruct-2507-q4_K_M")
         self.assertEqual(helper.STUDIO_PORT, 41731)
         self.assertTrue(all(spec is None or spec[2] <= 3

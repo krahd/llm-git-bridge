@@ -2283,6 +2283,8 @@ def installed_build_identity() -> dict:
             "approval_app_info_sha256": install / "Local Executor Approval.app/Contents/Info.plist",
             "approval_app_executable_sha256": install / "Local Executor Approval.app/Contents/MacOS/local-executor-approval",
         }
+        if "ursula_ollama_eval_helper_sha256" in manifest:
+            expected["ursula_ollama_eval_helper_sha256"] = install / "ursula_ollama_eval_helper.py"
         valid = manifest.get("schema") == 1
         source = manifest.get("source_commit")
         valid = valid and isinstance(source, str) and bool(re.fullmatch(r"[0-9a-f]{40}", source))

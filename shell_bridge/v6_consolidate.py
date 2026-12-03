@@ -428,6 +428,29 @@ def verify_release(plan: dict) -> dict:
     app = cfg.get("operator_approval_app")
     if app != str(release / "Local Executor Approval.app"):
         raise Hold("release approval app is not the release's own bundle")
+    # A model inference capability must be part of the *staged immutable
+    # release*, covered both by its own manifest digest and the config digest.
+    ops = cfg.get("trusted_operations", {})
+    descriptor = ops.get("ursula-ollama-eval") if isinstance(ops, dict) else None
+    pinned = manifest.get("ursula_ollama_eval_helper_sha256")
+    if pinned is not None or descriptor is not None:
+        helper = release / "ursula_ollama_eval_helper.py"
+        if (not isinstance(pinned, str) or not re.fullmatch(r"[0-9a-f]{64}", pinned)
+                or helper.is_symlink() or not helper.is_file()
+                or sha256_file(helper) != pinned):
+            raise Hold("Ursula evaluator release helper missing or digest mismatch")
+        root = Path(cfg["allowed_root"]).resolve() / "projects/ursula/apps/storytelling/prototype-0"
+        expected_descriptor = {
+            "executable": str(helper),
+            "executable_sha256": pinned,
+            "permitted_roots": [str(root)],
+            "permitted_actions": [
+                "ollama-status", "core-c3", "core-abc2", "social-c3",
+                "kleguin-c3", "kleguin-ac3",
+            ],
+        }
+        if descriptor != expected_descriptor:
+            raise Hold("Ursula evaluator config differs from pinned release policy")
     return {"plist_path": plist_path, "plist_raw": raw_plist, "config_path": Path(config),
             "config": cfg, "manifest": manifest}
 

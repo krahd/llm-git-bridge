@@ -332,6 +332,48 @@ class MigrationTests(unittest.TestCase):
             vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, self.fx.host)
         self.assert_no_service_mutation()
 
+    def test_ursula_evaluator_release_pin_is_required_before_service_stop(self):
+        release = self.fx.release_dir
+        helper = release / "ursula_ollama_eval_helper.py"
+        write_private(helper, b"#!/usr/bin/env python3\\nprint('ok')\\n")
+        config_path = (self.fx.home / ".config/local-executor-bridge-releases"
+                       / COMMIT / "config.json")
+        cfg = json.loads(config_path.read_text())
+        allowed = self.fx.home / "tom-repos"
+        cfg["allowed_root"] = str(allowed)
+        actions = ["ollama-status", "core-c3", "core-abc2",
+                   "social-c3", "kleguin-c3", "kleguin-ac3"]
+        descriptor = {"executable": str(helper),
+                      "executable_sha256": sha(helper.read_bytes()),
+                      "permitted_roots": [
+                          str(allowed / "projects/ursula/apps/storytelling/prototype-0")],
+                      "permitted_actions": actions}
+        cfg["trusted_operations"] = {"ursula-ollama-eval": descriptor}
+        raw_cfg = json.dumps(cfg).encode()
+        write_private(config_path, raw_cfg)
+        manifest_path = release / "install-manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["ursula_ollama_eval_helper_sha256"] = sha(helper.read_bytes())
+        manifest["config_sha256"] = sha(raw_cfg)
+        write_private(manifest_path, json.dumps(manifest).encode())
+        verified = vc.verify_release(self.fx.plan())
+        self.assertEqual(verified["config"]["trusted_operations"]["ursula-ollama-eval"],
+                         descriptor)
+        helper.write_bytes(b"tampered after staging")
+        with self.assertRaisesRegex(vc.Hold, "Ursula evaluator release helper"):
+            vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, self.fx.host)
+        self.assert_no_service_mutation()
+        # A valid digest cannot legitimate a changed permitted action.
+        write_private(helper, b"#!/usr/bin/env python3\\nprint('ok')\\n")
+        cfg["trusted_operations"]["ursula-ollama-eval"]["permitted_actions"] = ["run-shell"]
+        raw_cfg = json.dumps(cfg).encode()
+        write_private(config_path, raw_cfg)
+        manifest["config_sha256"] = sha(raw_cfg)
+        write_private(manifest_path, json.dumps(manifest).encode())
+        with self.assertRaisesRegex(vc.Hold, "config differs from pinned release policy"):
+            vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, self.fx.host)
+        self.assert_no_service_mutation()
+
     def test_release_bound_to_another_mailbox_is_refused(self):
         plan = self.fx.plan()
         plan["root_id"] = STAGING
