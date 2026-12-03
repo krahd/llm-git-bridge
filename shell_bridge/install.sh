@@ -362,6 +362,7 @@ SOURCE_UPDATED_AT="$(git -C "$SCRIPT_DIR/.." show -s --format=%cI HEAD)"
 BRIDGE_VERSION="$(tr -d '\r\n' < "$SCRIPT_DIR/VERSION")"
 python3 - "$INSTALL_DIR/install-manifest.json" "$SOURCE_COMMIT" "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" <<'PYMAN'
 import hashlib,json,sys
+from pathlib import Path
 manifest_path,source_commit,bridge_path,workspace_path,approval_helper_path,trusted_path,inspector_path,ssh_path=sys.argv[1:]
 def sha256(path):
     with open(path,'rb') as f:
@@ -377,7 +378,7 @@ manifest={
     'ssh_pinned_helper_sha256':sha256(ssh_path),
 }
 if os.environ.get('REGISTER_URSULA_OLLAMA_EVAL','0')=='1':
-    manifest['ursula_ollama_eval_helper_sha256']=sha256(str(__import__('pathlib').Path(bridge_path).parent/'ursula_ollama_eval_helper.py'))
+    manifest['ursula_ollama_eval_helper_sha256']=sha256(str(Path(bridge_path).parent / 'ursula_ollama_eval_helper.py'))
 with open(manifest_path,'w',encoding='utf-8') as f:
     json.dump(manifest,f,indent=2,sort_keys=True)
     f.write('\n')
