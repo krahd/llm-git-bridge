@@ -133,5 +133,7 @@ Fixed test actions use a private receipt pipe and a supervisor that retains the 
 
 From the repository root, run `git pull --ff-only` and then `./upgrade.sh`.
 The script checks canonical main, successful exact-commit push CI, local prerequisites,
-and the canonical bootstrap blob before asking for STAGE. It does not pull again,
+and the canonical bootstrap blob before asking for STAGE. All three required
+release jobs must have passed in the same successful push attempt; network
+or CI uncertainty causes a clear HOLD without staging. It does not pull again,
 change the working checkout, migrate the service or delete worktrees. The ZIP remains optional.
