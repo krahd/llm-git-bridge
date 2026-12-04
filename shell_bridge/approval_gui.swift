@@ -1,5 +1,44 @@
 import AppKit
 import Foundation
+import Darwin
+
+// A heartbeat is advisory evidence, never an approval or service-management gate.
+struct ApprovalBuildReport {
+    static func describe(_ data: Data, appCommit: String, now: Date) -> String {
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              obj["kind"] as? String == "shell_bridge_health",
+              let commit = obj["build_source_commit"] as? String,
+              commit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
+              let version = obj["bridge_version"] as? String,
+              version.range(of: "^[0-9]+$", options: .regularExpression) != nil,
+              let pid = obj["publisher_pid"] as? Int, pid > 0,
+              let stamp = obj["updated_at"] as? String,
+              let date = ISO8601DateFormatter().date(from: stamp)
+        else { return "Daemon heartbeat: unavailable or invalid" }
+        let age = now.timeIntervalSince(date)
+        let freshness = age >= -5 && age <= 120
+        let integrity = obj["build_code_integrity"] as? String == "matches_manifest"
+        let agreement = commit == appCommit
+        let status: String
+        if !freshness {
+            status = "STALE or clock mismatch — running build unconfirmed"
+        } else if !integrity {
+            status = "Integrity unconfirmed — verify installed owner"
+        } else if !agreement {
+            status = "BUILD MISMATCH — approval app and daemon differ"
+        } else {
+            status = "Matching fresh heartbeat (advisory)"
+        }
+        return """
+            Daemon heartbeat: \(status)
+            Reported daemon: v\(version) · \(String(commit.prefix(12)))
+            Daemon commit: \(commit)
+            Publisher PID: \(pid)
+            Heartbeat UTC: \(stamp)
+            """
+    }
+}
+
 
 struct ApprovalRequest: Codable {
     let `protocol`: Int
@@ -275,26 +314,72 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
         return formatter.string(from: updated) + " (UTC)"
     }
 
+    private func daemonBuildReport() -> String {
+        let unavailable = "Daemon heartbeat: unavailable — running build unconfirmed"
+        let root = approvalRoot.deletingLastPathComponent()
+        let url = root.appendingPathComponent("health.json")
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        guard root.path.hasPrefix(home.path + "/"),
+              root.resolvingSymlinksInPath().path == root.standardizedFileURL.path else { return unavailable }
+        var node = root
+        while node.path != home.path {
+            var info = stat()
+            guard lstat(node.path, &info) == 0,
+                  (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+                  info.st_uid == getuid(), (info.st_mode & 0o022) == 0 else { return unavailable }
+            node.deleteLastPathComponent()
+        }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return unavailable }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        let limit = 1 << 20
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              info.st_uid == getuid(), (info.st_mode & 0o022) == 0,
+              info.st_nlink == 1, info.st_size >= 0, info.st_size < Int64(limit)
+        else { return unavailable }
+        var data = Data()
+        do {
+            while data.count < limit {
+                guard let chunk = try handle.read(upToCount: min(65536, limit - data.count)),
+                      !chunk.isEmpty else { break }
+                data.append(chunk)
+            }
+        } catch { return unavailable }
+        guard data.count == Int(info.st_size), data.count < limit else { return unavailable }
+        return ApprovalBuildReport.describe(data, appCommit: bridgeSourceCommit, now: Date())
+    }
+
+    private func aboutDetails() -> String {
+        """
+        Approval app: v\(bridgeVersion) · \(String(bridgeSourceCommit.prefix(12)))
+        Last updated (app source): \(aboutUpdateDate())
+        App commit: \(bridgeSourceCommit)
+
+        \(daemonBuildReport())
+
+        Developed by Tomas Laurenzo
+        Website: https://laurenzo.net
+        Email: tomas@laurenzo.net
+
+        Approvals require explicit command inspection before Allow once.
+        No identity authentication. Use maintenance Verify installed owner for authoritative verification.
+        """
+    }
+
     @objc private func showAbout(_ sender: NSMenuItem) {
         if let alert = aboutAlert {
+            alert.informativeText = aboutDetails()
+            alert.layout()
             NSApp.activate(ignoringOtherApps: true)
             alert.window.makeKeyAndOrderFront(nil)
             return
         }
         let alert = NSAlert()
         alert.messageText = "Local Executor Bridge"
-        alert.informativeText = """
-            Version: \(bridgeVersion)
-            Last updated (installed source): \(aboutUpdateDate())
-            Build: \(bridgeSourceCommit)
-
-            Developed by Tomas Laurenzo
-            Website: https://laurenzo.net
-            Email: tomas@laurenzo.net
-
-            Approvals require explicit command inspection before Allow once.
-            No identity authentication.
-            """
+        alert.informativeText = aboutDetails()
         alert.alertStyle = .informational
         let ok = alert.addButton(withTitle: "OK")
         ok.target = self
@@ -348,7 +433,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
         }) { closeReview() }
         menu.autoenablesItems = false
         menu.removeAllItems()
-        menu.addItem(disabledItem("Local Executor Bridge v" + bridgeVersion))
+        menu.addItem(disabledItem("Local Executor Bridge v" + bridgeVersion + " · " + String(bridgeSourceCommit.prefix(12))))
         if let lastDecisionError {
             menu.addItem(disabledItem("Error: " + short(lastDecisionError, 100)))
         }

@@ -31,6 +31,8 @@ jobs:
           python3 -m compileall -q shell_bridge src tests
       - name: Typecheck native approval application
         run: xcrun swiftc -typecheck -framework AppKit shell_bridge/approval_gui.swift
+      - name: Exercise native approval About build reporting
+        run: python3 shell_bridge/test_approval_build_report.py
       - name: Typecheck independent native operator-maintenance application
         run: xcrun swiftc -typecheck -framework AppKit -framework CryptoKit shell_bridge/maintenance_app.swift
       - name: Run focused workflow and staging regressions
