@@ -18,7 +18,9 @@ class UpgradeTests(unittest.TestCase):
     def test_shell_and_python_compile_and_executable(self):
         subprocess.run(["/bin/bash", "-n", str(SCRIPT)], check=True)
         self.assertTrue(SCRIPT.stat().st_mode & 0o111)
-        self.assertNotIn("git pull ", SOURCE.split("exec /usr/bin/env",1)[0].splitlines()[-1])
+        self.assertNotIn("\x00", SOURCE)
+        self.assertNotIn("g merge ", SOURCE)
+        self.assertNotIn("g fetch ", SOURCE)
 
     def fixture(self, *, main=COMMIT, conclusion="success", missing=None):
         def fetch(path):
