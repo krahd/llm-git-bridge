@@ -36,7 +36,8 @@ import hashlib,json,os,pwd,re,subprocess,sys
 from pathlib import Path
 
 API = "https://api.github.com/repos/krahd/llm-git-bridge"
-REQUIRED_JOBS = {"bridge-v6-regressions", "core-repository-regressions", "maintenance-bootstrap-artifact"}
+REQUIRED_JOBS = {"bridge-v6-regressions", "core-repository-regressions", "maintenance-bootstrap-artifact",
+                 "deployment-rehearsal (3.11)", "deployment-rehearsal (3.13)"}
 
 class Hold(RuntimeError):
     pass

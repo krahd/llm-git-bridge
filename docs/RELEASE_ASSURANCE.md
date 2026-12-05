@@ -1,0 +1,62 @@
+# Release assurance and adversarial test adequacy
+
+This is a mandatory release contract for the bridge, not a checklist that can
+be waived by green component tests. Failure on a user's physical Mac reopens
+the affected release and its test model. The operator is not a test runner for
+known, reproducible defects.
+
+## Evidence levels
+
+1. Source regression: exact source and unit/integration tests, Linux and Mac.
+2. Disposable deployment rehearsal: real installer, versioned filesystem
+   layout, native binary's startup gate, installed helpers, all direct
+   qualification lanes, failed-lane refusal and diagnostics, repeat staging
+   refusal and exact durable qualification receipt. Run on hosted Mac with
+   Python 3.11 and 3.13. Substituted Drive/keeper/source transport must be
+   explicitly named. This is not a live launchd or GUI interaction test.
+3. Physical Mac qualification: exact staged artifact, runtime and OS,
+   existing configuration; separate local approval and no mutation until
+   qualification succeeds.
+4. Production acceptance: exact owner, preserved state and mailbox identities,
+   no replay, verified functional requests after the independent local cutover.
+
+Do not call a release deployment-tested or ready for staging before levels
+1 and 2 pass on the exact main revision. Do not call it installed or accepted
+before levels 3 and 4. A green result for a parent, branch, different runtime,
+or synthetic fixture is not evidence for a later release or real Mac.
+
+## Required test-adequacy review
+
+Before merge of any operator, installer, release, or maintenance change, record
+in the PR or issue: the actual operator journey, environment differences
+(OS, CPU, Python path/version, checkout and home path bytes, permissions,
+existing installation and capabilities, inherited environment), the tested
+boundaries and exact substitutions, negative cases and recovery semantics,
+and residual untested boundaries. Explicitly challenge the tests: what bug
+could pass every current test? For each material hypothesis either reproduce
+and add a regression, or identify the missing safe environment as a release
+hold. Verify that a deliberately failing lane cannot publish success, that
+the operator sees actionable failure output, and that an interrupted or
+repeated operation cannot replay a mutation. Do not weaken safety checks,
+skip failing production-relevant tests, or substitute a mock for the component
+under test to achieve green CI.
+
+A field failure must be traced to a missing test assumption and followed by
+a representative regression and a new exact-revision rehearsal, not only a
+patch. Keep a compact incident-to-test map in the canonical issue.
+Audit the final diff separately from its author's proposed acceptance claims.
+
+## Safety and remaining coverage
+
+The hosted rehearsal deliberately does not perform a live LaunchAgent
+cutover, use real Drive credentials, or manufacture operator approval.
+Preserve the independent local approval, journal, single-owner, and
+no-automatic-replay boundaries. Real macOS GUI interaction, real prior
+installations and framework Python ownership, stale/partial handover,
+migration interruption at every durable boundary, and rollback/retirement
+remain separate acceptance surfaces: extend the disposable test matrix and
+failure injection for each changed surface. Never claim those surfaces
+tested solely from the rehearsal. Source merge requires adversarial review
+and exact-head required jobs; operator notification additionally requires
+the exact-main push jobs and bootstrap packaging. Unresolved material defects
+or missing relevant deployment evidence block deployment.

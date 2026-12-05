@@ -41,7 +41,9 @@ class UpgradeTests(unittest.TestCase):
     def test_stale_pending_or_missing_job_refused(self):
         for fetch in (self.fixture(main="b"*40), self.fixture(conclusion=None),
                       self.fixture(missing="bridge-v6-regressions"),
-                      self.fixture(missing="maintenance-bootstrap-artifact")):
+                      self.fixture(missing="maintenance-bootstrap-artifact"),
+                      self.fixture(missing="deployment-rehearsal (3.11)"),
+                      self.fixture(missing="deployment-rehearsal (3.13)")):
             with self.assertRaises(NS["Hold"]):
                 NS["qualified"](COMMIT, fetch)
 

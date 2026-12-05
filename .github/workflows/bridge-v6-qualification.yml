@@ -111,8 +111,26 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: PYTHONPATH=src python3 -m unittest discover -s tests -v
 
+  deployment-rehearsal:
+    name: deployment-rehearsal (${{ matrix.python }})
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Rehearse real inert installer and installed qualification
+        run: python3 shell_bridge/test_deployment_rehearsal.py
+
   maintenance-bootstrap-artifact:
-    needs: [bridge-v6-regressions, core-repository-regressions]
+    needs: [bridge-v6-regressions, core-repository-regressions, deployment-rehearsal]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5

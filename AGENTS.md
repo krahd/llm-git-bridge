@@ -34,3 +34,12 @@ When modifying the project:
 - every ChatGPT Shell Bridge protocol-1 request must include a concise, non-empty, human-readable `explanation` describing what the command will do and why; this applies to read-only diagnostics as well as mutations;
 - keep the standard-library-only runtime unless a dependency has a clear benefit;
 - run `PYTHONPATH=src python3 -m unittest discover -s tests -v` and `python3 -m unittest discover -s shell_bridge/tests` before committing.
+
+## Release assurance
+
+Follow [the mandatory release assurance contract](docs/RELEASE_ASSURANCE.md).
+A component-level green CI run is not deployment rehearsal or production acceptance.
+Before recommending any local upgrade, verify the exact main deployment-rehearsal
+jobs and bootstrap packaging; record test adequacy, substitutions, and remaining
+acceptance boundaries in the canonical PR/issue. Never ask the operator to test
+known reproducible defects.
