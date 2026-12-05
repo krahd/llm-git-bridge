@@ -346,3 +346,17 @@ class OperatorQualificationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class NativeStageReceiptTests(unittest.TestCase):
+    def test_native_startup_receipt_must_match_exact_commit(self):
+        from types import SimpleNamespace
+        commit = "a" * 40
+        with patch.object(stage.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout="NATIVE_STAGED_VERIFIED "+commit+"\n", stderr="")) as run:
+            stage.verify_native_stage(Path("/tmp"), Path("/tmp/release"), commit)
+            self.assertEqual(run.call_args.args[0][-1], "--verify-staged")
+        for response in (SimpleNamespace(returncode=3, stdout="", stderr="Directory rejected"),
+                         SimpleNamespace(returncode=0, stdout="NATIVE_STAGED_VERIFIED "+("b"*40), stderr="")):
+            with patch.object(stage.subprocess, "run", return_value=response):
+                with self.assertRaises(stage.v6.Hold):
+                    stage.verify_native_stage(Path("/tmp"), Path("/tmp/release"), commit)
