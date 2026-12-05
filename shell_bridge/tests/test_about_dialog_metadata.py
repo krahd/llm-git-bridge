@@ -55,7 +55,7 @@ class AboutDialogMetadataTests(unittest.TestCase):
     def test_native_about_includes_installed_version_date_and_author(self):
         for fragment in (
             'info["BridgeVersion"]', 'info["BridgeSourceCommit"]',
-            'info["BridgeSourceUpdatedAt"]', "Last updated (installed source):",
+            'info["BridgeSourceUpdatedAt"]', "Last updated (app source):", "App commit:", "Reported daemon:", "BUILD MISMATCH",
             "Developed by Tomas Laurenzo", "https://laurenzo.net",
             "tomas@laurenzo.net", "#selector(openAboutWebsite(_:))",
             "#selector(openAboutEmail(_:))",
@@ -66,7 +66,7 @@ class AboutDialogMetadataTests(unittest.TestCase):
 
     def test_missing_build_date_is_explicit_not_synthetic(self):
         self.assertIn('return "Unknown (build metadata unavailable)"', GUI)
-        self.assertNotIn("Date()", GUI.split("private func aboutUpdateDate()", 1)[1].split("@objc private func showAbout", 1)[0])
+        self.assertNotIn("Date()", GUI.split("private func aboutUpdateDate()", 1)[1].split("private func daemonBuildReport()", 1)[0])
 
 
 if __name__ == "__main__":

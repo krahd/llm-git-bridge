@@ -135,7 +135,8 @@ def execute(expected: str) -> None:
         plan = home / "Library/Application Support/llm-git-bridge/operator-plans" / (expected + ".json")
         app = home / ".local/share/local-executor-bridge-releases" / expected / "Local Executor Maintenance.app"
         require(value.get("status") == "staged_verified" and value.get("commit") == expected
-                and value.get("live_daemon_unchanged") is True and value.get("plan_path") == str(plan)
+                and value.get("live_daemon_unchanged") is True and value.get("native_identity_verified") is True
+                and value.get("plan_path") == str(plan)
                 and app.is_dir() and app.resolve() == app and separate(app, root),
                 "staged receipt identity mismatch")
         print("Inert release staged. No service migrated.")

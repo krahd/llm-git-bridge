@@ -38,33 +38,60 @@ private struct ReleaseIdentity {
     static func hex(_ s: String, _ n: Int) -> Bool {
         s.count == n && s.range(of: "^[0-9a-f]+$", options: .regularExpression) != nil
     }
-    static func dirs(_ url: URL, anchor: URL, system: Bool = false, privateLeaf: Bool = false) -> Bool {
-        let path = url.standardizedFileURL.path
-        guard within(path, anchor.path), url.resolvingSymlinksInPath().standardizedFileURL.path == path else { return false }
-        var node = url.standardizedFileURL
+    // python.org Framework Python is root-owned and conventionally admin-writable.
+    // Do not extend this exception to release files, arbitrary groups or other paths.
+    static func trustedMode(_ path: String, owner: uid_t, group: gid_t, mode: mode_t,
+                            system: Bool, privateFile: Bool = false) -> Bool {
+        if privateFile { return (mode & 0o077) == 0 }
+        if (mode & 0o022) == 0 { return true }
+        return system && owner == 0 && (group == 0 || group == 80) &&
+            (mode & 0o002) == 0 && within(path, "/Library/Frameworks/Python.framework")
+    }
+    // Match Python pathlib.resolve() using POSIX paths, not Foundation URL
+    // standardisation (which can rewrite /private/var into /var).
+    static func canonical(_ path: String) -> String? {
+        guard path.hasPrefix("/"), let ptr = realpath(path, nil) else { return nil }
+        defer { free(ptr) }
+        return String(validatingUTF8: ptr)
+    }
+    static func dirs(_ url: URL, anchor: URL, system: Bool = false, privateLeaf: Bool = false,
+                     report: (String) -> Void = { _ in }) -> Bool {
+        let path = url.path
+        let boundary = anchor.path
+        guard within(path, boundary), canonical(path) == path else {
+            report("Noncanonical or out-of-scope directory: " + path); return false
+        }
+        var node = path
         while true {
             var st = stat()
-            guard lstat(node.path, &st) == 0, (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+            guard lstat(node, &st) == 0, (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
                   st.st_uid == getuid() || (system && st.st_uid == 0),
-                  (st.st_mode & mode_t(privateLeaf && node.path == path ? 0o077 : 0o022)) == 0 else { return false }
-            if node.path == anchor.path { return true }
-            let parent = node.deletingLastPathComponent()
-            guard parent.path != node.path else { return false }
+                  trustedMode(node, owner: st.st_uid, group: st.st_gid, mode: st.st_mode,
+                              system: system, privateFile: privateLeaf && node == path) else {
+                report("Directory ownership or mode rejected: " + node); return false
+            }
+            if node == boundary { return true }
+            let parent = (node as NSString).deletingLastPathComponent
+            guard !parent.isEmpty, parent != node else { return false }
             node = parent
         }
     }
-    static func read(_ url: URL, anchor: URL, limit: Int, privateFile: Bool = false, system: Bool = false) -> Data? {
-        guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.standardizedFileURL.path,
-              dirs(url.deletingLastPathComponent(), anchor: anchor, system: system) else { return nil }
+    static func read(_ url: URL, anchor: URL, limit: Int, privateFile: Bool = false, system: Bool = false,
+                     report: (String) -> Void = { _ in }) -> Data? {
+        guard canonical(url.path) == url.path,
+              dirs(url.deletingLastPathComponent(), anchor: anchor, system: system, report: report) else { report("Unsafe file path: " + url.path); return nil }
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { report("Cannot open: " + url.path); return nil }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var st = stat()
         guard fstat(fd, &st) == 0, (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
               st.st_uid == getuid() || (system && st.st_uid == 0),
-              (st.st_mode & mode_t(privateFile ? 0o077 : 0o022)) == 0,
-              (system || st.st_nlink == 1), st.st_size >= 0, st.st_size < Int64(limit) else { return nil }
+              trustedMode(url.path, owner: st.st_uid, group: st.st_gid, mode: st.st_mode,
+                          system: system, privateFile: privateFile),
+              (system || st.st_nlink == 1), st.st_size >= 0, st.st_size < Int64(limit) else {
+            report("File ownership, mode, type, links or size rejected: " + url.path); return nil
+        }
         var data = Data()
         do {
             while data.count < limit {
@@ -80,38 +107,39 @@ private struct ReleaseIdentity {
     static func plist(_ data: Data) -> [String: Any]? {
         (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
     }
-    static func verify(home: URL, commit: String, pinned: String? = nil) -> ReleaseIdentity? {
+    static func verify(home: URL, commit: String, pinned: String? = nil,
+                       report: (String) -> Void = { _ in }) -> ReleaseIdentity? {
         guard hex(commit, 40) else { return nil }
         let base = home.appendingPathComponent(".local/share/local-executor-bridge-releases/" + commit)
         let cfgPath = home.appendingPathComponent(".config/local-executor-bridge-releases/" + commit + "/config.json")
-        guard let bytes = read(base.appendingPathComponent("install-manifest.json"), anchor: home, limit: 65536, privateFile: true),
+        guard let bytes = read(base.appendingPathComponent("install-manifest.json"), anchor: home, limit: 65536, privateFile: true, report: report),
               let manifest = json(bytes), manifest["source_commit"] as? String == commit,
               pinned == nil || pinned == sha(bytes),
-              let cfgBytes = read(cfgPath, anchor: home, limit: 65536, privateFile: true),
+              let cfgBytes = read(cfgPath, anchor: home, limit: 65536, privateFile: true, report: report),
               manifest["config_sha256"] as? String == sha(cfgBytes), let cfg = json(cfgBytes),
               let root = cfg["allowed_root"] as? String, root.hasPrefix("/"),
               let state = cfg["state_dir"] as? String, state.hasPrefix("/"),
-              URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL.path == root,
-              URL(fileURLWithPath: state).resolvingSymlinksInPath().standardizedFileURL.path == state,
+              canonical(root) == root,
+              canonical(state) == state,
               separate(root, base.path), separate(root, cfgPath.deletingLastPathComponent().path),
-              separate(root, state), separate(root, home.appendingPathComponent("Library/Application Support/llm-git-bridge").path) else { return nil }
+              separate(root, state), separate(root, home.appendingPathComponent("Library/Application Support/llm-git-bridge").path) else { report("Release manifest, private configuration or root identity rejected"); return nil }
         var plists: [String: Data] = [:]
         for (relative, key) in artifacts {
             guard let expected = manifest[key] as? String, hex(expected, 64),
-                  let data = read(base.appendingPathComponent(relative), anchor: home, limit: 64 * 1024 * 1024),
-                  sha(data) == expected else { return nil }
+                  let data = read(base.appendingPathComponent(relative), anchor: home, limit: 64 * 1024 * 1024, report: report),
+                  sha(data) == expected else { report("Artifact verification failed: " + relative); return nil }
             if relative.hasSuffix(".plist") { plists[relative] = data }
         }
         guard let infoBytes = plists["Local Executor Maintenance.app/Contents/Info.plist"],
               let info = plist(infoBytes), let launchBytes = plists["launchagent.plist"], let launch = plist(launchBytes),
               let python = manifest["maintenance_python_path"] as? String, python.hasPrefix("/"),
               separate(root, python), FileManager.default.isExecutableFile(atPath: python),
-              let runtime = read(URL(fileURLWithPath: python), anchor: URL(fileURLWithPath: "/"), limit: 128 * 1024 * 1024, system: true),
+              let runtime = read(URL(fileURLWithPath: python), anchor: URL(fileURLWithPath: "/"), limit: 128 * 1024 * 1024, system: true, report: report),
               manifest["maintenance_python_sha256"] as? String == sha(runtime),
               let args = launch["ProgramArguments"] as? [String], args.count == 5,
-              URL(fileURLWithPath: args[0]).resolvingSymlinksInPath().path == python,
+              canonical(args[0]) == python,
               Array(args.dropFirst()) == [base.appendingPathComponent("bridge.py").path, "daemon", "--config", cfgPath.path],
-              launch["Label"] as? String == "net.laurenzo.local-executor-bridge" else { return nil }
+              launch["Label"] as? String == "net.laurenzo.local-executor-bridge" else { report("Interpreter digest or LaunchAgent identity rejected"); return nil }
         let fixed = [
             "CFBundleIdentifier": "net.laurenzo.local-executor-maintenance." + commit,
             "MaintenanceSourceCommit": commit, "MaintenancePythonPath": python,
@@ -121,8 +149,22 @@ private struct ReleaseIdentity {
             "MaintenanceWorkspacePath": base.appendingPathComponent("workspace.py").path,
             "MaintenanceStateDir": state, "MaintenanceAllowedRoot": root
         ]
-        guard fixed.allSatisfy({ info[$0.key] as? String == $0.value }) else { return nil }
+        guard fixed.allSatisfy({ info[$0.key] as? String == $0.value }) else { report("Maintenance bundle metadata mismatch"); return nil }
         return ReleaseIdentity(home: home, base: base, commit: commit, digest: sha(bytes), python: python, root: root, state: state)
+    }
+    static func currentBundle(report: (String) -> Void) -> ReleaseIdentity? {
+        guard let homePath = canonical(NSHomeDirectory()) else {
+            report("Cannot resolve operator home"); return nil
+        }
+        let home = URL(fileURLWithPath: homePath, isDirectory: true)
+        guard let commit = Bundle.main.infoDictionary?["MaintenanceSourceCommit"] as? String,
+              let verified = verify(home: home, commit: commit, report: report),
+              canonical(Bundle.main.bundleURL.path) == verified.bundle.path,
+              Bundle.main.bundleIdentifier == "net.laurenzo.local-executor-maintenance." + commit else {
+            report("Operator application bundle or release identity rejected")
+            return nil
+        }
+        return verified
     }
     func reverified() -> Bool { Self.verify(home: home, commit: commit, pinned: digest) != nil }
     func planBytes() -> Data? {
@@ -154,13 +196,11 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().standardizedFileURL
-        guard let commit = Bundle.main.infoDictionary?["MaintenanceSourceCommit"] as? String,
-              let verified = ReleaseIdentity.verify(home: home, commit: commit),
-              Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path == verified.bundle.path,
-              Bundle.main.bundleIdentifier == "net.laurenzo.local-executor-maintenance." + commit else {
+        var diagnostics: [String] = []
+        guard let verified = ReleaseIdentity.currentBundle(report: { diagnostics.append($0) }) else {
             let alert = NSAlert()
             alert.messageText = "HOLD: unverified operator application or release"
+            alert.informativeText = diagnostics.joined(separator: "\n")
             alert.runModal()
             NSApp.terminate(nil)
             return
@@ -541,6 +581,18 @@ private final class BoundedCapture {
         defer { lock.unlock() }
         return (String(decoding: bytes, as: UTF8.self), complete && !overflow)
     }
+}
+// Read-only check of precisely the GUI startup identity, plus the private plan.
+if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--verify-staged" {
+    var diagnostics: [String] = []
+    guard let verified = ReleaseIdentity.currentBundle(report: { diagnostics.append($0) }),
+          verified.planBytes() != nil else {
+        diagnostics.append("Staged release or exact private plan failed verification")
+        fputs("HOLD: " + diagnostics.joined(separator: "\n") + "\n", stderr)
+        exit(3)
+    }
+    print("NATIVE_STAGED_VERIFIED " + verified.commit)
+    exit(0)
 }
 let app = NSApplication.shared
 let delegate = MaintenanceController()
