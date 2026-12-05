@@ -45,3 +45,7 @@ Before recommending any local upgrade, verify the exact main deployment-rehearsa
 jobs and bootstrap packaging; record test adequacy, substitutions, and remaining
 acceptance boundaries in the canonical PR/issue. Never ask the operator to test
 known reproducible defects.
+
+## Operator discoverability
+
+Provide one stable user Applications entry, explicitly reviewed and pinned to an exact verified maintenance release. Do not instruct the operator to browse hidden release directories or paste shell commands for routine maintenance. Preserve immutable release bundles, refuse foreign items at the stable name, and make reopening an existing verified stage distinct from retrying a partial stage.

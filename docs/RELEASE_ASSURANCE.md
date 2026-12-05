@@ -68,3 +68,7 @@ The fake-host migration interruption matrix exercises twelve durable boundaries,
 ## Historical recovery layouts
 
 Rehearse the legacy 0755 intermediate consolidation directory with private historical runs. The native permission review may tighten only the exact operator-owned directory inode from 0755 to 0700; never recursively chmod, chown, modify recovery evidence or certify an unresolved run. Reject stale review and redirected or writable paths. The installed CLI rehearsal verifies preservation of all historical children. The recovery-history gate remains separate.
+
+## Operator launch and reopen
+
+Test initial stable user Applications entry, stale-review refusal, exact managed-link update, foreign item preservation and redirected parent refusal. The hosted Mac rehearsal invokes the real native startup verifier through the stable entry and reopens the exact previously staged receipt. This tests path identity, not Spotlight indexing or actual interactive LaunchServices behaviour; physical acceptance must include reopening the app from Applications and transitioning to the new verified release without a duplicate window.

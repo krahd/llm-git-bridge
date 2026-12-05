@@ -207,18 +207,18 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         }
         release = verified
         if verified.planBytes() != nil { currentPlan = verified.plan }
-        window = NSWindow(contentRect: NSRect(x: 200, y: 180, width: 850, height: 610),
+        window = NSWindow(contentRect: NSRect(x: 200, y: 180, width: 850, height: 655),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
-        window.title = "Local Executor Bridge — operator maintenance"
-        window.minSize = NSSize(width: 710, height: 480)
+        window.title = "Local Executor Maintenance — " + String(verified.commit.prefix(7))
+        window.minSize = NSSize(width: 850, height: 525)
         let content = NSView(frame: window.contentView!.bounds)
         content.autoresizingMask = [.width, .height]
         window.contentView = content
 
         let explanation = NSTextField(labelWithString:
             "Runs locally after your explicit review. No mailbox requests, daemon self-upgrade or automatic deletion.")
-        explanation.frame = NSRect(x: 22, y: 548, width: 800, height: 25)
+        explanation.frame = NSRect(x: 22, y: 593, width: 800, height: 25)
         explanation.autoresizingMask = [.width, .minYMargin]
         content.addSubview(explanation)
 
@@ -231,13 +231,14 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Verify installed owner", #selector(verify)),
             ("Review rollback", #selector(rollback)),
             ("Review worktree candidates", #selector(candidates)),
-            ("Review recovery permissions", #selector(recoveryPermissions))
+            ("Review recovery permissions", #selector(recoveryPermissions)),
+            ("Keep in Applications", #selector(keepInApplications))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
             button.bezelStyle = .rounded
             let col = i % 3, row = i / 3
-            button.frame = NSRect(x: 22 + col * 270, y: 503 - row * 45,
+            button.frame = NSRect(x: 22 + col * 270, y: 548 - row * 45,
                                   width: 255, height: 32)
             button.autoresizingMask = [.minYMargin]
             content.addSubview(button)
@@ -257,6 +258,10 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        let entry = verified.home.appendingPathComponent("Applications/Local Executor Maintenance.app")
+        if ReleaseIdentity.canonical(entry.path) != verified.bundle.path {
+            append("Use Keep in Applications to set the single persistent launch entry for this release.")
+        }
     }
 
     private func append(_ text: String) {
@@ -304,13 +309,15 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                 self.append("HOLD: no verified source-stage preview.")
                 return
             }
+            let existing = preview["already_staged"] as? Bool == true
             let description =
                 "GitHub source revision: " + commit +
-                "\\nRelease: " + releaseDir +
-                "\\nCreate an inert release, with fixed conversation workflows." +
-                "\\nThe live daemon will NOT be changed or restarted."
-            if self.review("Stage exact reviewed release?", description) {
-                self.process(self.stageScript, ["stage", "--expected", commit]) { status, result in
+                "\nRelease: " + releaseDir +
+                (existing ? "\nReopen the already verified inert release." :
+                            "\nCreate an inert release, with fixed conversation workflows.") +
+                "\nThe live daemon will NOT be changed or restarted."
+            if self.review(existing ? "Open exact reviewed release?" : "Stage exact reviewed release?", description) {
+                self.process(self.stageScript, [existing ? "open-staged" : "stage", "--expected", commit]) { status, result in
                     guard status == 0,
                           let bytes = result.data(using: .utf8),
                           let staged = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
@@ -327,7 +334,21 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                         return
                     }
                     self.append("Inert release staged. Opening independently verified maintenance app.")
-                    NSWorkspace.shared.open(candidate.bundle)
+                    if candidate.commit == self.release.commit {
+                        self.append("This verified release is already open.")
+                        return
+                    }
+                    let configuration = NSWorkspace.OpenConfiguration()
+                    NSWorkspace.shared.openApplication(at: candidate.bundle, configuration: configuration) { opened, error in
+                        DispatchQueue.main.async {
+                            guard error == nil, let opened = opened,
+                                  opened.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+                                self.append("HOLD: new maintenance window did not open; keep this window.")
+                                return
+                            }
+                            if !self.busy { NSApp.terminate(nil) }
+                        }
+                    }
                 }
             }
         }
@@ -478,6 +499,37 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         let digest = ReleaseIdentity.sha(data)
         process(stageScript, ["verify-reviewed", "--expected", commit,
                               "--plan", plan.path, "--plan-sha256", digest])
+    }
+
+    @objc private func keepInApplications() {
+        guard let data = release.planBytes() else {
+            append("HOLD: this release has no verified plan."); return
+        }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let args = ["--expected", release.commit, "--plan", release.plan.path, "--plan-sha256", digest]
+        process(stageScript, ["applications-entry-preview"] + args) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  value["kind"] as? String == "maintenance_applications_entry",
+                  let fingerprint = value["fingerprint"] as? String,
+                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+                self.append("HOLD: no verified Applications entry review."); return
+            }
+            if value["already_current"] as? Bool == true {
+                self.append("Local Executor Maintenance is already available in Applications.")
+                return
+            }
+            guard self.review("Keep this verified release in Applications?", report) else { return }
+            self.process(self.stageScript, ["applications-entry-install"] + args + ["--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let bytes = response.data(using: .utf8),
+                      let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                      value["status"] as? String == "applications_entry_verified",
+                      value["commit"] as? String == self.release.commit else {
+                    self.append("HOLD: Applications entry was not verified."); return
+                }
+                self.append("Launch Local Executor Maintenance from Applications; no release-directory navigation needed.")
+            }
+        }
     }
 
     @objc private func recoveryPermissions() {
