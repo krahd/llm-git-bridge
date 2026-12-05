@@ -148,12 +148,20 @@ def retire_selected(cfg: dict, state: Path, selected: dict) -> list[dict]:
             "selected repository changed")
     raw = stage._private_evidence_bytes(w.job_path(state, jid), 65536)
     require(v6.sha256(raw) == selected["job_sha256"], "selected metadata changed; review again")
+    job = json.loads(raw)
+    # The native path never opens an agent-selected transport or shell remote.
+    # Local bare remotes remain a disposable-test/recovery CLI concern only.
+    remote = job.get("remote_url")
+    require(isinstance(remote, str) and re.fullmatch(
+        r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", remote) is not None,
+        "native retirement requires a pinned canonical GitHub remote")
     # Do not set confirm_job: the real controlling terminal must receive the
     # exact typed job ID *after* the existing full preservation inspection.
     args = argparse.Namespace(state_dir=str(state), repo=str(repo), job=jid,
         retention_days=ret.DEFAULT_RETENTION_DAYS, allow_legacy=False,
         delete_remote_branch=False, confirm_job=None, interactive_confirm=True,
-        enable_maintenance_gc=True)
+        enable_maintenance_gc=True, allowed_root=str(root))
     return w.gc_jobs(args)
 
 

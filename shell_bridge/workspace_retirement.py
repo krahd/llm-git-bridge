@@ -116,6 +116,75 @@ def _git_bytes(repo: Path, *args: str, input_data: bytes | None = None) -> bytes
     return _bytes(["git", "-C", str(repo), *args], input_data=input_data)
 
 
+# Repository configuration can execute programs during status/fetch/removal.
+# This is an intentionally narrow maintenance policy, not a general Git sandbox.
+# Operator-owned global credential configuration remains outside the agent root.
+_LOCAL_GIT_KEYS = {
+    "core.repositoryformatversion", "core.filemode", "core.bare",
+    "core.logallrefupdates", "core.ignorecase", "core.precomposeunicode",
+    "core.autocrlf", "core.eol", "core.safecrlf", "core.symlinks",
+    "core.sharedrepository", "core.protecthfs", "core.protectntfs",
+    "core.quotepath", "extensions.objectformat", "extensions.worktreeconfig",
+    "extensions.refstorage", "user.name", "user.email",
+    "lfs.repositoryformatversion", "pull.rebase", "pull.ff", "push.default",
+    "fetch.prune", "fetch.prunetags", "gc.auto", "maintenance.auto",
+}
+_LFS_COMMANDS = {
+    "filter.lfs.clean": {"git-lfs clean -- %f"},
+    "filter.lfs.smudge": {"git-lfs smudge -- %f", "git-lfs smudge --skip -- %f"},
+    "filter.lfs.process": {"git-lfs filter-process", "git-lfs filter-process --skip"},
+    "filter.lfs.required": {"true"},
+}
+
+
+def _review_git_configuration(w, directory: Path, allowed_root: Path) -> str:
+    """Inspect effective config without running repository-defined helpers."""
+    raw = _git_bytes(directory, "config", "--null", "--show-origin", "--show-scope", "--list")
+    _need(w, len(raw) < 1 << 20 and raw.endswith(b"\0"),
+          "Git configuration inspection exceeded bound or was incomplete")
+    entries = raw[:-1].split(b"\0")
+    _need(w, len(entries) % 3 == 0, "invalid effective Git configuration")
+    for i in range(0, len(entries), 3):
+        scope, origin, value = (os.fsdecode(x) for x in entries[i:i+3])
+        key, _, setting = value.partition("\n")
+        key = key.lower()
+        _need(w, scope in ("local", "worktree", "global", "system")
+              and origin.startswith("file:"), "unsupported Git configuration scope")
+        if scope in ("global", "system"):
+            path = Path(origin[5:])
+            path = (path if path.is_absolute() else directory / path).resolve()
+            _need(w, not path.is_relative_to(allowed_root),
+                  "operator Git configuration includes agent-writable data")
+        if key.startswith("filter."):
+            _need(w, setting in _LFS_COMMANDS.get(key, set()),
+                  "unreviewed Git filter command; preserve checkout")
+            continue
+        if key == "core.fsmonitor":
+            _need(w, setting.lower() in ("false", "no", "off", "0"),
+                  "unreviewed Git fsmonitor; preserve checkout")
+            continue
+        if key == "core.hookspath":
+            _need(w, setting == "/dev/null", "unreviewed Git hook path; preserve checkout")
+            continue
+        if scope in ("local", "worktree"):
+            safe = (key in _LOCAL_GIT_KEYS or
+                    re.fullmatch(r"remote\.[a-z0-9_.-]+\.(url|pushurl|fetch|push|tagopt|prune|prunetags|gh-resolved)", key) or
+                    re.fullmatch(r"branch\.[^.\n]+(?:\.[^.\n]+)*\.(remote|merge|rebase|pushremote|vscode-merge-base)", key))
+            _need(w, bool(safe), "unreviewed repository Git configuration; preserve checkout")
+    hook_raw = _git_bytes(directory, "rev-parse", "--git-path", "hooks").strip()
+    hook_path = Path(os.fsdecode(hook_raw))
+    hook_path = hook_path if hook_path.is_absolute() else directory / hook_path
+    if hook_path != Path("/dev/null") and os.path.lexists(hook_path):
+        _need(w, not hook_path.is_symlink() and hook_path.is_dir(),
+              "Git hooks directory is redirected")
+        for item in hook_path.iterdir():
+            info = item.lstat()
+            _need(w, stat.S_ISREG(info.st_mode) and not (
+                  info.st_mode & 0o111 and not item.name.endswith(".sample")),
+                  "active or redirected repository Git hook; preserve checkout")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _hash_file(w, path: Path, expected_sha: str, expected_bytes: int) -> None:
     try:
         st = path.lstat()
@@ -141,12 +210,13 @@ def _safe_finder_xattrs(w, path: Path) -> None:
         raise w.WorkspaceError("extended-attribute inspection unsupported")
 
 
-def _check_checkout(w, repo: Path, wt: Path) -> dict:
+def _check_checkout(w, repo: Path, wt: Path, *, allowed_root: Path | None = None) -> dict:
     """Review all ignored files and tracked content, including hydrated LFS.
 
     Plain Git `status` cannot see ignored payloads, hidden skip-worktree flags,
     or missing LFS objects. This routine is deliberately costly on large repos.
     """
+    _review_git_configuration(w, wt, allowed_root or repo.parent)
     _need(w, not _git_bytes(wt, "status", "--porcelain=v1", "-z", "--untracked-files=all"),
           "dirty tracked or untracked worktree")
     flags = _git_bytes(wt, "ls-files", "-v", "-z").split(b"\0")
@@ -316,7 +386,9 @@ def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
     return job, repo, wt
 
 
-def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool) -> str:
+def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool, *,
+                  allowed_root: Path | None = None) -> str:
+    _review_git_configuration(w, repo, allowed_root or repo.parent)
     _ = w._fetch_target(job)  # verify pinned remote aliases
     target_url = job["remote_url"]
     target = job["target_branch"]
@@ -416,7 +488,8 @@ def _operator_mutation(w, state: Path):
         raise w.WorkspaceError("independent operator mutation held: " + str(exc)) from exc
 
 
-def _review_identity(w, state: Path, job: dict, wt: Path, stats: dict, tip: str) -> dict:
+def _review_identity(w, state: Path, job: dict, repo: Path, wt: Path, stats: dict,
+                     tip: str, allowed_root: Path) -> dict:
     """Bind local confirmation to the exact checkout, receipt and remote evidence."""
     info = wt.lstat()
     _need(w, stat.S_ISDIR(info.st_mode), "worktree identity changed")
@@ -425,7 +498,9 @@ def _review_identity(w, state: Path, job: dict, wt: Path, stats: dict, tip: str)
               if receipt.is_file() else None)
     _need(w, not receipt.is_symlink(), "symlinked integration receipt")
     return {"worktree_device": info.st_dev, "worktree_inode": info.st_ino,
-            "receipt_sha256": digest, "canonical_tip": tip, "inspection": stats}
+            "receipt_sha256": digest, "canonical_tip": tip, "inspection": stats,
+            "repo_git_config_sha256": _review_git_configuration(w, repo, allowed_root),
+            "worktree_git_config_sha256": _review_git_configuration(w, wt, allowed_root)}
 
 
 def _interactive_confirmation(w, job: dict, repo: Path, wt: Path, stats: dict,
@@ -550,11 +625,12 @@ def _restore_interrupted_lock(w, args, state: Path) -> None:
 def _retire_locked(w, args, state: Path) -> dict:
     job, repo, wt = _snapshot(w, state, args.job, args.repo,
                               args.retention_days, args.allow_legacy)
-    tip = _check_remote(w, state, job, repo, args.allow_legacy)
-    stats = _check_checkout(w, repo, wt)
+    allowed_root = Path(getattr(args, "allowed_root", None) or repo.parent)
+    tip = _check_remote(w, state, job, repo, args.allow_legacy, allowed_root=allowed_root)
+    stats = _check_checkout(w, repo, wt, allowed_root=allowed_root)
     _check_handles(w, wt)
     _require_operator(w)
-    identity = _review_identity(w, state, job, wt, stats, tip)
+    identity = _review_identity(w, state, job, repo, wt, stats, tip, allowed_root)
     if getattr(args, "interactive_confirm", False):
         _interactive_confirmation(w, job, repo, wt, stats,
                                   identity["receipt_sha256"] is not None, identity)
@@ -564,12 +640,12 @@ def _retire_locked(w, args, state: Path) -> dict:
         w, state, args.job, args.repo, args.retention_days, args.allow_legacy)
     _need(w, current == job and current_repo == repo and current_wt == wt,
           "exact job metadata or checkout identity changed after inspection")
-    stats = _check_checkout(w, repo, wt)
+    stats = _check_checkout(w, repo, wt, allowed_root=allowed_root)
     _check_handles(w, wt)
-    tip = _check_remote(w, state, job, repo, args.allow_legacy)
+    tip = _check_remote(w, state, job, repo, args.allow_legacy, allowed_root=allowed_root)
     _require_operator(w)
     _check_quiescent_state(w, state)
-    _need(w, _review_identity(w, state, current, wt, stats, tip) == identity,
+    _need(w, _review_identity(w, state, current, repo, wt, stats, tip, allowed_root) == identity,
           "retirement preservation evidence changed after inspection")
     before = _volume_available(wt.parent)
     # A durable exact-job intent is written only *after* all validation.

@@ -29,7 +29,8 @@ class RetirementConsoleTests(unittest.TestCase):
         self.receipts = self.state / "workspaces/receipts"
         self.receipts.mkdir()
         self.job = {"job_id":"test-job","repo":str(self.repo),"state":"integrated",
-                    "integrated_at":"2000-01-01T00:00:00Z"}
+                    "integrated_at":"2000-01-01T00:00:00Z",
+                    "remote_url":"https://github.com/example/project.git"}
         self.write(self.job)
         (self.receipts / "test-job.json").write_text("{}")
 
@@ -81,6 +82,14 @@ class RetirementConsoleTests(unittest.TestCase):
         with patch.object(console.w,"gc_jobs") as gc:
             with self.assertRaisesRegex(console.v6.Hold,"metadata changed"):
                 console.retire_selected({"allowed_root":str(self.root)},self.state,selected)
+            gc.assert_not_called()
+
+    def test_native_selection_refuses_noncanonical_transport(self):
+        self.write(dict(self.job, remote_url="ext::unexpected-command"))
+        selected = console.candidates(self.home, self.root, self.state)["candidates"][0]
+        with patch.object(console.w, "gc_jobs") as gc:
+            with self.assertRaisesRegex(console.v6.Hold, "canonical GitHub"):
+                console.retire_selected({"allowed_root": str(self.root)}, self.state, selected)
             gc.assert_not_called()
 
     def test_no_arguments_accepted_and_release_must_be_versioned(self):

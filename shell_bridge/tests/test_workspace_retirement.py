@@ -627,6 +627,32 @@ class RetireTests(unittest.TestCase):
             with self.assertRaisesRegex(w.WorkspaceError,"LFS payload"):
                 ret._check_checkout(w,self.repo,self.wt)
 
+    def test_repository_command_configuration_held_before_status_or_fetch(self):
+        run("git", "-C", str(self.repo), "config", "filter.custom.clean", "unexpected-command")
+        with patch.object(ret, "_git_bytes", wraps=ret._git_bytes) as git:
+            with self.assertRaisesRegex(w.WorkspaceError, "unreviewed Git filter"):
+                ret._check_checkout(w, self.repo, self.wt)
+            self.assertFalse(any(call.args[1] == "status" for call in git.call_args_list))
+        run("git", "-C", str(self.repo), "config", "--unset", "filter.custom.clean")
+        run("git", "-C", str(self.repo), "config", "core.sshCommand", "unexpected-command")
+        with patch.object(w, "_remote_ref") as remote:
+            with self.assertRaisesRegex(w.WorkspaceError, "unreviewed repository Git configuration"):
+                ret._check_remote(w, self.state, self.job, self.repo, False)
+            remote.assert_not_called()
+        self.assertTrue(self.wt.exists())
+
+    def test_active_git_hook_holds_before_checkout_status(self):
+        common = Path(w.git(self.wt, "rev-parse", "--git-common-dir").stdout.strip())
+        hook = common / "hooks/reference-transaction"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 0\n")
+        hook.chmod(0o700)
+        with patch.object(ret, "_git_bytes", wraps=ret._git_bytes) as git:
+            with self.assertRaisesRegex(w.WorkspaceError, "active or redirected"):
+                ret._check_checkout(w, self.repo, self.wt)
+            self.assertFalse(any(call.args[1] == "status" for call in git.call_args_list))
+        self.assertTrue(self.wt.exists())
+
     def test_unknown_filtered_content_is_preserved(self):
         (self.wt/".gitattributes").write_text("file.txt filter=custom-tool\n")
         run("git","-C",str(self.wt),"add",".gitattributes")
