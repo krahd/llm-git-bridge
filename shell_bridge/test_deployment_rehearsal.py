@@ -13,6 +13,9 @@ import json
 import os
 from pathlib import Path
 import pwd
+import plistlib
+import shlex
+import stat
 import subprocess
 import sys
 from unittest.mock import patch
@@ -34,6 +37,17 @@ def write(path, raw, mode=0o600):
     with path.open("xb") as out:
         out.write(raw)
     path.chmod(mode)
+
+
+def inventory(directory):
+    """Byte, type, ownership and mode inventory, without following symlinks."""
+    entries = {}
+    for path in [directory, *sorted(directory.rglob("*"))]:
+        st = path.lstat()
+        data = (os.readlink(path) if path.is_symlink() else
+                hashlib.sha256(path.read_bytes()).hexdigest() if stat.S_ISREG(st.st_mode) else None)
+        entries[str(path.relative_to(directory))] = (st.st_mode, st.st_uid, st.st_gid, data)
+    return entries
 
 
 def local_snapshot(parent, commit):
@@ -71,19 +85,52 @@ def main():
     root.mkdir(mode=0o700)
     state = HOME / ".local/state/chatgpt-shell-bridge"
     state.mkdir(mode=0o700, parents=True)
-    config = HOME / ".config/local-executor-bridge/config.json"
+    previous = "b"*40
+    old_release = HOME / ".local/share/local-executor-bridge-releases" / previous
+    config = HOME / ".config/local-executor-bridge-releases" / previous / "config.json"
+    old_bridge = old_release / "bridge.py"
+    old_helper = old_release / "conversation_workflows.py"
+    write(old_bridge,b"# previous keeper\n",0o700)
+    write(old_helper,b"# previous enrolled helper\n",0o700)
+    old_helper_sha = hashlib.sha256(old_helper.read_bytes()).hexdigest()
+    old_manifest = json.dumps({"source_commit":previous,
+                               "bridge_sha256":hashlib.sha256(old_bridge.read_bytes()).hexdigest(),
+                               "conversation_workflows_sha256":old_helper_sha}).encode()
+    write(old_release/"install-manifest.json",old_manifest)
+    (old_release.parent.parent/"local-executor-bridge").symlink_to(old_release)
     cfg = {"remote":"fixture:", "base_path":"Local Executor Bridge",
            "drive_root_folder_id":"fixture_root", "requests_folder_id":"fixture_requests",
            "results_folder_id":"fixture_results", "bridge_instance_id":"fixture_instance",
            "allowed_root":str(root), "state_dir":str(state), "shell":"/bin/zsh"}
+    cfg["trusted_operations"] = {"conversation-workflows": {
+        "executable": str(old_helper), "executable_sha256":old_helper_sha,
+        "permitted_roots":[str(root)],
+        "permitted_actions":["bridge-health","bridge-disk","bridge-worktrees",
+                             "bridge-core-tests","bridge-mac-smoke","bridge-static"]}}
     raw = json.dumps(cfg).encode()
     write(config, raw)
-    health = json.dumps({"publisher_pid":123, "build_source_commit":"b"*40,
-                         "build_manifest_sha256":"c"*64}).encode()
+    health = json.dumps(dict(cfg, publisher_pid=123, build_source_commit=previous,
+                            build_code_integrity="matches_manifest",
+                            build_manifest_sha256=hashlib.sha256(old_manifest).hexdigest())).encode()
+    registration = HOME/"Library/LaunchAgents"/(stage.KEEPER+".plist")
+    args = [sys.executable,str(old_bridge),"daemon","--config",str(config)]
+    write(registration,plistlib.dumps({"Label":stage.KEEPER,"ProgramArguments":args}))
+    class ReadOnlyKeeper:
+        def launchctl_list(self):
+            return {stage.KEEPER:123}
+        def processes(self):
+            return {123:(1,123,shlex.join(args))}
+    host = ReadOnlyKeeper()
+    def keeper_read(home):
+        return original_read(home,host)
+    original_read = stage.read_current_config
+    require(keeper_read(HOME)==(config,cfg),"real keeper identity rejected fixture")
     write(state / "health.json", health)
     write(state / "journal-preservation-sentinel", b"unchanged")
     tools = HOME / "bridge-rehearsal-tools"
     tools.mkdir(mode=0o700)
+    # Marker survives a caller swallowing a failed command (e.g. `|| true`).
+    unexpected = tools / "unexpected-operation"
     # Exact read-only mailbox calls only. Unexpected calls fail the rehearsal.
     write(tools / "rclone", b"""#!/bin/sh
 case "$*" in
@@ -92,16 +139,19 @@ case "$*" in
   'cat fixture:Local Executor Bridge/bridge-instance.json') echo '{"protocol":1,"kind":"shell_bridge_instance","bridge_instance_id":"fixture_instance"}' ;;
   'config redacted fixture') echo 'client_id = synthetic' ;;
   '--drive-root-folder-id fixture_root lsjson fixture: --dirs-only --max-depth 1') echo '[{"Name":"requests","ID":"fixture_requests","IsDir":true},{"Name":"results","ID":"fixture_results","IsDir":true}]' ;;
-  *) echo "unexpected fake Drive operation: $*" >&2; exit 97 ;;
+  *) printf "%s\n" "$*" >> "$(dirname "$0")/unexpected-operation"; echo "unexpected fake Drive operation: $*" >&2; exit 97 ;;
 esac
 """, 0o700)
     write(tools / "launchctl", b"""#!/bin/sh
+printf "%s\n" "$*" >> "$(dirname "$0")/unexpected-operation"
 echo "Unexpected launchctl invocation in inert rehearsal" >&2
 exit 98
 """, 0o700)
+    protected = [state,config.parent,old_release,registration.parent]
+    before = {str(p):inventory(p) for p in protected}
     with patch.object(stage, "PATH", str(tools)+":"+stage.PATH), \
          patch.object(stage, "snapshot", side_effect=local_snapshot), \
-         patch.object(stage, "read_current_config", return_value=(config,cfg)):
+         patch.object(stage, "read_current_config", side_effect=keeper_read):
         staged = stage.stage(HOME, config, cfg, HEAD)
         require(staged["native_identity_verified"] is True and staged["live_daemon_unchanged"] is True,
                 "staging did not verify")
@@ -111,11 +161,45 @@ exit 98
             require("already staged" in str(exc), "unexpected repeated-stage refusal")
         else:
             raise RuntimeError("existing immutable release was accepted")
+    require(not unexpected.exists(),"unexpected transport or launchctl call, even if ignored")
+    require({str(p):inventory(p) for p in protected}==before,
+            "inert installer modified prior keeper, config, journal or registrations")
     plan_path = Path(staged["plan_path"])
     plan_raw = plan_path.read_bytes()
     digest = hashlib.sha256(plan_raw).hexdigest()
     plan = json.loads(plan_raw)
     release = Path(plan["release_dir"])
+    # Verify the compiled native startup gate, not an extracted Swift fragment.
+    # Deliberate mutations are confined to the new disposable release.
+    candidate_helper = release/"conversation_workflows.py"
+    candidate_config = HOME/".config/local-executor-bridge-releases"/HEAD/"config.json"
+    for artifact in (candidate_helper,candidate_config,plan_path):
+        data = artifact.read_bytes()
+        try:
+            artifact.write_bytes(data+b"\n")
+            if artifact == plan_path:
+                # Valid JSON whitespace is permitted by startup; invalid identity is not.
+                bad = json.loads(data)
+                bad["release_commit"] = "0"*40
+                artifact.write_text(json.dumps(bad))
+            try:
+                stage.verify_native_stage(HOME,release,HEAD)
+            except stage.v6.Hold as exc:
+                require("native maintenance verification failed" in str(exc),
+                        "unexpected native refusal")
+            else:
+                raise RuntimeError("native startup accepted tampered artifact: "+artifact.name)
+        finally:
+            artifact.write_bytes(data)
+        stage.verify_native_stage(HOME,release,HEAD)
+    new_cfg = json.loads(candidate_config.read_bytes())
+    operation = new_cfg["trusted_operations"]["conversation-workflows"]
+    require(operation["executable"]==str(candidate_helper)
+            and operation["executable_sha256"]==hashlib.sha256(candidate_helper.read_bytes()).hexdigest()
+            and operation["permitted_roots"]==[str(root)]
+            and set(cfg["trusted_operations"]["conversation-workflows"]["permitted_actions"])
+                <= set(operation["permitted_actions"]),
+            "prior enrolled capability not preserved and repinned")
     # Reload from actual installed artifacts, not the original source module.
     sys.path.insert(0, str(release))
     for name in ("operator_stage", "v6_consolidate", "conversation_workflows"):
@@ -159,7 +243,7 @@ exit 98
     # are substituted. No service mutation is invoked.
     with patch.object(installed,"snapshot",side_effect=local_snapshot), \
          patch.object(installed,"canonical_sha",return_value=HEAD), \
-         patch.object(installed,"read_current_config",return_value=(config,cfg)):
+         patch.object(installed,"read_current_config",side_effect=keeper_read):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = installed.main(["qualify-reviewed","--expected",HEAD,"--plan",str(plan_path),
@@ -172,16 +256,16 @@ exit 98
                 "qualification lanes missing")
         again = installed.qualify_reviewed(HOME,cfg,plan)
         require(again["already_qualified"] is True, "exact receipt reuse failed")
-    require(config.read_bytes()==raw and (state/"health.json").read_bytes()==health
-            and (state/"journal-preservation-sentinel").read_bytes()==b"unchanged"
-            and not (HOME/"Library/LaunchAgents/net.laurenzo.local-executor-bridge.plist").exists(),
-            "inert rehearsal changed keeper state")
+    require({str(p):inventory(p) for p in protected}==before
+            and (old_release.parent.parent/"local-executor-bridge").resolve()==old_release
+            and not unexpected.exists(),"inert rehearsal changed keeper state or invoked unexpected operation")
     print(json.dumps({"source_commit":HEAD,"python":sys.version,"os":os.uname().release,
                       "staged_manifest_sha256":identity["manifest_sha256"],
-                      "lanes":list(installed.ACTIONS),"native_startup_verified":True,
+                      "lanes":list(installed.ACTIONS),"native_startup_verified":True,"native_tamper_refusal_verified":True,
+                      "prior_enrollment_repinned":True,"keeper_inventory_unchanged":True,
                       "failed_lane_refused":True,"repeat_stage_refused":True,
                       "exact_receipt_verified":True,"production_accepted":False,
-                      "substitutions":["local exact Git clone","synthetic keeper read",
+                      "substitutions":["local exact Git clone","synthetic keeper process/launchctl census",
                                        "read-only Drive fixture","no live launchd cutover"]},
                      sort_keys=True))
 
