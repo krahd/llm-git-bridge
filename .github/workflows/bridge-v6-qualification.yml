@@ -35,6 +35,8 @@ jobs:
         run: python3 shell_bridge/test_approval_build_report.py
       - name: Typecheck independent native operator-maintenance application
         run: xcrun swiftc -typecheck -framework AppKit -framework CryptoKit shell_bridge/maintenance_app.swift
+      - name: Exercise native staged release verification
+        run: python3 shell_bridge/test_native_release_identity.py
       - name: Run focused workflow and staging regressions
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_conversation_workflows.py -q

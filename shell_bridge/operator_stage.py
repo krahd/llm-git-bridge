@@ -194,6 +194,18 @@ def verify_python(release: dict, cfg: dict) -> None:
          "qualifying Python is inside the agent-writable root")
 
 
+def verify_native_stage(home: Path, release: Path, commit: str) -> None:
+    """Run the actual staged binary's startup gate before reporting success."""
+    executable = release / "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance"
+    result = subprocess.run([str(executable), "--verify-staged"], capture_output=True,
+                            text=True, timeout=45, cwd=release, env=git_env(home))
+    need(len(result.stdout) + len(result.stderr) < 16384,
+         "native verification output exceeded bound")
+    need(result.returncode == 0 and result.stdout.strip() == "NATIVE_STAGED_VERIFIED " + commit,
+         "native maintenance verification failed; preserve staged artifacts: " +
+         result.stderr.strip()[:4000])
+
+
 def stage(home: Path, cfg_path: Path, cfg: dict, commit: str) -> dict:
     plan = plan_for(home, cfg, commit)
     release = Path(plan["release_dir"])
@@ -247,8 +259,10 @@ def stage(home: Path, cfg_path: Path, cfg: dict, commit: str) -> dict:
             out.flush()
             os.fsync(out.fileno())
         v6._fsync_dir(vault)
+    verify_native_stage(home, release, commit)
     return {"status": "staged_verified", "commit": commit, "plan_path": str(path),
-            "live_daemon_unchanged": True, "native_approval_still_required": True}
+            "live_daemon_unchanged": True, "native_identity_verified": True,
+            "native_approval_still_required": True}
 
 
 def qualify(home: Path, cfg: dict, commit: str, action: str) -> dict:
