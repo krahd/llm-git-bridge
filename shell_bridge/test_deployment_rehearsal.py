@@ -124,9 +124,9 @@ def main():
     def keeper_read(home):
         return original_read(home,host)
     original_read = stage.read_current_config
-    require(keeper_read(HOME)==(config,cfg),"real keeper identity rejected fixture")
     write(state / "health.json", health)
     write(state / "journal-preservation-sentinel", b"unchanged")
+    require(keeper_read(HOME)==(config,cfg),"real keeper identity rejected fixture")
     tools = HOME / "bridge-rehearsal-tools"
     tools.mkdir(mode=0o700)
     # Marker survives a caller swallowing a failed command (e.g. `|| true`).
