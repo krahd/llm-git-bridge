@@ -47,6 +47,17 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(NS["Hold"]):
                 NS["qualified"](COMMIT, fetch)
 
+    def test_newer_failed_run_cannot_reuse_old_success(self):
+        fixture = self.fixture()
+        def fetch(path):
+            result = fixture(path)
+            if "workflow_runs" in result:
+                result["workflow_runs"].append(dict(result["workflow_runs"][0], id=13,
+                                                     conclusion="failure"))
+            return result
+        with self.assertRaisesRegex(NS["Hold"], "Latest exact-main"):
+            NS["qualified"](COMMIT, fetch)
+
     def test_bootstrap_bytes_verified_before_compile(self):
         raw = b"def execute(commit):\n    pass\n"
         sha = hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()

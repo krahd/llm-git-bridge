@@ -63,21 +63,23 @@ def qualified(commit, fetch=get):
     need(fetch("/git/ref/heads/main")["object"]["sha"] == commit,
          "Checkout differs from canonical main; git pull --ff-only first.")
     runs = fetch("/actions/workflows/bridge-v6-qualification.yml/runs?event=push&head_sha="+commit+"&per_page=10")["workflow_runs"]
-    for run in runs:
-        if not (run.get("head_sha") == commit and run.get("head_branch") == "main"
-                and run.get("event") == "push" and run.get("status") == "completed"
-                and run.get("conclusion") == "success"):
-            continue
-        rid = run.get("id")
-        attempt = run.get("run_attempt")
-        need(type(rid) is int and rid > 0 and type(attempt) is int and attempt > 0,
-             "Malformed CI run identity.")
-        jobs = fetch("/actions/runs/"+str(rid)+"/attempts/"+str(attempt)+"/jobs?per_page=100")
-        good = {j["name"] for j in jobs["jobs"]
-                if j.get("status") == "completed" and j.get("conclusion") == "success"}
-        if REQUIRED_JOBS <= good:
-            return
-    raise Hold("Exact main commit has not passed all release CI jobs. No staging attempted.")
+    exact = [r for r in runs if r.get("head_sha") == commit and
+             r.get("head_branch") == "main" and r.get("event") == "push"]
+    need(bool(exact), "No exact-main release CI.")
+    run = max(exact, key=lambda r: r.get("id", 0))
+    rid, attempt = run.get("id"), run.get("run_attempt")
+    need(type(rid) is int and rid > 0 and type(attempt) is int and attempt > 0
+         and run.get("status") == "completed" and run.get("conclusion") == "success",
+         "Latest exact-main release CI has not passed.")
+    jobs = fetch("/actions/runs/"+str(rid)+"/attempts/"+str(attempt)+"/jobs?per_page=100")["jobs"]
+    for name in REQUIRED_JOBS:
+        matches = [j for j in jobs if j.get("name") == name]
+        need(len(matches) == 1 and matches[0].get("status") == "completed"
+             and matches[0].get("conclusion") == "success",
+             "Required release job not verified: "+name)
+    need(fetch("/git/ref/heads/main")["object"]["sha"] == commit,
+         "Canonical main changed during release CI review.")
+
 
 def verified_bootstrap(commit, fetch=get):
     entry = fetch("/contents/shell_bridge/operator_bootstrap.py?ref="+commit)

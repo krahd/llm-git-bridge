@@ -109,6 +109,32 @@ class OperatorStageTests(unittest.TestCase):
                 with self.assertRaisesRegex(stage.v6.Hold, "already staged"):
                     stage.stage(home, home / "config.json", cfg, "c" * 40)
 
+    def test_deployment_gate_requires_latest_exact_attempt_and_both_rehearsals(self):
+        commit = "a" * 40
+        green = {"head_sha": commit, "head_branch": "main", "event": "push",
+                 "id": 10, "run_attempt": 1, "status": "completed", "conclusion": "success"}
+        jobs = [{"name": n, "status": "completed", "conclusion": "success"}
+                for n in stage.REQUIRED_RELEASE_JOBS]
+        def fetch(path):
+            if path == "/git/ref/heads/main":
+                return {"object": {"sha": commit}}
+            if "/workflows/" in path:
+                return {"workflow_runs": runs}
+            self.assertEqual(path, "/actions/runs/10/attempts/1/jobs?per_page=100")
+            return {"jobs": current_jobs}
+        runs = [green]
+        current_jobs = jobs
+        stage.require_deployment_ci(commit, fetch)
+        for current_jobs in ([j for j in jobs if j["name"] != "deployment-rehearsal (3.11)"],
+                             [j for j in jobs if j["name"] != "deployment-rehearsal (3.13)"],
+                             jobs + [jobs[0]]):
+            with self.assertRaises(stage.v6.Hold):
+                stage.require_deployment_ci(commit, fetch)
+        current_jobs = jobs
+        runs = [green, dict(green, id=11, conclusion="failure")]
+        with self.assertRaisesRegex(stage.v6.Hold, "latest exact-main"):
+            stage.require_deployment_ci(commit, fetch)
+
     def test_canonical_preview_parses_exact_public_main_ref(self):
         with patch.object(stage, "run", return_value="b" * 40 + "\trefs/heads/main") as call:
             self.assertEqual(stage.canonical_sha(), "b" * 40)

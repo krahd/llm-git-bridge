@@ -132,6 +132,48 @@ def canonical_sha() -> str:
     return parts[0]
 
 
+# This gate also covers the app's Stage action (which can bypass upgrade.sh).
+REQUIRED_RELEASE_JOBS = {"bridge-v6-regressions", "core-repository-regressions",
+                         "maintenance-bootstrap-artifact",
+                         "deployment-rehearsal (3.11)", "deployment-rehearsal (3.13)"}
+
+
+def release_api(path: str) -> dict:
+    raw = run(["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error",
+               "--proto", "=https", "--connect-timeout", "10", "--max-time", "30",
+               "--max-filesize", "128000", "-H", "Accept: application/vnd.github+json",
+               "https://api.github.com/repos/krahd/llm-git-bridge" + path], timeout=35)
+    value = json.loads(raw)
+    need(isinstance(value, dict), "invalid release CI response")
+    return value
+
+
+def require_deployment_ci(commit: str, fetch=None) -> None:
+    fetch = fetch or release_api
+    need(HASH.fullmatch(commit) is not None, "invalid release CI source")
+    need(fetch("/git/ref/heads/main")["object"]["sha"] == commit,
+         "release CI source differs from canonical main")
+    runs = fetch("/actions/workflows/bridge-v6-qualification.yml/runs?event=push&head_sha="
+                 + commit + "&per_page=10")["workflow_runs"]
+    exact = [r for r in runs if r.get("head_sha") == commit and
+             r.get("head_branch") == "main" and r.get("event") == "push"]
+    need(bool(exact), "no exact-main release CI")
+    # Never fall back to an older green run if a newer run/attempt fails.
+    latest = max(exact, key=lambda r: r.get("id", 0))
+    rid, attempt = latest.get("id"), latest.get("run_attempt")
+    need(type(rid) is int and rid > 0 and type(attempt) is int and attempt > 0 and
+         latest.get("status") == "completed" and latest.get("conclusion") == "success",
+         "latest exact-main release CI has not passed")
+    jobs = fetch(f"/actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100")["jobs"]
+    for name in REQUIRED_RELEASE_JOBS:
+        matches = [j for j in jobs if j.get("name") == name]
+        need(len(matches) == 1 and matches[0].get("status") == "completed" and
+             matches[0].get("conclusion") == "success",
+             "required release job not verified: " + name)
+    need(fetch("/git/ref/heads/main")["object"]["sha"] == commit,
+         "canonical main changed during release CI review")
+
+
 def private_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     info = path.lstat()
@@ -560,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     need(args.expected == commit, "canonical source moved since operator review")
     if args.command == "stage":
+        require_deployment_ci(commit)
         result = stage(home, cfg_path, cfg, commit)
     elif args.command in ("qualify-reviewed", "migrate-reviewed"):
         need(args.plan is not None and bool(args.plan_sha256),
@@ -569,6 +612,7 @@ def main(argv: list[str] | None = None) -> int:
             result = qualify_reviewed(home, cfg, plan)
         else:
             need(bool(args.fingerprint), "exact reviewed census is required")
+            require_deployment_ci(commit)
             evidence = require_qualification(home, cfg, plan)
             result = v6.migrate(plan, args.fingerprint, home, v6.Host(),
                                 qualified_identity=evidence["identity"])
