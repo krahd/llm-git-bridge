@@ -586,7 +586,7 @@ def gc_jobs(args, w):
         raise w.WorkspaceError("destructive workspace GC is frozen; local operator must opt in")
     _need(w, isinstance(getattr(args, "job", None), str) and
           JOB_ID.fullmatch(args.job) is not None and bool(getattr(args, "repo", None)),
-          "exact safe --repo and --job required; repository-wide GC is prohibited")
+          "exact --repo and --job required; exact safe job ID required; repository-wide GC is prohibited")
     _need(w, not getattr(args, "delete_remote_branch", False),
           "remote branch deletion prohibited during retirement")
     interactive = getattr(args, "interactive_confirm", False)
