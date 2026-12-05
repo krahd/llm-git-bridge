@@ -22,6 +22,8 @@ private struct ReleaseIdentity {
         "bridge_mailbox_inspector.py": "bridge_mailbox_inspector_sha256", "ssh_pinned_helper.py": "ssh_pinned_helper_sha256",
         "conversation_workflows.py": "conversation_workflows_sha256", "v6_consolidate.py": "v6_consolidate_sha256",
         "operator_stage.py": "operator_stage_sha256",
+        "operator_retirement.py": "operator_retirement_sha256",
+        "Retire One Workspace.command": "retirement_launcher_sha256",
         "Local Executor Approval.app/Contents/Info.plist": "approval_app_info_sha256",
         "Local Executor Approval.app/Contents/MacOS/local-executor-approval": "approval_app_executable_sha256",
         "Local Executor Maintenance.app/Contents/Info.plist": "maintenance_app_info_sha256",
@@ -230,7 +232,8 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Migrate reviewed release", #selector(migrate)),
             ("Verify installed owner", #selector(verify)),
             ("Review rollback", #selector(rollback)),
-            ("Review worktree candidates", #selector(candidates))
+            ("Review worktree candidates", #selector(candidates)),
+            ("Open retirement Terminal", #selector(retirementTerminal))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
@@ -521,6 +524,28 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                 self.process(self.controller, ["rollback", "--run", directory.path,
                                                "--fingerprint", digest])
             }
+        }
+    }
+
+    @objc private func retirementTerminal() {
+        guard !busy, release.reverified() else {
+            append("HOLD: another action is running or release identity changed.")
+            return
+        }
+        let launcher = release.base.appendingPathComponent("Retire One Workspace.command")
+        let description = "Opens the fixed independent local Terminal console. " +
+            "It will refuse to proceed while any bridge is loaded, or the journal is active. " +
+            "It does not stop or start services. Select one candidate there, review the full preservation checks, " +
+            "then type the exact job confirmation. Nothing is authorised by this click."
+        if review("Open independent retirement console?", description) {
+            guard release.reverified() else {
+                append("HOLD: release changed since review.")
+                return
+            }
+            // Finder reveals the exact verified launcher; the operator starts
+            // the actual Terminal session. No generated shell or consent token.
+            NSWorkspace.shared.activateFileViewerSelecting([launcher])
+            append("Double-click Retire One Workspace.command when the daemon has been independently unloaded.")
         }
     }
 

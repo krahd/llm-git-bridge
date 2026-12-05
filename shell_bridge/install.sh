@@ -341,7 +341,8 @@ cp "$SCRIPT_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/ssh_pinned_helper.py"
 cp "$SCRIPT_DIR/conversation_workflows.py" "$INSTALL_DIR/conversation_workflows.py"
 cp "$SCRIPT_DIR/v6_consolidate.py" "$INSTALL_DIR/v6_consolidate.py"
 cp "$SCRIPT_DIR/operator_stage.py" "$INSTALL_DIR/operator_stage.py"
-chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/workspace_retirement.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py"
+cp "$SCRIPT_DIR/operator_retirement.py" "$INSTALL_DIR/operator_retirement.py"
+chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/workspace_retirement.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py" "$INSTALL_DIR/operator_retirement.py"
 SOURCE_COMMIT="$(git -C "$SCRIPT_DIR/.." rev-parse HEAD)"
 SOURCE_UPDATED_AT="$(git -C "$SCRIPT_DIR/.." show -s --format=%cI HEAD)"
 BRIDGE_VERSION="$(tr -d '\r\n' < "$SCRIPT_DIR/VERSION")"
@@ -591,6 +592,27 @@ PYMAINTENANCE
   -o "$MAINTENANCE_BUNDLE/Contents/MacOS/local-executor-maintenance"
 chmod 700 "$MAINTENANCE_BUNDLE/Contents/MacOS/local-executor-maintenance"
 
+# Inert, fixed local Terminal handoff. No job ID, repository, consent or
+# service-management argument can be supplied by the app or the mailbox.
+python3 - "$INSTALL_DIR/Retire One Workspace.command" "$PYTHON_BIN" "$INSTALL_DIR/operator_retirement.py" "$HOME" <<'PYRETIRE'
+import os,shlex,sys
+dest,python,script,home=sys.argv[1:]
+launcher="import runpy,sys; from pathlib import Path; sys.path.insert(0,str(Path(sys.argv[1]).parent)); sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')"
+argv=["/usr/bin/env","-i","HOME="+home,"PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",os.path.realpath(python),"-I","-S","-B","-c",launcher,script]
+header='''#!/bin/bash -p
+set -e
+umask 077
+if [[ ! -t 0 || ! -t 1 || -n "$CHATGPT_SHELL_BRIDGE_REQUEST_ID" || -n "$LOCAL_EXECUTOR_CALLER_BRIDGE_INSTANCE_ID" || -n "$_LOCAL_EXECUTOR_NESTED_VALIDATION" || "$#" -ne 0 ]]; then
+  echo "HOLD: independent operator Terminal only; no arguments or mailbox execution." >&2
+  exit 3
+fi
+'''
+fd=os.open(dest,os.O_CREAT|os.O_EXCL|os.O_WRONLY|getattr(os,"O_NOFOLLOW",0),0o700)
+with os.fdopen(fd,"w") as out:
+    out.write(header+"exec "+shlex.join(argv)+"\n")
+    out.flush(); os.fsync(out.fileno())
+PYRETIRE
+
 
 PATH_VALUE="$(dirname "$RCLONE_BIN"):$(dirname "$PYTHON_BIN"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 python3 - "$PLIST" "$LABEL" "$PYTHON_BIN" "$INSTALL_DIR/bridge.py" "$CONFIG_DIR/config.json" "$PATH_VALUE" "$STATE_DIR" "$HOME" <<'PY'
@@ -623,6 +645,8 @@ manifest.update({
     'conversation_workflows_sha256':sha256(os.path.join(install_dir,'conversation_workflows.py')),
     'v6_consolidate_sha256':sha256(os.path.join(install_dir,'v6_consolidate.py')),
     'operator_stage_sha256':sha256(os.path.join(install_dir,'operator_stage.py')),
+    'operator_retirement_sha256':sha256(os.path.join(install_dir,'operator_retirement.py')),
+    'retirement_launcher_sha256':sha256(os.path.join(install_dir,'Retire One Workspace.command')),
     'maintenance_python_path':os.path.realpath(python),
     'maintenance_python_sha256':sha256(os.path.realpath(python)),
     'maintenance_app_info_sha256':sha256(os.path.join(install_dir,'Local Executor Maintenance.app/Contents/Info.plist')),

@@ -7,6 +7,8 @@ Receipts, local branches, remote checkpoint branches, and LFS objects survive.
 from __future__ import annotations
 
 import calendar
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -19,6 +21,7 @@ import time
 from pathlib import Path
 
 HASH = re.compile(r"[0-9a-f]{40}\Z")
+JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 LFS_POINTER = re.compile(
     rb"version https://git-lfs.github.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize ([0-9]+)\n?\Z"
 )
@@ -29,6 +32,73 @@ DEFAULT_RETENTION_DAYS = 14
 def _need(w, ok: bool, reason: str) -> None:
     if not ok:
         raise w.WorkspaceError(reason)
+
+
+def _state_directory(w, state: Path, directory: Path) -> None:
+    _need(w, state.is_absolute() and directory.is_relative_to(state) and
+          directory.resolve() == directory, "retirement state directory is redirected")
+    for node in (directory, *directory.parents):
+        info = node.lstat()
+        _need(w, stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+              and not info.st_mode & 0o022, "retirement state directory is not securely owned")
+        if node == state:
+            return
+    raise w.WorkspaceError("retirement state directory escaped its root")
+
+
+def _state_bytes(w, state: Path, path: Path) -> bytes:
+    _state_directory(w, state, path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        _need(w, stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+              and info.st_nlink == 1 and not info.st_mode & 0o022 and
+              info.st_size < 1 << 18, "unsafe retirement metadata file")
+        raw = source.read(1 << 18)
+    _need(w, len(raw) < 1 << 18 and len(raw) == info.st_size,
+          "retirement metadata changed or exceeded size bound")
+    return raw
+
+
+def _state_json(w, state: Path, path: Path) -> dict:
+    raw = _state_bytes(w, state, path)
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            _need(w, key not in result, "duplicate retirement metadata key")
+            result[key] = value
+        return result
+    value = json.loads(raw, object_pairs_hook=unique)
+    _need(w, isinstance(value, dict), "retirement metadata is not an object")
+    return value
+
+
+def _load_exact_job(w, state: Path, jid: str) -> dict:
+    _need(w, isinstance(jid, str) and JOB_ID.fullmatch(jid) is not None, "unsafe exact job ID")
+    value = _state_json(w, state, w.job_path(state, jid))
+    _need(w, value.get("job_id") == jid, "retirement job metadata identity mismatch")
+    return value
+
+
+def _retirement_job_lock(w, state: Path, jid: str):
+    _need(w, isinstance(jid, str) and JOB_ID.fullmatch(jid) is not None, "unsafe exact job ID")
+    directory = state / "workspaces/locks"
+    _state_directory(w, state, directory)
+    fd = os.open(directory / f"job-{jid}.lock",
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        _need(w, stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+              and info.st_nlink == 1 and not info.st_mode & 0o022,
+              "unsafe retirement job lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise w.WorkspaceError("exact retirement job is busy") from exc
+        return os.fdopen(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _bytes(argv: list[str], *, input_data: bytes | None = None, timeout: int = 180) -> bytes:
@@ -44,6 +114,75 @@ def _bytes(argv: list[str], *, input_data: bytes | None = None, timeout: int = 1
 
 def _git_bytes(repo: Path, *args: str, input_data: bytes | None = None) -> bytes:
     return _bytes(["git", "-C", str(repo), *args], input_data=input_data)
+
+
+# Repository configuration can execute programs during status/fetch/removal.
+# This is an intentionally narrow maintenance policy, not a general Git sandbox.
+# Operator-owned global credential configuration remains outside the agent root.
+_LOCAL_GIT_KEYS = {
+    "core.repositoryformatversion", "core.filemode", "core.bare",
+    "core.logallrefupdates", "core.ignorecase", "core.precomposeunicode",
+    "core.autocrlf", "core.eol", "core.safecrlf", "core.symlinks",
+    "core.sharedrepository", "core.protecthfs", "core.protectntfs",
+    "core.quotepath", "extensions.objectformat", "extensions.worktreeconfig",
+    "extensions.refstorage", "user.name", "user.email",
+    "lfs.repositoryformatversion", "pull.rebase", "pull.ff", "push.default",
+    "fetch.prune", "fetch.prunetags", "gc.auto", "maintenance.auto",
+}
+_LFS_COMMANDS = {
+    "filter.lfs.clean": {"git-lfs clean -- %f"},
+    "filter.lfs.smudge": {"git-lfs smudge -- %f", "git-lfs smudge --skip -- %f"},
+    "filter.lfs.process": {"git-lfs filter-process", "git-lfs filter-process --skip"},
+    "filter.lfs.required": {"true"},
+}
+
+
+def _review_git_configuration(w, directory: Path, allowed_root: Path) -> str:
+    """Inspect effective config without running repository-defined helpers."""
+    raw = _git_bytes(directory, "config", "--null", "--show-origin", "--show-scope", "--list")
+    _need(w, len(raw) < 1 << 20 and raw.endswith(b"\0"),
+          "Git configuration inspection exceeded bound or was incomplete")
+    entries = raw[:-1].split(b"\0")
+    _need(w, len(entries) % 3 == 0, "invalid effective Git configuration")
+    for i in range(0, len(entries), 3):
+        scope, origin, value = (os.fsdecode(x) for x in entries[i:i+3])
+        key, _, setting = value.partition("\n")
+        key = key.lower()
+        _need(w, scope in ("local", "worktree", "global", "system")
+              and origin.startswith("file:"), "unsupported Git configuration scope")
+        if scope in ("global", "system"):
+            path = Path(origin[5:])
+            path = (path if path.is_absolute() else directory / path).resolve()
+            _need(w, not path.is_relative_to(allowed_root),
+                  "operator Git configuration includes agent-writable data")
+        if key.startswith("filter."):
+            _need(w, setting in _LFS_COMMANDS.get(key, set()),
+                  "unreviewed Git filter command; preserve checkout")
+            continue
+        if key == "core.fsmonitor":
+            _need(w, setting.lower() in ("false", "no", "off", "0"),
+                  "unreviewed Git fsmonitor; preserve checkout")
+            continue
+        if key == "core.hookspath":
+            _need(w, setting == "/dev/null", "unreviewed Git hook path; preserve checkout")
+            continue
+        if scope in ("local", "worktree"):
+            safe = (key in _LOCAL_GIT_KEYS or
+                    re.fullmatch(r"remote\.[a-z0-9_.-]+\.(url|pushurl|fetch|push|tagopt|prune|prunetags|gh-resolved)", key) or
+                    re.fullmatch(r"branch\.[^.\n]+(?:\.[^.\n]+)*\.(remote|merge|rebase|pushremote|vscode-merge-base)", key))
+            _need(w, bool(safe), "unreviewed repository Git configuration; preserve checkout")
+    hook_raw = _git_bytes(directory, "rev-parse", "--git-path", "hooks").strip()
+    hook_path = Path(os.fsdecode(hook_raw))
+    hook_path = hook_path if hook_path.is_absolute() else directory / hook_path
+    if hook_path != Path("/dev/null") and os.path.lexists(hook_path):
+        _need(w, not hook_path.is_symlink() and hook_path.is_dir(),
+              "Git hooks directory is redirected")
+        for item in hook_path.iterdir():
+            info = item.lstat()
+            _need(w, stat.S_ISREG(info.st_mode) and not (
+                  info.st_mode & 0o111 and not item.name.endswith(".sample")),
+                  "active or redirected repository Git hook; preserve checkout")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _hash_file(w, path: Path, expected_sha: str, expected_bytes: int) -> None:
@@ -71,12 +210,13 @@ def _safe_finder_xattrs(w, path: Path) -> None:
         raise w.WorkspaceError("extended-attribute inspection unsupported")
 
 
-def _check_checkout(w, repo: Path, wt: Path) -> dict:
+def _check_checkout(w, repo: Path, wt: Path, *, allowed_root: Path | None = None) -> dict:
     """Review all ignored files and tracked content, including hydrated LFS.
 
     Plain Git `status` cannot see ignored payloads, hidden skip-worktree flags,
     or missing LFS objects. This routine is deliberately costly on large repos.
     """
+    _review_git_configuration(w, wt, allowed_root or repo.parent)
     _need(w, not _git_bytes(wt, "status", "--porcelain=v1", "-z", "--untracked-files=all"),
           "dirty tracked or untracked worktree")
     flags = _git_bytes(wt, "ls-files", "-v", "-z").split(b"\0")
@@ -96,15 +236,25 @@ def _check_checkout(w, repo: Path, wt: Path) -> dict:
         entries.append((mode, oid.decode("ascii"), path))
     names = [x for x in _git_bytes(wt, "ls-files", "--others", "--ignored",
                                  "--exclude-standard", "--no-empty-directory", "-z").split(b"\0") if x]
-    for rel in names:
+    ignored_digest = hashlib.sha256()
+    for rel in sorted(names):
         path = wt / os.fsdecode(rel)
         st = path.lstat()
         _need(w, path.name == ".DS_Store" and stat.S_ISREG(st.st_mode) and
               st.st_nlink == 1 and 8 <= st.st_size <= MAX_DS_STORE_BYTES,
               "unexpected ignored content (including non-Finder files)")
-        with path.open("rb") as source:
-            _need(w, source.read(8) == b"\x00\x00\x00\x01Bud1", "invalid Finder file")
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            current = os.fstat(source.fileno())
+            _need(w, current.st_dev == st.st_dev and current.st_ino == st.st_ino
+                  and stat.S_ISREG(current.st_mode) and current.st_nlink == 1
+                  and current.st_size == st.st_size, "ignored file identity changed")
+            data = source.read(MAX_DS_STORE_BYTES + 1)
+            _need(w, len(data) == current.st_size and data[:8] == b"\x00\x00\x00\x01Bud1",
+                  "invalid or changed Finder file")
         _safe_finder_xattrs(w, path)
+        ignored_digest.update(len(rel).to_bytes(8, "big") + rel)
+        ignored_digest.update(hashlib.sha256(data).digest())
     paths = [v[2] for v in entries]
     attrs = _git_bytes(wt, "check-attr", "--stdin", "-z", "filter",
                        input_data=b"\0".join(paths) + (b"\0" if paths else b""))
@@ -170,16 +320,17 @@ def _check_checkout(w, repo: Path, wt: Path) -> dict:
             _need(w, stat.S_ISDIR(st.st_mode) and st.st_dev == root_dev,
                   "nested mount or directory symlink")
     return {"tracked": len(entries), "ignored": len(names), "lfs_objects": lfs_count,
-            "lfs_pointer_only": deferred_lfs, "verified_lfs_bytes": lfs_bytes}
+            "lfs_pointer_only": deferred_lfs, "verified_lfs_bytes": lfs_bytes,
+            "ignored_content_sha256": ignored_digest.hexdigest()}
 
 
 def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
               allow_legacy: bool) -> tuple[dict, Path, Path]:
     _need(w, retention_days >= DEFAULT_RETENTION_DAYS,
           "retention below 14 days is prohibited")
-    _need(w, bool(job_id) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", job_id) is not None,
+    _need(w, isinstance(job_id, str) and JOB_ID.fullmatch(job_id) is not None,
           "exact job ID required")
-    job = w.load_job(state, job_id)
+    job = _load_exact_job(w, state, job_id)
     repo = w.repo_root(Path(repo_arg))
     _need(w, Path(job.get("repo", "")).resolve() == repo, "repository identity mismatch")
     _need(w, job.get("job_id") == job_id and job.get("state") == "integrated",
@@ -220,7 +371,7 @@ def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
     _need(w, not receipt.is_symlink(), "symlinked integration receipt")
     if receipt.is_file():
         try:
-            value = json.loads(receipt.read_text("utf-8"))
+            value = _state_json(w, state, receipt)
         except (OSError, ValueError, TypeError) as exc:
             raise w.WorkspaceError("invalid immutable integration receipt") from exc
         _need(w, value.get("schema") == 1 and value.get("kind") == "workspace_integration_receipt" and
@@ -235,7 +386,9 @@ def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
     return job, repo, wt
 
 
-def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool) -> None:
+def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool, *,
+                  allowed_root: Path | None = None) -> str:
+    _review_git_configuration(w, repo, allowed_root or repo.parent)
     _ = w._fetch_target(job)  # verify pinned remote aliases
     target_url = job["remote_url"]
     target = job["target_branch"]
@@ -266,7 +419,7 @@ def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool) -> 
         _need(w, len(rev) == len(sha) == 1 and HASH.fullmatch(rev[0]) and
               re.fullmatch(r"[0-9a-f]{64}", sha[0]) and receipt_file.is_file(),
               "modern integration unexpectedly missing or invalid receipt")
-        receipt = json.loads(receipt_file.read_text("utf-8"))
+        receipt = _state_json(w, state, receipt_file)
         _need(w, receipt.get("policy_revision") == rev[0] and
               receipt.get("policy_sha256") == sha[0] and
               receipt.get("candidate_tree") == w.git(repo, "rev-parse", integ + "^{tree}").stdout.strip() and
@@ -275,26 +428,115 @@ def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool) -> 
     else:
         _need(w, allow_legacy or receipt_file.is_file(),
               "legacy integration requires explicit operator allowance")
+    return tip
 
 
 def _require_operator(w) -> None:
     _need(w, sys.stdin.isatty() and sys.stdout.isatty(),
           "local interactive operator terminal required; not a mailbox command")
     _need(w, platform.system() == "Darwin", "retirement is macOS operator-only")
-    _need(w, not os.environ.get("_LOCAL_EXECUTOR_NESTED_VALIDATION"), "bridge process cannot retire worktrees")
-    # The known production service must not be loaded, even if currently idle.
-    cmd = ["/bin/launchctl", "print", f"gui/{os.getuid()}/net.laurenzo.local-executor-bridge"]
-    cp = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        check=False, timeout=15)
-    _need(w, cp.returncode != 0, "production bridge LaunchAgent is loaded; stop via operator procedure")
-    processes = subprocess.run(["/bin/ps", "-axo", "command="], stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, check=False, timeout=20)
-    _need(w, processes.returncode == 0 and not processes.stderr,
-          "cannot verify bridge process quiescence")
-    _need(w, not any(re.search(rb"(?:^|[\s/])bridge\.py\s+daemon(?:\s|$)", line)
-                     for line in processes.stdout.splitlines()),
-          "bridge daemon process still running")
+    _need(w, not any(os.environ.get(key) for key in (
+          "_LOCAL_EXECUTOR_NESTED_VALIDATION", "CHATGPT_SHELL_BRIDGE_REQUEST_ID",
+          "LOCAL_EXECUTOR_CALLER_BRIDGE_INSTANCE_ID", "LOCAL_EXECUTOR_CALLER_STATE_DIR",
+          "LOCAL_EXECUTOR_CALLER_DRIVE_ROOT_FOLDER_ID")),
+          "bridge process cannot retire worktrees")
+    import v6_consolidate as v6
+    host = v6.Host()
+    try:
+        v6.verify_operator_context(host)
+        loaded = host.launchctl_list()
+        # A failed launchctl query is never evidence of absence. The canonical
+        # host adapter checks the exit status and filters known bridge labels.
+        _need(w, not loaded, "production or legacy bridge LaunchAgent is loaded; stop via operator procedure")
+        processes = host.processes()
+        _need(w, not any(v6.DAEMON_RE.search(command)
+                         for _, _, command in processes.values()),
+              "bridge daemon process still running")
+    except (v6.Hold, OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise w.WorkspaceError("cannot establish independent operator quiescence: " + str(exc)) from exc
     _need(w, Path("/usr/sbin/lsof").is_file(), "lsof unavailable for open-handle check")
+
+
+def _check_quiescent_state(w, state: Path) -> None:
+    import v6_consolidate as v6
+    _state_directory(w, state, state)
+    _need(w, not state.stat().st_mode & 0o077, "production journal is not private")
+    try:
+        journal = v6.journal_activity(state)
+        approvals = v6.approval_activity(state, time.time())
+    except (v6.Hold, OSError, ValueError) as exc:
+        raise w.WorkspaceError("cannot inspect live retirement state: " + str(exc)) from exc
+    _need(w, not journal["active_markers"] and not journal["started_unfinished"],
+          "production journal has active or unfinished STARTED requests")
+    _need(w, not approvals["unexpired"] and not approvals["unverifiable"],
+          "production journal has actionable or unverifiable approvals")
+
+
+@contextmanager
+def _operator_mutation(w, state: Path):
+    """Serialize retirement with the canonical independent migration controller."""
+    import v6_consolidate as v6
+    home = Path.home().resolve()
+    _need(w, state == home / ".local/state/chatgpt-shell-bridge",
+          "retirement requires the canonical production journal")
+    try:
+        with v6.operator_mutation_guard(home):
+            _require_operator(w)
+            _check_quiescent_state(w, state)
+            yield
+    except (v6.Hold, OSError, ValueError) as exc:
+        raise w.WorkspaceError("independent operator mutation held: " + str(exc)) from exc
+
+
+def _review_identity(w, state: Path, job: dict, repo: Path, wt: Path, stats: dict,
+                     tip: str, allowed_root: Path) -> dict:
+    """Bind local confirmation to the exact checkout, receipt and remote evidence."""
+    info = wt.lstat()
+    _need(w, stat.S_ISDIR(info.st_mode), "worktree identity changed")
+    receipt = w._receipt_file(state, job["job_id"])
+    digest = (hashlib.sha256(_state_bytes(w, state, receipt)).hexdigest()
+              if receipt.is_file() else None)
+    _need(w, not receipt.is_symlink(), "symlinked integration receipt")
+    return {"worktree_device": info.st_dev, "worktree_inode": info.st_ino,
+            "receipt_sha256": digest, "canonical_tip": tip, "inspection": stats,
+            "repo_git_config_sha256": _review_git_configuration(w, repo, allowed_root),
+            "worktree_git_config_sha256": _review_git_configuration(w, wt, allowed_root)}
+
+
+def _interactive_confirmation(w, job: dict, repo: Path, wt: Path, stats: dict,
+                              receipt_present: bool, identity: dict) -> None:
+    # The human authorisation is read from the actual controlling terminal,
+    # never from a mailbox, redirected stdin, argument or generated token.
+    review = {"job_id": job["job_id"], "repository": str(repo), "worktree": str(wt),
+              "checkpoint": job["last_remote_checkpoint"],
+              "integration_commit": job["integration_commit"],
+              "receipt_present": receipt_present, "inspection": stats,
+              "review_identity": identity,
+              "effect": "remove this one checkout; preserve local/remote refs, receipts and LFS store"}
+    expected = "RETIRE " + job["job_id"]
+    with open("/dev/tty", "w", encoding="utf-8", buffering=1) as tty:
+        tty.write(json.dumps(review, sort_keys=True, indent=2) + "\n")
+        tty.write("Type " + expected + " to approve this exact inspected job, or anything else to cancel: ")
+        tty.flush()
+    with open("/dev/tty", "r", encoding="utf-8") as tty:
+        answer = tty.readline(160)
+    _need(w, answer.rstrip("\r\n") == expected, "operator cancelled exact-job retirement")
+
+
+def _volume_available(path: Path) -> int | None:
+    try:
+        info = os.statvfs(path)
+        return info.f_bavail * info.f_frsize
+    except OSError:
+        return None
+
+
+def _volume_measurement(before: int | None, after: int | None) -> dict:
+    if before is None or after is None:
+        return {"status": "unavailable", "attribution": "not_measured"}
+    return {"status": "observed", "available_before_bytes": before,
+            "available_after_bytes": after, "available_delta_bytes": after - before,
+            "attribution": "volume_observation_only_not_exclusive_to_retirement"}
 
 
 def _check_handles(w, wt: Path) -> None:
@@ -310,7 +552,7 @@ def _reconcile_removal_intent(w, args, state: Path) -> dict | None:
     This cannot begin a deletion; a missing directory with no durable intent
     remains an unresolved preservation incident rather than a success.
     """
-    job = w.load_job(state, args.job)
+    job = _load_exact_job(w, state, args.job)
     intent = job.get("retirement_intent")
     if not intent or job.get("worktree_released_at"):
         return None
@@ -341,16 +583,19 @@ def _reconcile_removal_intent(w, args, state: Path) -> dict | None:
     job["retirement_reconciled_at"] = w.now_iso()
     job["gc_remote_deleted"] = False
     job["retirement_audit"] = intent.get("inspection", {})
+    job["retirement_audit"]["volume_measurement"] = {
+        "status": "unavailable", "attribution": "interrupted_operation_not_measured"}
     job.pop("retirement_intent", None)
     w.save_job(state, job)
     return {"job": args.job, "retired": True, "reconciled_after_interruption": True,
             "local_branch_kept": True, "remote_branch_kept": True,
-            "receipt_kept": True, "lfs_store_kept": True}
+            "receipt_kept": receipt.is_file(), "lfs_store_kept": True,
+            "metadata": job["retirement_audit"]}
 
 
 def _restore_interrupted_lock(w, args, state: Path) -> None:
     """Re-lock an exact worktree left unlocked by process termination."""
-    job = w.load_job(state, args.job)
+    job = _load_exact_job(w, state, args.job)
     intent = job.get("retirement_intent")
     if not intent or job.get("worktree_released_at"):
         return
@@ -380,22 +625,38 @@ def _restore_interrupted_lock(w, args, state: Path) -> None:
 def _retire_locked(w, args, state: Path) -> dict:
     job, repo, wt = _snapshot(w, state, args.job, args.repo,
                               args.retention_days, args.allow_legacy)
-    _check_remote(w, state, job, repo, args.allow_legacy)
-    stats = _check_checkout(w, repo, wt)
+    allowed_root = Path(getattr(args, "allowed_root", None) or repo.parent)
+    tip = _check_remote(w, state, job, repo, args.allow_legacy, allowed_root=allowed_root)
+    stats = _check_checkout(w, repo, wt, allowed_root=allowed_root)
     _check_handles(w, wt)
     _require_operator(w)
-    # Recheck state and open handles immediately before unlock/remove.
-    _check_checkout(w, repo, wt)
+    identity = _review_identity(w, state, job, repo, wt, stats, tip, allowed_root)
+    if getattr(args, "interactive_confirm", False):
+        _interactive_confirmation(w, job, repo, wt, stats,
+                                  identity["receipt_sha256"] is not None, identity)
+    # The entire exact identity and all preservation checks must still hold
+    # after the operator's review. No stale approval may authorise a new job.
+    current, current_repo, current_wt = _snapshot(
+        w, state, args.job, args.repo, args.retention_days, args.allow_legacy)
+    _need(w, current == job and current_repo == repo and current_wt == wt,
+          "exact job metadata or checkout identity changed after inspection")
+    stats = _check_checkout(w, repo, wt, allowed_root=allowed_root)
     _check_handles(w, wt)
-    _check_remote(w, state, job, repo, args.allow_legacy)
+    tip = _check_remote(w, state, job, repo, args.allow_legacy, allowed_root=allowed_root)
     _require_operator(w)
+    _check_quiescent_state(w, state)
+    _need(w, _review_identity(w, state, current, repo, wt, stats, tip, allowed_root) == identity,
+          "retirement preservation evidence changed after inspection")
+    before = _volume_available(wt.parent)
     # A durable exact-job intent is written only *after* all validation.
     # If interrupted between Git removal and final metadata commit, the
     # operator can reconcile absence without resubmitting the deletion.
     job["retirement_intent"] = {"job_id": args.job,
         "checkpoint": job["last_remote_checkpoint"],
         "integration_commit": job["integration_commit"],
-        "inspection": stats, "created_at": w.now_iso()}
+        "inspection": stats, "review_identity": identity,
+        "volume_available_before_bytes": before,
+        "created_at": w.now_iso()}
     w.save_job(state, job)
     w.git(repo, "worktree", "unlock", str(wt))
     try:
@@ -420,28 +681,44 @@ def _retire_locked(w, args, state: Path) -> dict:
     job["gc_remote_deleted"] = False
     job["retirement_audit"] = {"tracked": stats["tracked"], "lfs_objects": stats["lfs_objects"],
                                "verified_lfs_bytes": stats["verified_lfs_bytes"],
-                               "lfs_pointer_only": stats["lfs_pointer_only"]}
+                               "lfs_pointer_only": stats["lfs_pointer_only"],
+                               "volume_measurement": _volume_measurement(
+                                   before, _volume_available(wt.parent))}
     w.save_job(state, job)
     return {"job": args.job, "retired": True, "metadata": job["retirement_audit"],
             "local_branch_kept": True, "remote_branch_kept": True,
-            "receipt_kept": True, "lfs_store_kept": True}
+            "receipt_kept": receipt.is_file(), "lfs_store_kept": True}
 
 
 def gc_jobs(args, w):
     """Maintenance entry point. No broad delete; one exact audited job only."""
     if not getattr(args, "enable_maintenance_gc", False):
         raise w.WorkspaceError("destructive workspace GC is frozen; local operator must opt in")
-    _need(w, bool(getattr(args, "job", None)) and bool(getattr(args, "repo", None)),
-          "exact --repo and --job required; repository-wide GC is prohibited")
+    _need(w, isinstance(getattr(args, "job", None), str) and
+          JOB_ID.fullmatch(args.job) is not None and bool(getattr(args, "repo", None)),
+          "exact --repo and --job required; exact safe job ID required; repository-wide GC is prohibited")
     _need(w, not getattr(args, "delete_remote_branch", False),
           "remote branch deletion prohibited during retirement")
-    _need(w, getattr(args, "confirm_job", None) == args.job,
-          "explicit --confirm-job matching exact job ID is required")
+    interactive = getattr(args, "interactive_confirm", False)
+    if interactive:
+        _need(w, getattr(args, "confirm_job", None) is None,
+              "interactive review cannot be combined with prefilled --confirm-job")
+    else:
+        _need(w, getattr(args, "confirm_job", None) == args.job,
+              "explicit --confirm-job matching exact job ID is required")
     _require_operator(w)
     state = w.state_root(args.state_dir)
-    lock = w._lock(state / "workspaces" / "locks" / f"job-{args.job}.lock", nonblocking=True)
-    try:
+    with _operator_mutation(w, state):
         try:
+            lock = _retirement_job_lock(w, state, args.job)
+        except (OSError, ValueError) as exc:
+            raise w.WorkspaceError("cannot acquire exact retirement job lock safely") from exc
+        try:
+            if interactive:
+                # Interrupted deletion has a different recovery workflow.
+                # Do not reinterpret a new UI confirmation as recovery approval.
+                _need(w, not _load_exact_job(w, state, args.job).get("retirement_intent"),
+                      "interrupted retirement requires independent operator reconciliation")
             recovered = _reconcile_removal_intent(w, args, state)
             if recovered is not None:
                 return [recovered]
@@ -451,8 +728,8 @@ def gc_jobs(args, w):
             raise
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
             raise w.WorkspaceError("retirement inspection failed; no success claimed: " + str(exc)) from exc
-    finally:
-        lock.close()
+        finally:
+            lock.close()
 
 
 def lifecycle_status(args, w) -> dict:

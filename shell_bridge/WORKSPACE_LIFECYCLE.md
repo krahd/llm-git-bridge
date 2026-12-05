@@ -68,6 +68,34 @@ python3 shell_bridge/workspace.py --state-dir "$HOME/.local/state/chatgpt-shell-
   --job EXACT_JOB_ID --confirm-job EXACT_JOB_ID --enable-maintenance-gc
 ```
 
+### No-copy operator handoff
+
+After a qualified release is installed, the maintenance app's **Open retirement
+Terminal** action reveals its manifest-verified `Retire One Workspace.command`
+in Finder. Double-click the file locally after the bridge has been independently
+unloaded using the existing operator procedure. No shell commands or job IDs
+are copied from a conversation. The console verifies the exact registered and
+directly qualified release, offers at most 100 metadata-only age candidates,
+and asks the operator to select one. The existing GC gate then performs all
+preservation checks and requests the exact typed job confirmation. It does not
+stop or restart the service, reconcile interrupted deletions, offer a legacy
+override, or authorise any action from a mailbox. Service quiescence and
+restoration remain separate operator procedures.
+
+For interactive review, replace the prefilled `--confirm-job EXACT_JOB_ID`
+with `--interactive-confirm`. The tool runs the preservation inspection first,
+then displays the exact repository, checkout, checkpoint, integration SHA and
+inspection summary in the actual controlling terminal. The operator must type
+`RETIRE EXACT_JOB_ID`. It repeats the identity, preservation, handle, and
+quiescence checks after the confirmation. Interactive review cannot reconcile
+an interrupted deletion; use the explicit recovery procedure instead.
+
+A successful retirement records the signed before/after available-volume
+byte difference, when available. This is a filesystem observation, not an
+exclusive attribution of disk space reclaimed by that worktree; snapshots,
+clones and concurrent processes may affect it. Interrupted retirements do not
+invent a measurement or claim a nonexistent historical receipt.
+
 For a genuinely pre-receipt integration, `--allow-legacy` is possible only
 with separate explicit consent. The integration must have matching canonical
 trailers and exact remote checkpoint. A **modern** integration lacking its

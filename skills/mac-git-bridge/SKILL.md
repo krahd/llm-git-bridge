@@ -66,7 +66,7 @@ the actual blocker. Never substitute an unbounded `system` command or
 launch bridge maintenance through its own mailbox. The separate
 operator-owned native maintenance app (only after Mac acceptance) handles
 private canonical GitHub staging, census, reviewed migration/verification
-and rollback. Exact-job worktree destruction remains under its independent
+and rollback. The installed maintenance app may reveal its fixed, manifest-verified retirement Terminal launcher, but cannot authorise deletion. Exact-job worktree destruction remains under its independent
 operator-only guard. See
 [operator operations](../../docs/CONVERSATION_FIRST_MAC_OPERATIONS.md).
 
