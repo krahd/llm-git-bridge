@@ -260,7 +260,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
 
     private func append(_ text: String) {
         DispatchQueue.main.async {
-            self.output.string += text + "\n"
+            self.output.string = String((self.output.string + text + "\n").suffix(2_100_000))
             self.output.scrollToEndOfDocument(nil)
         }
     }
@@ -277,35 +277,9 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         let invocation = ["-I", "-S", "-B", "-c", launcher, script] + arguments
         append("Executing reviewed local operation: " + arguments.first! + "\n")
         DispatchQueue.global(qos: .userInitiated).async {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: self.python)
-            task.arguments = invocation
-            task.currentDirectoryURL = self.release.base
-            task.standardInput = FileHandle.nullDevice
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            task.standardError = pipe
-            let capture = BoundedCapture()
-            pipe.fileHandleForReading.readabilityHandler = { handle in capture.consume(handle) }
-            // Do not inherit credential-bearing environment from a caller.
-            task.environment = [
-                "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                "HOME": NSHomeDirectory(),
-                "PYTHONDONTWRITEBYTECODE": "1"
-            ]
-            var status: Int32 = 3
-            var message = ""
-            do {
-                try task.run()
-                pipe.fileHandleForWriting.closeFile()
-                task.waitUntilExit()
-                let result = capture.finish()
-                status = result.1 ? task.terminationStatus : 3
-                message = result.1 ? result.0 : "HOLD: incomplete or oversized output; reconcile before retry."
-            } catch {
-                message = "HOLD: failed to start operator controller: " + error.localizedDescription
-            }
-            pipe.fileHandleForReading.readabilityHandler = nil
+            let (status, message) = runControllerProcess(
+                executable: URL(fileURLWithPath: self.python), arguments: invocation,
+                directory: self.release.base, home: NSHomeDirectory())
             DispatchQueue.main.async {
                 self.busy = false
                 self.append("Exit code: \(status)\n" + message)
@@ -582,6 +556,42 @@ private final class BoundedCapture {
         return (String(decoding: bytes, as: UTF8.self), complete && !overflow)
     }
 }
+// Shared with the disposable native diagnostics regression. The production
+// caller accepts only verified release scripts and an exact pinned interpreter.
+private func runControllerProcess(executable: URL, arguments: [String],
+                                  directory: URL, home: String) -> (Int32, String) {
+    let task = Process()
+    task.executableURL = executable
+    task.arguments = arguments
+    task.currentDirectoryURL = directory
+    task.standardInput = FileHandle.nullDevice
+    let pipe = Pipe()
+    task.standardOutput = pipe
+    task.standardError = pipe
+    let capture = BoundedCapture()
+    pipe.fileHandleForReading.readabilityHandler = { handle in capture.consume(handle) }
+    // Do not inherit credential-bearing environment from a caller.
+    task.environment = [
+        "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": home,
+        "PYTHONDONTWRITEBYTECODE": "1"
+    ]
+    var status: Int32 = 3
+    var message = ""
+    do {
+        try task.run()
+        pipe.fileHandleForWriting.closeFile()
+        task.waitUntilExit()
+        let result = capture.finish()
+        status = result.1 ? task.terminationStatus : 3
+        message = result.1 ? result.0 : "HOLD: incomplete or oversized output; reconcile before retry.\n" + String(result.0.suffix(8192))
+    } catch {
+        message = "HOLD: failed to start operator controller: " + error.localizedDescription
+    }
+    pipe.fileHandleForReading.readabilityHandler = nil
+    return (status, message)
+}
+
 // Read-only check of precisely the GUI startup identity, plus the private plan.
 if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--verify-staged" {
     var diagnostics: [String] = []

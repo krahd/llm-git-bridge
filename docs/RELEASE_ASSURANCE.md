@@ -60,3 +60,7 @@ tested solely from the rehearsal. Source merge requires adversarial review
 and exact-head required jobs; operator notification additionally requires
 the exact-main push jobs and bootstrap packaging. Unresolved material defects
 or missing relevant deployment evidence block deployment.
+
+## Recovery and diagnostic regressions
+
+The fake-host migration interruption matrix exercises twelve durable boundaries, including before the first service mutation, archive intent, pre-bootstrap seal, and post-bootstrap verification. It must preserve registration bytes and historical journal records, refuse replay of an unresolved migration or rollback, and permit only the sealed pre-bootstrap inverse with separate review. The actual native Foundation process runner is exercised with a failing fixed child, merged stdout/stderr, oversize refusal, and failed launch. These are not a live cutover or a GUI input test. Historical incomplete consolidation runs require explicit local reconciliation, not a new migration attempt.
