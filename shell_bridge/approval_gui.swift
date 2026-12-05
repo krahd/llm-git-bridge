@@ -318,9 +318,10 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
         let unavailable = "Daemon heartbeat: unavailable — running build unconfirmed"
         let root = approvalRoot.deletingLastPathComponent()
         let url = root.appendingPathComponent("health.json")
-        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
-        guard root.path.hasPrefix(home.path + "/"),
-              root.resolvingSymlinksInPath().path == root.standardizedFileURL.path else { return unavailable }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        guard root.path.hasPrefix(home.path + "/"), let resolved = realpath(root.path, nil) else { return unavailable }
+        defer { free(resolved) }
+        guard String(validatingUTF8: resolved) == root.path else { return unavailable }
         var node = root
         while node.path != home.path {
             var info = stat()

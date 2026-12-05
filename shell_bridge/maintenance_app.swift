@@ -47,31 +47,41 @@ private struct ReleaseIdentity {
         return system && owner == 0 && (group == 0 || group == 80) &&
             (mode & 0o002) == 0 && within(path, "/Library/Frameworks/Python.framework")
     }
+    // Match Python pathlib.resolve() using POSIX paths, not Foundation URL
+    // standardisation (which can rewrite /private/var into /var).
+    static func canonical(_ path: String) -> String? {
+        guard path.hasPrefix("/"), let ptr = realpath(path, nil) else { return nil }
+        defer { free(ptr) }
+        return String(validatingUTF8: ptr)
+    }
     static func dirs(_ url: URL, anchor: URL, system: Bool = false, privateLeaf: Bool = false,
                      report: (String) -> Void = { _ in }) -> Bool {
-        let path = url.standardizedFileURL.path
-        guard within(path, anchor.path), url.resolvingSymlinksInPath().standardizedFileURL.path == path else { return false }
-        var node = url.standardizedFileURL
+        let path = url.path
+        let boundary = anchor.path
+        guard within(path, boundary), canonical(path) == path else {
+            report("Noncanonical or out-of-scope directory: " + path); return false
+        }
+        var node = path
         while true {
             var st = stat()
-            guard lstat(node.path, &st) == 0, (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+            guard lstat(node, &st) == 0, (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
                   st.st_uid == getuid() || (system && st.st_uid == 0),
-                  trustedMode(node.path, owner: st.st_uid, group: st.st_gid, mode: st.st_mode,
-                              system: system, privateFile: privateLeaf && node.path == path) else {
-                report("Directory ownership or mode rejected: " + node.path); return false
+                  trustedMode(node, owner: st.st_uid, group: st.st_gid, mode: st.st_mode,
+                              system: system, privateFile: privateLeaf && node == path) else {
+                report("Directory ownership or mode rejected: " + node); return false
             }
-            if node.path == anchor.path { return true }
-            let parent = node.deletingLastPathComponent()
-            guard parent.path != node.path else { return false }
+            if node == boundary { return true }
+            let parent = (node as NSString).deletingLastPathComponent
+            guard !parent.isEmpty, parent != node else { return false }
             node = parent
         }
     }
     static func read(_ url: URL, anchor: URL, limit: Int, privateFile: Bool = false, system: Bool = false,
                      report: (String) -> Void = { _ in }) -> Data? {
-        guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.standardizedFileURL.path,
+        guard canonical(url.path) == url.path,
               dirs(url.deletingLastPathComponent(), anchor: anchor, system: system, report: report) else { report("Unsafe file path: " + url.path); return nil }
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { report("Cannot open: " + url.path); return nil }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var st = stat()
@@ -109,8 +119,8 @@ private struct ReleaseIdentity {
               manifest["config_sha256"] as? String == sha(cfgBytes), let cfg = json(cfgBytes),
               let root = cfg["allowed_root"] as? String, root.hasPrefix("/"),
               let state = cfg["state_dir"] as? String, state.hasPrefix("/"),
-              URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL.path == root,
-              URL(fileURLWithPath: state).resolvingSymlinksInPath().standardizedFileURL.path == state,
+              canonical(root) == root,
+              canonical(state) == state,
               separate(root, base.path), separate(root, cfgPath.deletingLastPathComponent().path),
               separate(root, state), separate(root, home.appendingPathComponent("Library/Application Support/llm-git-bridge").path) else { report("Release manifest, private configuration or root identity rejected"); return nil }
         var plists: [String: Data] = [:]
@@ -127,7 +137,7 @@ private struct ReleaseIdentity {
               let runtime = read(URL(fileURLWithPath: python), anchor: URL(fileURLWithPath: "/"), limit: 128 * 1024 * 1024, system: true, report: report),
               manifest["maintenance_python_sha256"] as? String == sha(runtime),
               let args = launch["ProgramArguments"] as? [String], args.count == 5,
-              URL(fileURLWithPath: args[0]).resolvingSymlinksInPath().path == python,
+              canonical(args[0]) == python,
               Array(args.dropFirst()) == [base.appendingPathComponent("bridge.py").path, "daemon", "--config", cfgPath.path],
               launch["Label"] as? String == "net.laurenzo.local-executor-bridge" else { report("Interpreter digest or LaunchAgent identity rejected"); return nil }
         let fixed = [
@@ -143,10 +153,13 @@ private struct ReleaseIdentity {
         return ReleaseIdentity(home: home, base: base, commit: commit, digest: sha(bytes), python: python, root: root, state: state)
     }
     static func currentBundle(report: (String) -> Void) -> ReleaseIdentity? {
-        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().standardizedFileURL
+        guard let homePath = canonical(NSHomeDirectory()) else {
+            report("Cannot resolve operator home"); return nil
+        }
+        let home = URL(fileURLWithPath: homePath, isDirectory: true)
         guard let commit = Bundle.main.infoDictionary?["MaintenanceSourceCommit"] as? String,
               let verified = verify(home: home, commit: commit, report: report),
-              Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path == verified.bundle.path,
+              canonical(Bundle.main.bundleURL.path) == verified.bundle.path,
               Bundle.main.bundleIdentifier == "net.laurenzo.local-executor-maintenance." + commit else {
             report("Operator application bundle or release identity rejected")
             return nil

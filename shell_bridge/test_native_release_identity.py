@@ -66,8 +66,13 @@ func test() {
     precondition(!ReleaseIdentity.trustedMode(python, owner: 0, group: 80, mode: 0o775, system: true, privateFile: true))
     precondition(!ReleaseIdentity.trustedMode("/Library/Frameworks/Python.framework-evil", owner: 0, group: 80, mode: 0o775, system: true))
     var messages: [String] = []
+    precondition(ReleaseIdentity.canonical(home.path) == home.path)
+    precondition(ReleaseIdentity.dirs(home, anchor: home))
     let verified = ReleaseIdentity.verify(home: home, commit: commit, report: { messages.append($0) })
     if verified == nil { fputs(messages.joined(separator: "\n") + "\n", stderr); exit(1) }
+    let alias = home.appendingPathComponent("alias")
+    try! FileManager.default.createSymbolicLink(at: alias, withDestinationURL: verified!.base)
+    precondition(!ReleaseIdentity.dirs(alias, anchor: home))
     let artifact = verified!.base.appendingPathComponent("workspace.py")
     try! Data("tampered".utf8).write(to: artifact)
     precondition(ReleaseIdentity.verify(home: home, commit: commit) == nil)
