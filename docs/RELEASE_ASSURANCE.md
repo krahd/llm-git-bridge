@@ -64,3 +64,7 @@ or missing relevant deployment evidence block deployment.
 ## Recovery and diagnostic regressions
 
 The fake-host migration interruption matrix exercises twelve durable boundaries, including before the first service mutation, archive intent, pre-bootstrap seal, and post-bootstrap verification. It must preserve registration bytes and historical journal records, refuse replay of an unresolved migration or rollback, and permit only the sealed pre-bootstrap inverse with separate review. The actual native Foundation process runner is exercised with a failing fixed child, merged stdout/stderr, oversize refusal, and failed launch. These are not a live cutover or a GUI input test. Historical incomplete consolidation runs require explicit local reconciliation, not a new migration attempt.
+
+## Historical recovery layouts
+
+Rehearse the legacy 0755 intermediate consolidation directory with private historical runs. The native permission review may tighten only the exact operator-owned directory inode from 0755 to 0700; never recursively chmod, chown, modify recovery evidence or certify an unresolved run. Reject stale review and redirected or writable paths. The installed CLI rehearsal verifies preservation of all historical children. The recovery-history gate remains separate.

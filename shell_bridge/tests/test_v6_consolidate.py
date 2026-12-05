@@ -540,6 +540,48 @@ class MigrationTests(unittest.TestCase):
             vc.migrate(self.fx.plan(),self.fingerprint(),self.fx.home,self.fx.host)
         self.assertEqual(self.fx.host.calls,calls)
 
+    def test_legacy_recovery_vault_permissions_are_repaired_only_after_review(self):
+        vault = vc.recovery_vault(self.fx.home, create=True)
+        run = vault / "20261025T100431Z"
+        run.mkdir(mode=0o700)
+        evidence = run / "events.jsonl"
+        write_private(evidence, b'{"event":"historical sentinel"}\n')
+        vault.chmod(0o755)
+        root = Path(self.fx.release_config["allowed_root"])
+        with self.assertRaisesRegex(vc.Hold, "not private and owned"):
+            vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, self.fx.host)
+        self.assert_no_service_mutation()
+        review = vc.recovery_permissions_preview(self.fx.home, root)
+        self.assertEqual(review["current_mode"], "0755")
+        with self.assertRaisesRegex(vc.Hold, "stale"):
+            vc.repair_recovery_permissions(self.fx.home, root, "0"*64)
+        self.assertEqual(vault.stat().st_mode & 0o777, 0o755)
+        result = vc.repair_recovery_permissions(self.fx.home, root, review["fingerprint"])
+        self.assertTrue(result["changed"])
+        self.assertEqual(vault.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(evidence.read_bytes(), b'{"event":"historical sentinel"}\n')
+        self.assertEqual(run.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.fx.host.calls, [])
+        with self.assertRaisesRegex(vc.Hold, "stale"):
+            vc.repair_recovery_permissions(self.fx.home, root, review["fingerprint"])
+        # Repair must never certify or silently discard unresolved history.
+        with self.assertRaises(vc.Hold):
+            vc.require_reconciled_runs(self.fx.home)
+
+    def test_recovery_permission_review_rejects_unsafe_mode_and_symlink(self):
+        vault = vc.recovery_vault(self.fx.home, create=True)
+        root = Path(self.fx.release_config["allowed_root"])
+        for mode in (0o775, 0o750, 0o777):
+            vault.chmod(mode)
+            with self.assertRaises(vc.Hold):
+                vc.recovery_permissions_preview(self.fx.home, root)
+        vault.chmod(0o700)
+        displaced = vault.with_name("displaced")
+        vault.rename(displaced)
+        vault.symlink_to(displaced)
+        with self.assertRaises((vc.Hold, OSError)):
+            vc.recovery_permissions_preview(self.fx.home, root)
+
     def test_operator_mutation_lock_blocks_second_operator(self):
         with vc.operator_mutation_guard(self.fx.home):
             with self.assertRaisesRegex(vc.Hold, "another independent operator"):

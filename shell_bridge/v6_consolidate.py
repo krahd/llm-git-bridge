@@ -862,6 +862,75 @@ RECOVERY_FILES = ("plan.json", "census-before.json", "census-stopped.json",
                   "recovery-actions.jsonl", "indeterminate-ledger.json")
 
 
+@contextmanager
+def _open_recovery_vault_for_review(home: Path, root: Path):
+    """Pin the one managed vault via directory FDs; never follow symlinks."""
+    home = home.resolve(strict=True)
+    vault = home / "Library/Application Support/llm-git-bridge/consolidation"
+    if (not root.is_absolute() or root.resolve(strict=True) != root
+            or vault.is_relative_to(root) or root.is_relative_to(vault)):
+        raise Hold("operator recovery vault overlaps agent root or root is redirected")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(home, flags)
+    try:
+        for part in vault.relative_to(home).parts:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            meta = os.fstat(fd)
+            if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+                raise Hold("unsafe recovery path owner or writable ancestor: " + part)
+        meta = os.fstat(fd)
+        mode = stat.S_IMODE(meta.st_mode)
+        if mode not in (0o700, 0o755):
+            raise Hold("unsupported recovery vault mode: " + oct(mode))
+        if vault.resolve(strict=True) != vault:
+            raise Hold("recovery vault redirected")
+        actual = vault.lstat()
+        if (actual.st_dev, actual.st_ino) != (meta.st_dev, meta.st_ino):
+            raise Hold("recovery vault identity changed")
+        yield vault, fd, meta
+    finally:
+        os.close(fd)
+
+
+def _vault_permission_report(vault: Path, meta) -> dict:
+    report = {"kind": "recovery_vault_permissions", "path": str(vault),
+              "device": meta.st_dev, "inode": meta.st_ino, "owner": meta.st_uid,
+              "group": meta.st_gid, "current_mode": format(stat.S_IMODE(meta.st_mode), "04o"),
+              "target_mode": "0700",
+              "effect": "Tighten only this directory; no recursive changes, no service changes."}
+    report["fingerprint"] = sha256(json.dumps(report, sort_keys=True).encode())
+    return report
+
+
+def recovery_permissions_preview(home: Path, root: Path) -> dict:
+    with _open_recovery_vault_for_review(home, root) as (vault, fd, meta):
+        return _vault_permission_report(vault, meta)
+
+
+def repair_recovery_permissions(home: Path, root: Path, fingerprint: str) -> dict:
+    with _open_recovery_vault_for_review(home, root) as (vault, fd, meta):
+        report = _vault_permission_report(vault, meta)
+        if report["fingerprint"] != fingerprint:
+            raise Hold("recovery permission review is stale; no change made")
+        # No service control or journal edit. Only narrow an existing
+        # operator-owned 0755 directory to 0700, on the reviewed inode.
+        if stat.S_IMODE(meta.st_mode) == 0o755:
+            os.fchmod(fd, 0o700)
+            os.fsync(fd)
+        after = os.fstat(fd)
+        current = vault.lstat()
+        if (stat.S_IMODE(after.st_mode) != 0o700
+                or (current.st_dev, current.st_ino) != (after.st_dev, after.st_ino)
+                or after.st_uid != meta.st_uid or after.st_gid != meta.st_gid):
+            raise Hold("recovery permission change requires reconciliation")
+        _private_recovery_dir(home.resolve(), vault)
+        return {"status": "recovery_permissions_verified", "path": str(vault),
+                "mode": "0700", "changed": report["current_mode"] == "0755",
+                "service_changes": False}
+
+
 def _private_recovery_dir(home: Path, path: Path) -> None:
     if not path.is_absolute() or home not in path.parents or path.resolve() != path:
         raise Hold("redirected or foreign operator recovery directory")
@@ -871,7 +940,9 @@ def _private_recovery_dir(home: Path, path: Path) -> None:
         meta = node.lstat()
         if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid()
                 or meta.st_mode & (0o077 if node == path else 0o022)):
-            raise Hold("operator recovery directory is not private and owned")
+            raise Hold("operator recovery directory is not private and owned: " + str(node) +
+                       " (mode " + format(stat.S_IMODE(meta.st_mode), "04o") +
+                       ", uid " + str(meta.st_uid) + ")")
 
 
 def recovery_vault(home: Path, *, create: bool = False) -> Path:

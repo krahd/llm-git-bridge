@@ -230,7 +230,8 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Migrate reviewed release", #selector(migrate)),
             ("Verify installed owner", #selector(verify)),
             ("Review rollback", #selector(rollback)),
-            ("Review worktree candidates", #selector(candidates))
+            ("Review worktree candidates", #selector(candidates)),
+            ("Review recovery permissions", #selector(recoveryPermissions))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
@@ -477,6 +478,31 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         let digest = ReleaseIdentity.sha(data)
         process(stageScript, ["verify-reviewed", "--expected", commit,
                               "--plan", plan.path, "--plan-sha256", digest])
+    }
+
+    @objc private func recoveryPermissions() {
+        guard let commit = selectedReleaseCommit(), let data = release.planBytes() else {
+            append("HOLD: select an exact reviewed release plan first."); return
+        }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let args = ["--expected", commit, "--plan", release.plan.path, "--plan-sha256", digest]
+        process(stageScript, ["recovery-permissions-preview"] + args) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  value["kind"] as? String == "recovery_vault_permissions",
+                  let fingerprint = value["fingerprint"] as? String,
+                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+                  value["target_mode"] as? String == "0700" else {
+                self.append("HOLD: no verified permission review."); return
+            }
+            if value["current_mode"] as? String == "0700" {
+                self.append("Recovery vault is already private. Historical run checks still apply.")
+                return
+            }
+            guard self.review("Tighten only the reviewed recovery directory?", report) else { return }
+            self.process(self.stageScript, ["recovery-permissions-repair"] + args +
+                         ["--fingerprint", fingerprint])
+        }
     }
 
     @objc private func rollback() {
