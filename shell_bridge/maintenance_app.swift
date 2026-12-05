@@ -496,7 +496,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                 self.append("HOLD: no verified permission review."); return
             }
             if value["current_mode"] as? String == "0700" {
-                self.append("Recovery vault is already private. Historical run checks still apply.")
+                self.append("Recovery vault is already private. Review the history status above; unresolved runs block migration.")
                 return
             }
             guard self.review("Tighten only the reviewed recovery directory?", report) else { return }

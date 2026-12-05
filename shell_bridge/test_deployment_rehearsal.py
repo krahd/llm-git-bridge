@@ -235,6 +235,8 @@ exit 98
             return json.loads(out.getvalue())
     review = permission_command("recovery-permissions-preview")
     require(review["current_mode"]=="0755","legacy mode not reproduced")
+    require(review["history_all_reconciled"] is True and
+            review["history"][0]["status"]=="terminal","legacy completed run not recognised")
     try:
         permission_command("recovery-permissions-repair",("--fingerprint","0"*64))
     except installed.v6.Hold:

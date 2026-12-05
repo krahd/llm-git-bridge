@@ -605,37 +605,53 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
                                qualified_identity=qualified_identity)
 
 
-def require_reconciled_runs(home: Path) -> None:
-    """A new review is not permission to replay an interrupted mutation."""
-    vault = recovery_vault(home)
+def recovery_history_review(home: Path, vault: Path) -> list[dict]:
+    """Metadata-only history status, using the same admission rule as migration."""
     entries = list(vault.iterdir())
     if len(entries) > 1000:
         raise Hold("operator recovery history requires bounded reconciliation")
+    records = []
     for run in sorted(entries):
         if run.name == ".operator.lock":
             continue
+        record = {"run": run.name, "status": "unresolved", "last_event": None}
+        records.append(record)
         if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", run.name):
-            raise Hold("unknown operator recovery entry; reconcile: " + run.name)
-        _private_recovery_dir(home, run)
+            record["reason"] = "unknown recovery entry"
+            continue
         try:
+            _private_recovery_dir(home, run)
             events = _action_lines(_recovery_bytes(run / "events.jsonl"))
-        except (OSError, ValueError, Hold) as exc:
-            raise Hold("unresolved prior operator run; preserve evidence: " + run.name) from exc
+        except (OSError, ValueError, Hold):
+            record["reason"] = "recovery evidence is missing, unsafe or unreadable"
+            continue
         if (events[0].get("event") != "begin" or
                 events[0].get("run_dir") != str(run)):
-            raise Hold("unverified prior operator run: " + run.name)
+            record["reason"] = "unverified prior operator run"
+            continue
         names = [row.get("event") for row in events]
+        if isinstance(names[-1], str):
+            record["last_event"] = names[-1][:100]
         if names[-1] in ("complete", "rollback_filesystem_restored"):
+            record["status"] = "terminal"
             continue
         if (events[0].get("mutation_protocol") == 1 and
                 "service_mutation_intent" not in names and
                 not (run / "recovery-actions.jsonl").exists() and
                 not (run / "rollback-started.json").exists() and
                 all(n in ("begin", "gate_live_work") for n in names)):
-            # A new-protocol preflight refusal precedes all service and
-            # installation changes. The archived read-only evidence stays.
+            record["status"] = "preflight_only"
             continue
-        raise Hold("unresolved prior operator run; preserve evidence: " + run.name)
+        record["reason"] = "prior mutation is not reconciled"
+    return records
+
+
+def require_reconciled_runs(home: Path) -> None:
+    vault = recovery_vault(home)
+    for record in recovery_history_review(home, vault):
+        if record["status"] == "unresolved":
+            raise Hold("unresolved prior operator run; preserve evidence: " +
+                       record["run"] + " (" + record["reason"] + ")")
 
 
 def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
@@ -906,7 +922,13 @@ def _vault_permission_report(vault: Path, meta) -> dict:
 
 def recovery_permissions_preview(home: Path, root: Path) -> dict:
     with _open_recovery_vault_for_review(home, root) as (vault, fd, meta):
-        return _vault_permission_report(vault, meta)
+        report = _vault_permission_report(vault, meta)
+        # History is advisory here: permission review binds the inode/mode;
+        # migration independently rechecks every run under its mutation lock.
+        report["history"] = recovery_history_review(home.resolve(), vault)
+        report["history_all_reconciled"] = all(
+            item["status"] != "unresolved" for item in report["history"])
+        return report
 
 
 def repair_recovery_permissions(home: Path, root: Path, fingerprint: str) -> dict:
@@ -928,7 +950,8 @@ def repair_recovery_permissions(home: Path, root: Path, fingerprint: str) -> dic
         _private_recovery_dir(home.resolve(), vault)
         return {"status": "recovery_permissions_verified", "path": str(vault),
                 "mode": "0700", "changed": report["current_mode"] == "0755",
-                "service_changes": False}
+                "service_changes": False,
+                "history": recovery_history_review(home.resolve(), vault)}
 
 
 def _private_recovery_dir(home: Path, path: Path) -> None:

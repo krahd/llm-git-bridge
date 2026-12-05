@@ -553,6 +553,8 @@ class MigrationTests(unittest.TestCase):
         self.assert_no_service_mutation()
         review = vc.recovery_permissions_preview(self.fx.home, root)
         self.assertEqual(review["current_mode"], "0755")
+        self.assertFalse(review["history_all_reconciled"])
+        self.assertEqual(review["history"][0]["status"], "unresolved")
         with self.assertRaisesRegex(vc.Hold, "stale"):
             vc.repair_recovery_permissions(self.fx.home, root, "0"*64)
         self.assertEqual(vault.stat().st_mode & 0o777, 0o755)
