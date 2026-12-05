@@ -15,7 +15,9 @@ using `shell_bridge/v6_consolidate.py`. v5 is retired, not a fallback.
   `~/Library/LaunchAgents`; stage releases inertly under
   `~/.local/share/local-executor-bridge-releases/<commit>/`.
 - Never run service-management, install or migration commands through a
-  bridge mailbox; they run in an operator Terminal on the Mac.
+  bridge mailbox; use the independent native maintenance application on the Mac.
+  Do not prescribe pasted Terminal commands as a normal operator workflow.
+  Retain documented legacy CLI only for explicitly approved emergency recovery.
 - Never weaken the mailbox lock union, the per-request claim, the
   no-replace STARTED marker or their regression tests
   (`shell_bridge/tests/test_mailbox_exclusivity_v6.py`): their absence let v5

@@ -571,7 +571,8 @@ def qualify_reviewed(home: Path, cfg: dict, plan: dict) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed"])
+    parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed",
+                                            "recovery-permissions-preview", "recovery-permissions-repair"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
@@ -585,6 +586,18 @@ def main(argv: list[str] | None = None) -> int:
     v6.verify_operator_context(v6.Host())
     home = Path.home().resolve()
     cfg_path, cfg = read_current_config(home)
+    if args.command in ("recovery-permissions-preview", "recovery-permissions-repair"):
+        need(bool(args.expected) and args.plan is not None and bool(args.plan_sha256),
+             "exact staged release plan required for local permission review")
+        reviewed_migration_plan(home, cfg, args.expected, args.plan, args.plan_sha256)
+        root = Path(cfg["allowed_root"])
+        if args.command == "recovery-permissions-preview":
+            result = v6.recovery_permissions_preview(home, root)
+        else:
+            need(bool(args.fingerprint), "exact recovery permission review required")
+            result = v6.repair_recovery_permissions(home, root, args.fingerprint)
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.command == "verify-reviewed":
         need(bool(args.expected) and args.plan is not None and bool(args.plan_sha256),
              "exact reviewed installed release is required")

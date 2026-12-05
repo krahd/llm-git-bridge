@@ -147,7 +147,16 @@ printf "%s\n" "$*" >> "$(dirname "$0")/unexpected-operation"
 echo "Unexpected launchctl invocation in inert rehearsal" >&2
 exit 98
 """, 0o700)
-    protected = [state,config.parent,old_release,registration.parent]
+    # Reproduce the field installation: legacy mkdir(parents=True, mode=0700)
+    # left the intermediate consolidation vault at 0755.
+    vault = HOME/"Library/Application Support/llm-git-bridge/consolidation"
+    legacy_run = vault/"20261025T100431Z"
+    legacy_run.mkdir(parents=True,mode=0o700)
+    vault.chmod(0o755)
+    events = legacy_run/"events.jsonl"
+    write(events, (json.dumps({"event":"begin","run_dir":str(legacy_run)})+"\n"+
+                   json.dumps({"event":"complete"})+"\n").encode())
+    protected = [state,config.parent,old_release,registration.parent,vault]
     before = {str(p):inventory(p) for p in protected}
     with patch.object(stage, "PATH", str(tools)+":"+stage.PATH), \
          patch.object(stage, "snapshot", side_effect=local_snapshot), \
@@ -214,6 +223,35 @@ exit 98
         pass
     else:
         raise RuntimeError("wrong reviewed digest accepted")
+    # Exercise installed permission preview/repair CLI with the real fixture.
+    # Keep original children byte-for-byte and modify only the vault mode.
+    def permission_command(command, extra=()):
+        with patch.object(installed,"read_current_config",side_effect=keeper_read):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = installed.main([command,"--expected",HEAD,"--plan",str(plan_path),
+                                     "--plan-sha256",digest,*extra])
+            require(rc==0,"installed permission command failed")
+            return json.loads(out.getvalue())
+    review = permission_command("recovery-permissions-preview")
+    require(review["current_mode"]=="0755","legacy mode not reproduced")
+    require(review["history_all_reconciled"] is True and
+            review["history"][0]["status"]=="terminal","legacy completed run not recognised")
+    try:
+        permission_command("recovery-permissions-repair",("--fingerprint","0"*64))
+    except installed.v6.Hold:
+        pass
+    else:
+        raise RuntimeError("stale permission review accepted")
+    require(stat.S_IMODE(vault.stat().st_mode)==0o755,"stale review changed mode")
+    result = permission_command("recovery-permissions-repair",("--fingerprint",review["fingerprint"]))
+    require(result["status"]=="recovery_permissions_verified" and result["changed"] is True,
+            "permission repair not verified")
+    old_inventory = before[str(vault)]
+    mode, uid, gid, payload = old_inventory["."]
+    old_inventory["."] = (stat.S_IFDIR|0o700, uid, gid, payload)
+    require(inventory(vault)==old_inventory,"permission repair changed historical evidence")
+    installed.v6.require_reconciled_runs(HOME)
     # Exercise actual failed-suite reporting and refusal before allowing any receipt.
     identity = installed.qualification_identity(HOME,cfg,plan)
     receipt = installed._qualification_path(HOME,cfg,identity,create=True)
@@ -263,6 +301,7 @@ exit 98
                       "staged_manifest_sha256":identity["manifest_sha256"],
                       "lanes":list(installed.ACTIONS),"native_startup_verified":True,"native_tamper_refusal_verified":True,
                       "prior_enrollment_repinned":True,"keeper_inventory_unchanged":True,
+                      "legacy_recovery_permissions_repaired":True,
                       "failed_lane_refused":True,"repeat_stage_refused":True,
                       "exact_receipt_verified":True,"production_accepted":False,
                       "substitutions":["local exact Git clone","synthetic keeper process/launchctl census",
