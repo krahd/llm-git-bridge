@@ -751,6 +751,11 @@ def verify_single_owner(plan: dict, home: Path, host: Host, log: RunLog | None =
     keeper = plan["keeper_label"]
     release_dir = Path(plan["release_dir"]).expanduser()
     health_path = Path(plan["state_dir"]) / "health.json"
+    release = verify_release(plan)
+    cfg = release["config"]
+    identity_fields = ("remote", "base_path", "drive_root_folder_id",
+                       "requests_folder_id", "results_folder_id", "bridge_instance_id",
+                       "allowed_root", "state_dir")
 
     def healthy() -> bool:
         loaded = host.launchctl_list()
@@ -758,12 +763,24 @@ def verify_single_owner(plan: dict, home: Path, host: Host, log: RunLog | None =
         if pid is None:
             return False
         try:
-            health = json.loads(health_path.read_text())
-        except (OSError, ValueError):
+            health = json.loads(_owned_regular(health_path, 1 << 20))
+            if not isinstance(health, dict) or health.get("kind") != "shell_bridge_health":
+                return False
+            updated = dt.datetime.fromisoformat(health["updated_at"].replace("Z", "+00:00"))
+            if updated.tzinfo is None:
+                return False
+            age = host.now() - updated.timestamp()
+            interval = float(cfg.get("health_seconds", 60))
+            transport = float(cfg.get("rclone_timeout_seconds", 30))
+            if not -5 <= age <= max(2*interval, interval+transport+10):
+                return False
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, Hold, OverflowError):
             return False
         return (health.get("publisher_pid") == pid
                 and health.get("build_source_commit") == plan["release_commit"]
-                and health.get("build_code_integrity") == "matches_manifest")
+                and health.get("build_manifest_sha256") == release["manifest_sha256"]
+                and health.get("build_code_integrity") == "matches_manifest"
+                and all(health.get(k) == cfg.get(k) for k in identity_fields))
     wait_until(host, healthy, HEALTH_WAIT_SECONDS, "fresh PID-bound release health")
     report = census(home, host, queues=False)
     loaded = {l: s for l, s in report["services"].items() if s["loaded"]}
@@ -772,18 +789,29 @@ def verify_single_owner(plan: dict, home: Path, host: Host, log: RunLog | None =
     pid = loaded[keeper]["pid"]
     if list(report["daemon_processes"]) != [pid]:
         raise Hold("bridge daemon processes are not exactly the keeper's PID")
-    argv = shlex.split(report["daemon_processes"][pid])
-    if str(release_dir / "bridge.py") not in argv:
-        raise Hold("running keeper is not executing the release")
+    live = home / "Library/LaunchAgents" / (keeper + ".plist")
+    if (loaded[keeper]["registrations"] != [str(live)] or loaded[keeper]["disabled"]
+            or _owned_regular(live, 1 << 16) != release["plist_raw"]):
+        raise Hold("keeper registration differs from the verified release")
+    process = host.processes().get(pid)
+    if (process is None or _daemon_target(shlex.split(process[2])) !=
+            (str(release_dir / "bridge.py"), str(release["config_path"]))):
+        raise Hold("running keeper is not executing the release and configuration")
+    if not healthy() or host.launchctl_list().get(keeper) != pid:
+        raise Hold("keeper health or PID changed during verification")
+    if verify_release(plan)["manifest_sha256"] != release["manifest_sha256"]:
+        raise Hold("release manifest changed during owner verification")
     durable = home / ".local" / "state" / "local-executor-bridge-locks"
-    held = [f for f in loaded[keeper]["lock_files"] if f.startswith(str(durable))]
+    held = [f for f in loaded[keeper]["lock_files"]
+            if Path(f).parent == durable and Path(f).suffix == ".lock"]
     if not held:
         raise Hold("keeper does not hold the durable mailbox locks")
     for svc_label, svc in report["services"].items():
         if svc_label != keeper and svc["registrations"]:
             raise Hold(f"obsolete registration remains: {svc_label}")
     result = {"keeper_pid": pid, "durable_locks_held": len(held),
-              "release_commit": plan["release_commit"]}
+              "release_commit": plan["release_commit"],
+              "manifest_sha256": release["manifest_sha256"]}
     if run_dir is not None:
         (run_dir / "census-after.json").write_text(json.dumps(report, indent=2, sort_keys=True, default=str))
     if log is not None:

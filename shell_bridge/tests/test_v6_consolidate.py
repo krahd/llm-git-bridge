@@ -1,5 +1,6 @@
 """Offline regressions for the single-owner consolidation controller."""
 import hashlib
+import datetime as dt
 import json
 import os
 from pathlib import Path
@@ -151,10 +152,14 @@ class ConsolidationFixture:
             write_private(release / rel, raw)
             files[key] = sha(raw)
         config_path = self.home / ".config/local-executor-bridge-releases" / COMMIT / "config.json"
+        root = self.home / "repos"
+        root.mkdir(exist_ok=True)
         cfg = {"drive_root_folder_id": ROOT, "requests_folder_id": REQS,
                "results_folder_id": RESULTS, "state_dir": self.state, "remote": "drive:",
                "base_path": "Bridge", "bridge_instance_id": "inst-" + ROOT,
+               "allowed_root": str(root),
                "operator_approval_app": str(release / "Local Executor Approval.app")}
+        self.release_config = cfg
         raw_cfg = json.dumps(cfg).encode()
         write_private(config_path, raw_cfg)
         raw_plist = plistlib.dumps({
@@ -181,8 +186,11 @@ class ConsolidationFixture:
         durable = self.home / ".local/state/local-executor-bridge-locks"
         self.host.locks[pid] = [str(durable / "x.lock")]
         write_private(Path(self.state) / "health.json", json.dumps({
+            **self.release_config, "kind": "shell_bridge_health",
             "publisher_pid": pid, "build_source_commit": COMMIT,
-            "build_code_integrity": "matches_manifest"}).encode())
+            "build_manifest_sha256": sha((self.release_dir / "install-manifest.json").read_bytes()),
+            "build_code_integrity": "matches_manifest",
+            "updated_at": dt.datetime.fromtimestamp(self.host.now(), dt.timezone.utc).isoformat()}).encode())
 
     def production_mess(self):
         """The observed Mac: v5 + v6 on production, two staging owners,
@@ -338,6 +346,37 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(vc.Hold, "drive_root_folder_id differs"):
             vc.migrate(plan, self.fingerprint(), self.fx.home, self.fx.host)
         self.assert_no_service_mutation()
+
+    def test_acceptance_rejects_stale_or_wrong_manifest_and_mailbox_health(self):
+        from unittest.mock import patch
+        result = vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, self.fx.host)
+        health = Path(self.fx.state) / "health.json"
+        good = json.loads(health.read_bytes())
+        self.assertEqual(result["manifest_sha256"], good["build_manifest_sha256"])
+        for change in ({"build_manifest_sha256":"0"*64},
+                       {"drive_root_folder_id":"other-root"},
+                       {"requests_folder_id":"other-requests"},
+                       {"updated_at":"2000-01-01T00:00:00Z"},
+                       {"publisher_pid":1}):
+            with self.subTest(change=change), patch.object(vc,"HEALTH_WAIT_SECONDS",1):
+                write_private(health,json.dumps(dict(good,**change)).encode())
+                with self.assertRaisesRegex(vc.Hold,"fresh PID-bound release health"):
+                    vc.verify_single_owner(self.fx.plan(),self.fx.home,self.fx.host)
+        write_private(health,json.dumps(good).encode())
+
+    def test_acceptance_rejects_wrong_running_config_and_registration(self):
+        vc.migrate(self.fx.plan(),self.fingerprint(),self.fx.home,self.fx.host)
+        pid = self.fx.host.loaded[KEEPER]
+        original = self.fx.host.procs[pid]
+        ppid, pgid, command = original
+        self.fx.host.procs[pid] = (ppid,pgid,command.rsplit(" --config ",1)[0]+" --config /wrong/config.json")
+        with self.assertRaisesRegex(vc.Hold,"release and configuration"):
+            vc.verify_single_owner(self.fx.plan(),self.fx.home,self.fx.host)
+        self.fx.host.procs[pid] = original
+        registration = self.fx.agents/(KEEPER+".plist")
+        registration.write_bytes(registration.read_bytes()+b"\n")
+        with self.assertRaisesRegex(vc.Hold,"registration differs"):
+            vc.verify_single_owner(self.fx.plan(),self.fx.home,self.fx.host)
 
     def test_second_claimant_after_start_holds_without_restoring_old_owner(self):
         def respawn(pid):
