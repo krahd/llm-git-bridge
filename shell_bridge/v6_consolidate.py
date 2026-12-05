@@ -605,6 +605,39 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
                                qualified_identity=qualified_identity)
 
 
+def require_reconciled_runs(home: Path) -> None:
+    """A new review is not permission to replay an interrupted mutation."""
+    vault = recovery_vault(home)
+    entries = list(vault.iterdir())
+    if len(entries) > 1000:
+        raise Hold("operator recovery history requires bounded reconciliation")
+    for run in sorted(entries):
+        if run.name == ".operator.lock":
+            continue
+        if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", run.name):
+            raise Hold("unknown operator recovery entry; reconcile: " + run.name)
+        _private_recovery_dir(home, run)
+        try:
+            events = _action_lines(_recovery_bytes(run / "events.jsonl"))
+        except (OSError, ValueError, Hold) as exc:
+            raise Hold("unresolved prior operator run; preserve evidence: " + run.name) from exc
+        if (events[0].get("event") != "begin" or
+                events[0].get("run_dir") != str(run)):
+            raise Hold("unverified prior operator run: " + run.name)
+        names = [row.get("event") for row in events]
+        if names[-1] in ("complete", "rollback_filesystem_restored"):
+            continue
+        if (events[0].get("mutation_protocol") == 1 and
+                "service_mutation_intent" not in names and
+                not (run / "recovery-actions.jsonl").exists() and
+                not (run / "rollback-started.json").exists() and
+                all(n in ("begin", "gate_live_work") for n in names)):
+            # A new-protocol preflight refusal precedes all service and
+            # installation changes. The archived read-only evidence stays.
+            continue
+        raise Hold("unresolved prior operator run; preserve evidence: " + run.name)
+
+
 def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
                     qualified_identity: dict | None = None) -> dict:
     keeper = plan["keeper_label"]
@@ -612,6 +645,7 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
         raise Hold("keeper label is not a bridge label")
     release = verify_release(plan)
     verify_operator_context(host)
+    require_reconciled_runs(home)
     report = census(home, host)
     if report["fingerprint"] != fingerprint:
         raise Hold("live census changed since operator review; re-run census")
@@ -639,7 +673,7 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
     write_recovery_record(run_dir / "plan.json", plan)
     write_recovery_record(run_dir / "census-before.json", report)
     log.event("begin", run_dir=str(run_dir), fingerprint=fingerprint, keeper=keeper,
-              release_commit=plan["release_commit"])
+              release_commit=plan["release_commit"], mutation_protocol=1)
     # Preserve every registration and configuration byte-for-byte first.
     copies = run_dir / "copies"
     copies.mkdir(mode=0o700)
@@ -653,6 +687,10 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
             (copies / f"{i:02d}-config.json").write_bytes(Path(reg["config_path"]).read_bytes())
     _fsync_dir(copies)
     _gate_live_work(report, log, "pre-stop", plan["state_dir"])
+    # Fsync the intent before even the first disable call. A crash between
+    # a launchctl side effect and its acknowledgement cannot become a fresh
+    # migration merely because the operator reviews a new census.
+    log.event("service_mutation_intent")
 
     # 1) Labels without a running process first (respawn loops), so that no
     #    claimant can take the mailbox when a running owner later releases it.
@@ -751,6 +789,11 @@ def verify_single_owner(plan: dict, home: Path, host: Host, log: RunLog | None =
     keeper = plan["keeper_label"]
     release_dir = Path(plan["release_dir"]).expanduser()
     health_path = Path(plan["state_dir"]) / "health.json"
+    release = verify_release(plan)
+    cfg = release["config"]
+    identity_fields = ("remote", "base_path", "drive_root_folder_id",
+                       "requests_folder_id", "results_folder_id", "bridge_instance_id",
+                       "allowed_root", "state_dir")
 
     def healthy() -> bool:
         loaded = host.launchctl_list()
@@ -758,12 +801,24 @@ def verify_single_owner(plan: dict, home: Path, host: Host, log: RunLog | None =
         if pid is None:
             return False
         try:
-            health = json.loads(health_path.read_text())
-        except (OSError, ValueError):
+            health = json.loads(_owned_regular(health_path, 1 << 20))
+            if not isinstance(health, dict) or health.get("kind") != "shell_bridge_health":
+                return False
+            updated = dt.datetime.fromisoformat(health["updated_at"].replace("Z", "+00:00"))
+            if updated.tzinfo is None:
+                return False
+            age = host.now() - updated.timestamp()
+            interval = float(cfg.get("health_seconds", 60))
+            transport = float(cfg.get("rclone_timeout_seconds", 30))
+            if not -5 <= age <= max(2*interval, interval+transport+10):
+                return False
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, Hold, OverflowError):
             return False
         return (health.get("publisher_pid") == pid
                 and health.get("build_source_commit") == plan["release_commit"]
-                and health.get("build_code_integrity") == "matches_manifest")
+                and health.get("build_manifest_sha256") == release["manifest_sha256"]
+                and health.get("build_code_integrity") == "matches_manifest"
+                and all(health.get(k) == cfg.get(k) for k in identity_fields))
     wait_until(host, healthy, HEALTH_WAIT_SECONDS, "fresh PID-bound release health")
     report = census(home, host, queues=False)
     loaded = {l: s for l, s in report["services"].items() if s["loaded"]}
@@ -772,18 +827,29 @@ def verify_single_owner(plan: dict, home: Path, host: Host, log: RunLog | None =
     pid = loaded[keeper]["pid"]
     if list(report["daemon_processes"]) != [pid]:
         raise Hold("bridge daemon processes are not exactly the keeper's PID")
-    argv = shlex.split(report["daemon_processes"][pid])
-    if str(release_dir / "bridge.py") not in argv:
-        raise Hold("running keeper is not executing the release")
+    live = home / "Library/LaunchAgents" / (keeper + ".plist")
+    if (loaded[keeper]["registrations"] != [str(live)] or loaded[keeper]["disabled"]
+            or _owned_regular(live, 1 << 16) != release["plist_raw"]):
+        raise Hold("keeper registration differs from the verified release")
+    process = host.processes().get(pid)
+    if (process is None or _daemon_target(shlex.split(process[2])) !=
+            (str(release_dir / "bridge.py"), str(release["config_path"]))):
+        raise Hold("running keeper is not executing the release and configuration")
+    if not healthy() or host.launchctl_list().get(keeper) != pid:
+        raise Hold("keeper health or PID changed during verification")
+    if verify_release(plan)["manifest_sha256"] != release["manifest_sha256"]:
+        raise Hold("release manifest changed during owner verification")
     durable = home / ".local" / "state" / "local-executor-bridge-locks"
-    held = [f for f in loaded[keeper]["lock_files"] if f.startswith(str(durable))]
+    held = [f for f in loaded[keeper]["lock_files"]
+            if Path(f).parent == durable and Path(f).suffix == ".lock"]
     if not held:
         raise Hold("keeper does not hold the durable mailbox locks")
     for svc_label, svc in report["services"].items():
         if svc_label != keeper and svc["registrations"]:
             raise Hold(f"obsolete registration remains: {svc_label}")
     result = {"keeper_pid": pid, "durable_locks_held": len(held),
-              "release_commit": plan["release_commit"]}
+              "release_commit": plan["release_commit"],
+              "manifest_sha256": release["manifest_sha256"]}
     if run_dir is not None:
         (run_dir / "census-after.json").write_text(json.dumps(report, indent=2, sort_keys=True, default=str))
     if log is not None:

@@ -217,12 +217,45 @@ class QuiescentJournalTests(unittest.TestCase):
             verify(self.state)
 
     def test_too_large_result_fails_before_read(self):
+        # Real file-size boundary under the direct qualification runner's
+        # inherited RLIMIT_FSIZE. Exercise the same production decision
+        # without lifting the process resource ceiling.
         folder = self.record("oversize", "completed")
         path = folder / "result.json"
         with path.open("ab") as handle:
-            handle.truncate(48 * 1024 * 1024 + 1)
-        with self.assertRaisesRegex(UnresolvedJournalError, "bounded audit"):
-            verify(self.state)
+            handle.truncate(4097)
+        original_read = Path.read_text
+        def read_text(candidate, *args, **kwargs):
+            if candidate == path:
+                self.fail("oversized result was read before rejection")
+            return original_read(candidate, *args, **kwargs)
+        with patch.object(verify_quiescent_journal, "_MAX_RESULT_BYTES", 4096), \
+             patch.object(Path, "read_text", read_text):
+            with self.assertRaisesRegex(UnresolvedJournalError, "bounded audit"):
+                verify(self.state)
+
+    def test_production_result_size_limit_rejected_before_read(self):
+        # Independently test the exact production threshold without creating
+        # a file larger than the qualification runner permits.
+        import os
+        self.assertEqual(verify_quiescent_journal._MAX_RESULT_BYTES, 48 * 1024 * 1024)
+        folder = self.record("production-oversize", "completed")
+        path = folder / "result.json"
+        original_stat, original_read = Path.stat, Path.read_text
+        def stat_result(candidate, *args, **kwargs):
+            value = original_stat(candidate, *args, **kwargs)
+            if candidate != path:
+                return value
+            fields = list(value)
+            fields[6] = 48 * 1024 * 1024 + 1
+            return os.stat_result(fields)
+        def read_text(candidate, *args, **kwargs):
+            if candidate == path:
+                self.fail("production oversized result was read before rejection")
+            return original_read(candidate, *args, **kwargs)
+        with patch.object(Path, "stat", stat_result), patch.object(Path, "read_text", read_text):
+            with self.assertRaisesRegex(UnresolvedJournalError, "bounded audit"):
+                verify(self.state)
 
     def test_more_than_ten_thousand_request_folders_are_not_truncated(self):
         # Regression: the existing production journal has >10,000 entries.

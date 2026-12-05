@@ -7,6 +7,7 @@ private snapshot; do not trust or modify an agent-writable source checkout.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -129,6 +130,48 @@ def canonical_sha() -> str:
     need(len(parts) == 2 and parts[1] == "refs/heads/main" and HASH.fullmatch(parts[0]),
          "invalid canonical main identity")
     return parts[0]
+
+
+# This gate also covers the app's Stage action (which can bypass upgrade.sh).
+REQUIRED_RELEASE_JOBS = {"bridge-v6-regressions", "core-repository-regressions",
+                         "maintenance-bootstrap-artifact",
+                         "deployment-rehearsal (3.11)", "deployment-rehearsal (3.13)"}
+
+
+def release_api(path: str) -> dict:
+    raw = run(["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error",
+               "--proto", "=https", "--connect-timeout", "10", "--max-time", "30",
+               "--max-filesize", "128000", "-H", "Accept: application/vnd.github+json",
+               "https://api.github.com/repos/krahd/llm-git-bridge" + path], timeout=35)
+    value = json.loads(raw)
+    need(isinstance(value, dict), "invalid release CI response")
+    return value
+
+
+def require_deployment_ci(commit: str, fetch=None) -> None:
+    fetch = fetch or release_api
+    need(HASH.fullmatch(commit) is not None, "invalid release CI source")
+    need(fetch("/git/ref/heads/main")["object"]["sha"] == commit,
+         "release CI source differs from canonical main")
+    runs = fetch("/actions/workflows/bridge-v6-qualification.yml/runs?event=push&head_sha="
+                 + commit + "&per_page=10")["workflow_runs"]
+    exact = [r for r in runs if r.get("head_sha") == commit and
+             r.get("head_branch") == "main" and r.get("event") == "push"]
+    need(bool(exact), "no exact-main release CI")
+    # Never fall back to an older green run if a newer run/attempt fails.
+    latest = max(exact, key=lambda r: r.get("id", 0))
+    rid, attempt = latest.get("id"), latest.get("run_attempt")
+    need(type(rid) is int and rid > 0 and type(attempt) is int and attempt > 0 and
+         latest.get("status") == "completed" and latest.get("conclusion") == "success",
+         "latest exact-main release CI has not passed")
+    jobs = fetch(f"/actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100")["jobs"]
+    for name in REQUIRED_RELEASE_JOBS:
+        matches = [j for j in jobs if j.get("name") == name]
+        need(len(matches) == 1 and matches[0].get("status") == "completed" and
+             matches[0].get("conclusion") == "success",
+             "required release job not verified: " + name)
+    need(fetch("/git/ref/heads/main")["object"]["sha"] == commit,
+         "canonical main changed during release CI review")
 
 
 def private_dir(path: Path) -> Path:
@@ -265,15 +308,41 @@ def stage(home: Path, cfg_path: Path, cfg: dict, commit: str) -> dict:
             "native_approval_still_required": True}
 
 
+@contextmanager
+def qualification_scratch(cfg: dict):
+    """Use an owned short-lived checkout: macOS sockaddr_un has a 104-byte path.
+
+    A checkout nested in Application Support is too long even if TMPDIR is
+    short, because the harness socket fixtures live inside the checkout.
+    Only this newly allocated private scratch is removed on exit.
+    """
+    base = Path("/tmp").resolve(strict=True)
+    need(base == Path("/private/tmp") if sys.platform == "darwin" else base == Path("/tmp"),
+         "unexpected system temporary directory")
+    info = base.lstat()
+    need(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
+         bool(info.st_mode & stat.S_ISVTX), "system temporary directory is not protected")
+    root = Path(cfg["allowed_root"]).resolve(strict=True)
+    need(not base.is_relative_to(root), "system temporary directory overlaps agent root")
+    with tempfile.TemporaryDirectory(prefix="lbq-", dir=base) as temp:
+        parent = private_dir(Path(temp))
+        need(not parent.is_relative_to(root) and not root.is_relative_to(parent),
+             "qualification scratch overlaps agent root")
+        # Leave enough space for the longest existing socket fixture and
+        # conservative extra room, measured in filesystem bytes.
+        need(len(os.fsencode(parent / "source")) <= 55 and
+             len(os.fsencode(parent / "test-temp")) <= 55,
+             "qualification scratch path leaves insufficient Unix socket space")
+        yield parent
+
+
 def qualify(home: Path, cfg: dict, commit: str, action: str) -> dict:
     """Full direct Mac suite, never a remotely triggered nested sandbox smoke."""
     need(action in ACTIONS, "unknown fixed qualification action")
     release = v6.verify_release(plan_for(home, cfg, commit))
     verify_python(release, cfg)
     import conversation_workflows as flow
-    scratch = private_dir(operator_parent(home) / "operator-snapshots")
-    with tempfile.TemporaryDirectory(prefix="qualify-", dir=scratch) as temp:
-        parent = Path(temp).resolve()
+    with qualification_scratch(cfg) as parent:
         source = snapshot(parent, commit)
         if action == "bridge-static":
             result = flow.static_check(source, commit)
@@ -472,8 +541,16 @@ def qualify_reviewed(home: Path, cfg: dict, plan: dict) -> dict:
     reports = []
     for action in ACTIONS:
         report = qualify(home, cfg, plan["release_commit"], action)
-        need(_qualification_passed(report, identity, action),
-             "direct Mac qualification failed: " + action)
+        if not _qualification_passed(report, identity, action):
+            # Failed test logs are generated in the isolated test environment.
+            # Show bounded evidence locally, but never write a passing receipt.
+            details = ""
+            if isinstance(report, dict):
+                details = "\nExit code: " + str(report.get("exit_code"))[:64]
+                tail = report.get("tail")
+                if isinstance(tail, str):
+                    details += "\nTest output (bounded tail):\n" + tail[-8192:]
+            raise v6.Hold("direct Mac qualification failed: " + action + details)
         need(qualification_identity(home, cfg, plan) == identity,
              "release/runtime/OS changed during qualification")
         reports.append(report)
@@ -525,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     need(args.expected == commit, "canonical source moved since operator review")
     if args.command == "stage":
+        require_deployment_ci(commit)
         result = stage(home, cfg_path, cfg, commit)
     elif args.command in ("qualify-reviewed", "migrate-reviewed"):
         need(args.plan is not None and bool(args.plan_sha256),
@@ -534,6 +612,7 @@ def main(argv: list[str] | None = None) -> int:
             result = qualify_reviewed(home, cfg, plan)
         else:
             need(bool(args.fingerprint), "exact reviewed census is required")
+            require_deployment_ci(commit)
             evidence = require_qualification(home, cfg, plan)
             result = v6.migrate(plan, args.fingerprint, home, v6.Host(),
                                 qualified_identity=evidence["identity"])
