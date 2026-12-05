@@ -18,6 +18,51 @@ spec.loader.exec_module(stage)
 
 
 class OperatorStageTests(unittest.TestCase):
+    def test_direct_qualification_uses_short_private_checkout_and_temp_paths(self):
+        import socket
+        import conversation_workflows as flow
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d).resolve() / ("long-operator-home-" * 6)
+            home.mkdir()
+            root = home / "repos"
+            root.mkdir()
+            cfg = {"allowed_root": str(root)}
+            seen = []
+            def snapshot(parent, commit):
+                source = parent / "source"
+                source.mkdir()
+                self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
+                self.assertFalse(parent.is_relative_to(root))
+                self.assertLessEqual(len(os.fsencode(source)), 55)
+                seen.append(parent)
+                return source
+            def run_suite(argv, cwd, env, timeout, log):
+                # Exercise the exact path shape of test_harness_protocol.py.
+                with tempfile.TemporaryDirectory(prefix=".harness-test-", dir=cwd) as tmp:
+                    path = Path(tmp) / "sock" / "harness.sock"
+                    path.parent.mkdir()
+                    self.assertLess(len(os.fsencode(path)), 104)
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                        listener.bind(str(path))
+                self.assertEqual(env["TMPDIR"], env["TEMP"])
+                self.assertEqual(env["TMPDIR"], env["TMP"])
+                self.assertLessEqual(len(os.fsencode(env["TMPDIR"])), 55)
+                self.assertNotIn("_LOCAL_EXECUTOR_NESTED_VALIDATION", env)
+                self.assertEqual(argv[-2:], ["tests", "-q"])
+                return {"passed": True, "exit_code": 0}
+            with patch.object(stage, "plan_for"), patch.object(stage.v6, "verify_release"), \
+                 patch.object(stage, "verify_python"), patch.object(stage, "snapshot", side_effect=snapshot), \
+                 patch.object(flow, "run_bounded", side_effect=run_suite):
+                result = stage.qualify(home, cfg, "a" * 40, "bridge-core-tests")
+            self.assertTrue(result["passed"])
+            self.assertEqual(len(seen), 1)
+            self.assertFalse(seen[0].exists())
+
+    def test_qualification_scratch_rejects_agent_root_ancestor(self):
+        with self.assertRaisesRegex(stage.v6.Hold, "overlaps agent root"):
+            with stage.qualification_scratch({"allowed_root": "/"}):
+                self.fail("overlapping scratch accepted")
+
     def test_staging_plan_has_one_production_owner_and_pinned_identity(self):
         with tempfile.TemporaryDirectory() as d:
             home = Path(d)
@@ -283,6 +328,23 @@ class OperatorQualificationTests(unittest.TestCase):
             with patch.object(stage, "qualification_identity", return_value=dict(self.identity, **{key: "changed"})):
                 with self.assertRaisesRegex(stage.v6.Hold, "no direct Mac"):
                     stage.require_qualification(self.home, self.cfg, self.plan)
+
+    def test_failed_lane_surfaces_bounded_tail_without_passing_receipt(self):
+        self.setup_mocks()
+        def report(home, cfg, commit, action):
+            result = self.report(action)
+            if action == "bridge-core-tests":
+                result.update(passed=False, exit_code=1,
+                              tail="discard-prefix" + "x" * 9000 + "\nAF_UNIX path too long")
+            return result
+        with patch.object(stage, "qualify", side_effect=report):
+            with self.assertRaises(stage.v6.Hold) as error:
+                stage.qualify_reviewed(self.home, self.cfg, self.plan)
+        self.assertIn("bridge-core-tests", str(error.exception))
+        self.assertIn("Exit code: 1", str(error.exception))
+        self.assertIn("AF_UNIX path too long", str(error.exception))
+        self.assertNotIn("discard-prefix", str(error.exception))
+        self.assertFalse(list((self.parent / "operator-qualifications").iterdir()))
 
     def test_failed_lane_and_changed_identity_do_not_publish(self):
         self.setup_mocks()

@@ -7,6 +7,7 @@ private snapshot; do not trust or modify an agent-writable source checkout.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -265,15 +266,41 @@ def stage(home: Path, cfg_path: Path, cfg: dict, commit: str) -> dict:
             "native_approval_still_required": True}
 
 
+@contextmanager
+def qualification_scratch(cfg: dict):
+    """Use an owned short-lived checkout: macOS sockaddr_un has a 104-byte path.
+
+    A checkout nested in Application Support is too long even if TMPDIR is
+    short, because the harness socket fixtures live inside the checkout.
+    Only this newly allocated private scratch is removed on exit.
+    """
+    base = Path("/tmp").resolve(strict=True)
+    need(base == Path("/private/tmp") if sys.platform == "darwin" else base == Path("/tmp"),
+         "unexpected system temporary directory")
+    info = base.lstat()
+    need(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
+         bool(info.st_mode & stat.S_ISVTX), "system temporary directory is not protected")
+    root = Path(cfg["allowed_root"]).resolve(strict=True)
+    need(not base.is_relative_to(root), "system temporary directory overlaps agent root")
+    with tempfile.TemporaryDirectory(prefix="lbq-", dir=base) as temp:
+        parent = private_dir(Path(temp))
+        need(not parent.is_relative_to(root) and not root.is_relative_to(parent),
+             "qualification scratch overlaps agent root")
+        # Leave enough space for the longest existing socket fixture and
+        # conservative extra room, measured in filesystem bytes.
+        need(len(os.fsencode(parent / "source")) <= 55 and
+             len(os.fsencode(parent / "test-temp")) <= 55,
+             "qualification scratch path leaves insufficient Unix socket space")
+        yield parent
+
+
 def qualify(home: Path, cfg: dict, commit: str, action: str) -> dict:
     """Full direct Mac suite, never a remotely triggered nested sandbox smoke."""
     need(action in ACTIONS, "unknown fixed qualification action")
     release = v6.verify_release(plan_for(home, cfg, commit))
     verify_python(release, cfg)
     import conversation_workflows as flow
-    scratch = private_dir(operator_parent(home) / "operator-snapshots")
-    with tempfile.TemporaryDirectory(prefix="qualify-", dir=scratch) as temp:
-        parent = Path(temp).resolve()
+    with qualification_scratch(cfg) as parent:
         source = snapshot(parent, commit)
         if action == "bridge-static":
             result = flow.static_check(source, commit)
@@ -472,8 +499,16 @@ def qualify_reviewed(home: Path, cfg: dict, plan: dict) -> dict:
     reports = []
     for action in ACTIONS:
         report = qualify(home, cfg, plan["release_commit"], action)
-        need(_qualification_passed(report, identity, action),
-             "direct Mac qualification failed: " + action)
+        if not _qualification_passed(report, identity, action):
+            # Failed test logs are generated in the isolated test environment.
+            # Show bounded evidence locally, but never write a passing receipt.
+            details = ""
+            if isinstance(report, dict):
+                details = "\nExit code: " + str(report.get("exit_code"))[:64]
+                tail = report.get("tail")
+                if isinstance(tail, str):
+                    details += "\nTest output (bounded tail):\n" + tail[-8192:]
+            raise v6.Hold("direct Mac qualification failed: " + action + details)
         need(qualification_identity(home, cfg, plan) == identity,
              "release/runtime/OS changed during qualification")
         reports.append(report)
