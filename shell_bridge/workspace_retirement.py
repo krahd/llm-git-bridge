@@ -46,7 +46,7 @@ def _state_directory(w, state: Path, directory: Path) -> None:
     raise w.WorkspaceError("retirement state directory escaped its root")
 
 
-def _state_json(w, state: Path, path: Path) -> dict:
+def _state_bytes(w, state: Path, path: Path) -> bytes:
     _state_directory(w, state, path.parent)
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as source:
@@ -57,6 +57,11 @@ def _state_json(w, state: Path, path: Path) -> dict:
         raw = source.read(1 << 18)
     _need(w, len(raw) < 1 << 18 and len(raw) == info.st_size,
           "retirement metadata changed or exceeded size bound")
+    return raw
+
+
+def _state_json(w, state: Path, path: Path) -> dict:
+    raw = _state_bytes(w, state, path)
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -161,15 +166,25 @@ def _check_checkout(w, repo: Path, wt: Path) -> dict:
         entries.append((mode, oid.decode("ascii"), path))
     names = [x for x in _git_bytes(wt, "ls-files", "--others", "--ignored",
                                  "--exclude-standard", "--no-empty-directory", "-z").split(b"\0") if x]
-    for rel in names:
+    ignored_digest = hashlib.sha256()
+    for rel in sorted(names):
         path = wt / os.fsdecode(rel)
         st = path.lstat()
         _need(w, path.name == ".DS_Store" and stat.S_ISREG(st.st_mode) and
               st.st_nlink == 1 and 8 <= st.st_size <= MAX_DS_STORE_BYTES,
               "unexpected ignored content (including non-Finder files)")
-        with path.open("rb") as source:
-            _need(w, source.read(8) == b"\x00\x00\x00\x01Bud1", "invalid Finder file")
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            current = os.fstat(source.fileno())
+            _need(w, current.st_dev == st.st_dev and current.st_ino == st.st_ino
+                  and stat.S_ISREG(current.st_mode) and current.st_nlink == 1
+                  and current.st_size == st.st_size, "ignored file identity changed")
+            data = source.read(MAX_DS_STORE_BYTES + 1)
+            _need(w, len(data) == current.st_size and data[:8] == b"\x00\x00\x00\x01Bud1",
+                  "invalid or changed Finder file")
         _safe_finder_xattrs(w, path)
+        ignored_digest.update(len(rel).to_bytes(8, "big") + rel)
+        ignored_digest.update(hashlib.sha256(data).digest())
     paths = [v[2] for v in entries]
     attrs = _git_bytes(wt, "check-attr", "--stdin", "-z", "filter",
                        input_data=b"\0".join(paths) + (b"\0" if paths else b""))
@@ -235,7 +250,8 @@ def _check_checkout(w, repo: Path, wt: Path) -> dict:
             _need(w, stat.S_ISDIR(st.st_mode) and st.st_dev == root_dev,
                   "nested mount or directory symlink")
     return {"tracked": len(entries), "ignored": len(names), "lfs_objects": lfs_count,
-            "lfs_pointer_only": deferred_lfs, "verified_lfs_bytes": lfs_bytes}
+            "lfs_pointer_only": deferred_lfs, "verified_lfs_bytes": lfs_bytes,
+            "ignored_content_sha256": ignored_digest.hexdigest()}
 
 
 def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
@@ -300,7 +316,7 @@ def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
     return job, repo, wt
 
 
-def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool) -> None:
+def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool) -> str:
     _ = w._fetch_target(job)  # verify pinned remote aliases
     target_url = job["remote_url"]
     target = job["target_branch"]
@@ -340,6 +356,7 @@ def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool) -> 
     else:
         _need(w, allow_legacy or receipt_file.is_file(),
               "legacy integration requires explicit operator allowance")
+    return tip
 
 
 def _require_operator(w) -> None:
@@ -399,14 +416,27 @@ def _operator_mutation(w, state: Path):
         raise w.WorkspaceError("independent operator mutation held: " + str(exc)) from exc
 
 
+def _review_identity(w, state: Path, job: dict, wt: Path, stats: dict, tip: str) -> dict:
+    """Bind local confirmation to the exact checkout, receipt and remote evidence."""
+    info = wt.lstat()
+    _need(w, stat.S_ISDIR(info.st_mode), "worktree identity changed")
+    receipt = w._receipt_file(state, job["job_id"])
+    digest = (hashlib.sha256(_state_bytes(w, state, receipt)).hexdigest()
+              if receipt.is_file() else None)
+    _need(w, not receipt.is_symlink(), "symlinked integration receipt")
+    return {"worktree_device": info.st_dev, "worktree_inode": info.st_ino,
+            "receipt_sha256": digest, "canonical_tip": tip, "inspection": stats}
+
+
 def _interactive_confirmation(w, job: dict, repo: Path, wt: Path, stats: dict,
-                              receipt_present: bool) -> None:
+                              receipt_present: bool, identity: dict) -> None:
     # The human authorisation is read from the actual controlling terminal,
     # never from a mailbox, redirected stdin, argument or generated token.
     review = {"job_id": job["job_id"], "repository": str(repo), "worktree": str(wt),
               "checkpoint": job["last_remote_checkpoint"],
               "integration_commit": job["integration_commit"],
               "receipt_present": receipt_present, "inspection": stats,
+              "review_identity": identity,
               "effect": "remove this one checkout; preserve local/remote refs, receipts and LFS store"}
     expected = "RETIRE " + job["job_id"]
     with open("/dev/tty", "w", encoding="utf-8", buffering=1) as tty:
@@ -520,13 +550,14 @@ def _restore_interrupted_lock(w, args, state: Path) -> None:
 def _retire_locked(w, args, state: Path) -> dict:
     job, repo, wt = _snapshot(w, state, args.job, args.repo,
                               args.retention_days, args.allow_legacy)
-    _check_remote(w, state, job, repo, args.allow_legacy)
+    tip = _check_remote(w, state, job, repo, args.allow_legacy)
     stats = _check_checkout(w, repo, wt)
     _check_handles(w, wt)
     _require_operator(w)
+    identity = _review_identity(w, state, job, wt, stats, tip)
     if getattr(args, "interactive_confirm", False):
         _interactive_confirmation(w, job, repo, wt, stats,
-                                  w._receipt_file(state, args.job).is_file())
+                                  identity["receipt_sha256"] is not None, identity)
     # The entire exact identity and all preservation checks must still hold
     # after the operator's review. No stale approval may authorise a new job.
     current, current_repo, current_wt = _snapshot(
@@ -535,9 +566,11 @@ def _retire_locked(w, args, state: Path) -> dict:
           "exact job metadata or checkout identity changed after inspection")
     stats = _check_checkout(w, repo, wt)
     _check_handles(w, wt)
-    _check_remote(w, state, job, repo, args.allow_legacy)
+    tip = _check_remote(w, state, job, repo, args.allow_legacy)
     _require_operator(w)
     _check_quiescent_state(w, state)
+    _need(w, _review_identity(w, state, current, wt, stats, tip) == identity,
+          "retirement preservation evidence changed after inspection")
     before = _volume_available(wt.parent)
     # A durable exact-job intent is written only *after* all validation.
     # If interrupted between Git removal and final metadata commit, the
@@ -545,7 +578,8 @@ def _retire_locked(w, args, state: Path) -> dict:
     job["retirement_intent"] = {"job_id": args.job,
         "checkpoint": job["last_remote_checkpoint"],
         "integration_commit": job["integration_commit"],
-        "inspection": stats, "volume_available_before_bytes": before,
+        "inspection": stats, "review_identity": identity,
+        "volume_available_before_bytes": before,
         "created_at": w.now_iso()}
     w.save_job(state, job)
     w.git(repo, "worktree", "unlock", str(wt))

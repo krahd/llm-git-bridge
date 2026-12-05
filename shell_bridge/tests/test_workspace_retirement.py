@@ -338,6 +338,32 @@ class RetireTests(unittest.TestCase):
                 self.gc(interactive_confirm=True, confirm_job=None)
         self.assertTrue(self.wt.exists())
 
+    def test_interactive_review_cannot_reuse_changed_ignored_finder_content(self):
+        common = Path(w.git(self.wt, "rev-parse", "--git-common-dir").stdout.strip())
+        with (common / "info" / "exclude").open("a") as stream:
+            stream.write("\n.DS_Store\n")
+        finder = self.wt / ".DS_Store"
+        finder.write_bytes(b"\x00\x00\x00\x01Bud1old")
+        def alter(*args):
+            finder.write_bytes(b"\x00\x00\x00\x01Bud1new")
+        with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_interactive_confirmation", side_effect=alter):
+            with self.assertRaisesRegex(w.WorkspaceError, "preservation evidence changed"):
+                self.gc(interactive_confirm=True, confirm_job=None)
+        self.assertTrue(self.wt.exists())
+        self.assertEqual(finder.read_bytes(), b"\x00\x00\x00\x01Bud1new")
+        self.assertFalse(w.load_job(self.state, self.job["job_id"]).get("retirement_intent"))
+
+    def test_interactive_review_cannot_reuse_changed_receipt_bytes(self):
+        def alter(*args):
+            self.receipt.write_bytes(self.receipt.read_bytes() + b"\n")
+        with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_interactive_confirmation", side_effect=alter):
+            with self.assertRaisesRegex(w.WorkspaceError, "preservation evidence changed"):
+                self.gc(interactive_confirm=True, confirm_job=None)
+        self.assertTrue(self.wt.exists())
+        self.assertFalse(w.load_job(self.state, self.job["job_id"]).get("retirement_intent"))
+
     def test_volume_measurement_does_not_claim_exclusive_recovered_bytes(self):
         self.assertEqual(ret._volume_measurement(100, 80)["available_delta_bytes"], -20)
         self.assertEqual(ret._volume_measurement(None, 80)["status"], "unavailable")
