@@ -605,6 +605,39 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
                                qualified_identity=qualified_identity)
 
 
+def require_reconciled_runs(home: Path) -> None:
+    """A new review is not permission to replay an interrupted mutation."""
+    vault = recovery_vault(home)
+    entries = list(vault.iterdir())
+    if len(entries) > 1000:
+        raise Hold("operator recovery history requires bounded reconciliation")
+    for run in sorted(entries):
+        if run.name == ".operator.lock":
+            continue
+        if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", run.name):
+            raise Hold("unknown operator recovery entry; reconcile: " + run.name)
+        _private_recovery_dir(home, run)
+        try:
+            events = _action_lines(_recovery_bytes(run / "events.jsonl"))
+        except (OSError, ValueError, Hold) as exc:
+            raise Hold("unresolved prior operator run; preserve evidence: " + run.name) from exc
+        if (events[0].get("event") != "begin" or
+                events[0].get("run_dir") != str(run)):
+            raise Hold("unverified prior operator run: " + run.name)
+        names = [row.get("event") for row in events]
+        if names[-1] in ("complete", "rollback_filesystem_restored"):
+            continue
+        if (events[0].get("mutation_protocol") == 1 and
+                "service_mutation_intent" not in names and
+                not (run / "recovery-actions.jsonl").exists() and
+                not (run / "rollback-started.json").exists() and
+                all(n in ("begin", "gate_live_work") for n in names)):
+            # A new-protocol preflight refusal precedes all service and
+            # installation changes. The archived read-only evidence stays.
+            continue
+        raise Hold("unresolved prior operator run; preserve evidence: " + run.name)
+
+
 def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
                     qualified_identity: dict | None = None) -> dict:
     keeper = plan["keeper_label"]
@@ -612,6 +645,7 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
         raise Hold("keeper label is not a bridge label")
     release = verify_release(plan)
     verify_operator_context(host)
+    require_reconciled_runs(home)
     report = census(home, host)
     if report["fingerprint"] != fingerprint:
         raise Hold("live census changed since operator review; re-run census")
@@ -639,7 +673,7 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
     write_recovery_record(run_dir / "plan.json", plan)
     write_recovery_record(run_dir / "census-before.json", report)
     log.event("begin", run_dir=str(run_dir), fingerprint=fingerprint, keeper=keeper,
-              release_commit=plan["release_commit"])
+              release_commit=plan["release_commit"], mutation_protocol=1)
     # Preserve every registration and configuration byte-for-byte first.
     copies = run_dir / "copies"
     copies.mkdir(mode=0o700)
@@ -653,6 +687,10 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
             (copies / f"{i:02d}-config.json").write_bytes(Path(reg["config_path"]).read_bytes())
     _fsync_dir(copies)
     _gate_live_work(report, log, "pre-stop", plan["state_dir"])
+    # Fsync the intent before even the first disable call. A crash between
+    # a launchctl side effect and its acknowledgement cannot become a fresh
+    # migration merely because the operator reviews a new census.
+    log.event("service_mutation_intent")
 
     # 1) Labels without a running process first (respawn loops), so that no
     #    claimant can take the mailbox when a running owner later releases it.

@@ -457,6 +457,89 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(vc.Hold, "not an exact managed recovery run"):
             vc.recovery_snapshot(self.fx.home, self.fx.home, self.fx.host)
 
+    def test_interrupted_migration_matrix_never_replays_or_loses_journal(self):
+        from unittest.mock import patch
+        # Inject after durable event acknowledgement, plus before a recorded
+        # filesystem action is consumed. No real launchctl or Mac file touched.
+        for boundary in ("service_mutation_intent", "disabled", "stopped",
+                         "ledger_written", "action:link_then_unlink",
+                         "registrations_archived", "action:rename",
+                         "release_installed", "rollback_prepared",
+                         "point_of_no_automatic_return", "bootstrapped",
+                         "verified_single_owner"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as tmp:
+                fx = ConsolidationFixture(Path(tmp).resolve())
+                fx.production_mess()
+                fx.release()
+                fx.host.on_bootstrap = fx.healthy_on_bootstrap
+                original = {p.name:p.read_bytes() for p in fx.agents.glob("*.plist")}
+                journal = Path(fx.state)/"requests/historical"
+                write_private(journal/"started.json",b"{}")
+                write_private(journal/"finished.json",b'{"status":"indeterminate"}')
+                prior = {p.name:p.read_bytes() for p in journal.iterdir()}
+                real_event, real_action = vc.RunLog.event, vc.RunLog.action
+                def event(log,name,**data):
+                    real_event(log,name,**data)
+                    if boundary == name:
+                        raise vc.Hold("injected interrupted migration")
+                def action(log,kind,**data):
+                    real_action(log,kind,**data)
+                    if boundary == "action:"+kind:
+                        raise vc.Hold("injected interrupted migration")
+                with patch.object(vc.RunLog,"event",event), patch.object(vc.RunLog,"action",action):
+                    with self.assertRaisesRegex(vc.Hold,"injected interrupted"):
+                        vc.migrate(fx.plan(),vc.census(fx.home,fx.host)["fingerprint"],fx.home,fx.host)
+                run = next(p for p in vc.recovery_vault(fx.home).iterdir() if p.is_dir())
+                self.assertEqual({p.name:p.read_bytes() for p in journal.iterdir()},prior)
+                # Every original registration survives at its original name
+                # or in a byte-identical archived copy.
+                for name,data in original.items():
+                    current = fx.agents/name
+                    archived = run/"retired-launchagents"/name
+                    self.assertTrue(any(p.is_file() and p.read_bytes()==data
+                                        for p in (current,archived)),name)
+                calls = list(fx.host.calls)
+                with self.assertRaisesRegex(vc.Hold,"unresolved prior operator run"):
+                    vc.migrate(fx.plan(),vc.census(fx.home,fx.host)["fingerprint"],fx.home,fx.host)
+                self.assertEqual(fx.host.calls,calls)
+                if boundary=="rollback_prepared":
+                    review,_ = vc.recovery_snapshot(run,fx.home,fx.host)
+                    vc.rollback(run,fx.home,fx.host,review["fingerprint"])
+                    self.assertEqual({p.name:p.read_bytes() for p in fx.agents.glob("*.plist")},original)
+                    vc.require_reconciled_runs(fx.home)
+                else:
+                    with self.assertRaises(vc.Hold):
+                        vc.recovery_snapshot(run,fx.home,fx.host)
+                self.assertEqual(fx.host.calls,calls)
+                self.assertEqual({p.name:p.read_bytes() for p in journal.iterdir()},prior)
+
+    def test_preflight_refusal_is_not_ambiguous_service_mutation(self):
+        pending = Path(self.fx.state)/"requests/in-flight"
+        write_private(pending/"started.json",b"{}")
+        with self.assertRaisesRegex(vc.Hold,"in-flight or unresolved STARTED"):
+            vc.migrate(self.fx.plan(),self.fingerprint(),self.fx.home,self.fx.host)
+        self.assert_no_service_mutation()
+        vc.require_reconciled_runs(self.fx.home)
+
+    def test_interrupted_rollback_cannot_be_replayed_or_replaced(self):
+        from unittest.mock import patch
+        run = self.prepare_without_bootstrap()
+        review,_ = vc.recovery_snapshot(run,self.fx.home,self.fx.host)
+        original = vc.RunLog.event
+        def interrupt(log,name,**data):
+            original(log,name,**data)
+            if name=="rollback_step":
+                raise vc.Hold("injected interrupted rollback")
+        with patch.object(vc.RunLog,"event",interrupt):
+            with self.assertRaisesRegex(vc.Hold,"injected interrupted rollback"):
+                vc.rollback(run,self.fx.home,self.fx.host,review["fingerprint"])
+        calls = list(self.fx.host.calls)
+        with self.assertRaisesRegex(vc.Hold,"already attempted"):
+            vc.rollback(run,self.fx.home,self.fx.host,review["fingerprint"])
+        with self.assertRaisesRegex(vc.Hold,"unresolved prior operator run"):
+            vc.migrate(self.fx.plan(),self.fingerprint(),self.fx.home,self.fx.host)
+        self.assertEqual(self.fx.host.calls,calls)
+
     def test_operator_mutation_lock_blocks_second_operator(self):
         with vc.operator_mutation_guard(self.fx.home):
             with self.assertRaisesRegex(vc.Hold, "another independent operator"):
