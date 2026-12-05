@@ -589,6 +589,10 @@ class RetireTests(unittest.TestCase):
         (self.wt/"media.bin").write_bytes(pointer)
         run("git","-C",str(self.wt),"add",".gitattributes","media.bin")
         run("git","-C",str(self.wt),"commit","-qm","synthetic pointer-only checkout")
+        # These disposable fixtures isolate LFS content verification from the
+        # separate hook refusal gate. macOS Git LFS may install executable
+        # hooks automatically during commit; do not relax the production gate.
+        run("git","-C",str(self.repo),"config","core.hooksPath","/dev/null")
         info=ret._check_checkout(w,self.repo,self.wt)
         self.assertEqual(info["lfs_pointer_only"],1)
         self.assertEqual(info["verified_lfs_bytes"],0)
@@ -603,6 +607,10 @@ class RetireTests(unittest.TestCase):
         (self.wt/"media.bin").write_bytes(pointer)
         run("git","-C",str(self.wt),"add",".gitattributes","media.bin")
         run("git","-C",str(self.wt),"commit","-qm","synthetic LFS fixture")
+        # These disposable fixtures isolate LFS content verification from the
+        # separate hook refusal gate. macOS Git LFS may install executable
+        # hooks automatically during commit; do not relax the production gate.
+        run("git","-C",str(self.repo),"config","core.hooksPath","/dev/null")
         # We only exercise the content scanner, NOT GC, because this new commit
         # is intentionally not in the historical integration record.
         old=ret._git_bytes
