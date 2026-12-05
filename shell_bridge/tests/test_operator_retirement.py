@@ -101,6 +101,47 @@ class RetirementConsoleTests(unittest.TestCase):
         with self.assertRaisesRegex(console.v6.Hold,"immutable versioned"):
             console.installed_context(self.home,self.home / "source")
 
+    def test_staged_only_release_cannot_authorize_retirement(self):
+        release = self.home / ".local/share/local-executor-bridge-releases" / ("a" * 40)
+        release.mkdir(parents=True)
+        with patch.object(console.stage, "_config_path_is_private") as config:
+            with self.assertRaisesRegex(console.v6.Hold, "canonical installation"):
+                console.installed_context(self.home, release)
+            config.assert_not_called()
+
+    def test_installed_context_requires_matching_historical_health(self):
+        commit = "a" * 40
+        release = self.home / ".local/share/local-executor-bridge-releases" / commit
+        release.mkdir(parents=True)
+        (release.parent.parent / "local-executor-bridge").symlink_to(release)
+        state = self.home / ".local/state/chatgpt-shell-bridge"
+        state.mkdir(parents=True)
+        cfg = {key: "value" for key in (*console.stage.IDENTITY, "shell")}
+        cfg.update(state_dir=str(state), allowed_root=str(self.root))
+        config_path = self.home / ".config/local-executor-bridge-releases" / commit / "config.json"
+        manifest = {"operator_retirement_sha256": hashlib.sha256(b"artifact").hexdigest(),
+                    "retirement_launcher_sha256": hashlib.sha256(b"artifact").hexdigest()}
+        verified = {"config_path": config_path, "config": cfg, "manifest": manifest,
+                    "manifest_sha256": "b" * 64, "plist_raw": b"artifact"}
+        health = dict(cfg, build_source_commit=commit, build_manifest_sha256="b" * 64,
+                      build_code_integrity="matches_manifest", publisher_pid=123)
+        def private(path, limit):
+            return json.dumps(cfg).encode() if path == config_path else b"artifact"
+        with patch.object(console.stage, "_config_path_is_private", return_value=True), \
+             patch.object(console.stage, "_private_evidence_bytes", side_effect=private), \
+             patch.object(console.stage, "_operator_owned_directory"), \
+             patch.object(console.stage, "verify_python"), \
+             patch.object(console.stage, "require_qualification") as qualify, \
+             patch.object(console.v6, "verify_release", return_value=verified), \
+             patch.object(console.v6, "_owned_regular", side_effect=lambda *args: json.dumps(health).encode()):
+            self.assertEqual(console.installed_context(self.home, release), (cfg, state))
+            qualify.assert_called_once()
+            qualify.reset_mock()
+            health["build_manifest_sha256"] = "c" * 64
+            with self.assertRaisesRegex(console.v6.Hold, "historical keeper health"):
+                console.installed_context(self.home, release)
+            qualify.assert_not_called()
+
     def test_installer_and_ui_use_fixed_manifest_bound_local_launcher(self):
         installer=(ROOT/"install.sh").read_text()
         app=(ROOT/"maintenance_app.swift").read_text()

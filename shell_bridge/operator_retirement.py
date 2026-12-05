@@ -38,6 +38,9 @@ def installed_context(home: Path, release: Path) -> tuple[dict, Path]:
     require(stage.HASH.fullmatch(commit) is not None and
             release == home / ".local/share/local-executor-bridge-releases" / commit and
             release.resolve() == release, "console is not in an immutable versioned release")
+    canonical = home / ".local/share/local-executor-bridge"
+    require(canonical.is_symlink() and canonical.resolve() == release,
+            "canonical installation does not identify this release")
     cfg_path = home / ".config/local-executor-bridge-releases" / commit / "config.json"
     require(stage._config_path_is_private(home, cfg_path), "release config is not private")
     cfg = json.loads(stage._private_evidence_bytes(cfg_path, 65536))
@@ -68,6 +71,15 @@ def installed_context(home: Path, release: Path) -> tuple[dict, Path]:
             "registered keeper does not identify this exact release")
     # A staged-but-not-installed release, stale app or unqualified source
     # must never authorise deletion, even with an unloaded service.
+    # A stopped keeper's last heartbeat is historical installation evidence,
+    # never evidence that the daemon is currently running.
+    health = json.loads(v6._owned_regular(state / "health.json", 1 << 20))
+    require(isinstance(health, dict) and health.get("build_source_commit") == commit
+            and health.get("build_manifest_sha256") == verified["manifest_sha256"]
+            and health.get("build_code_integrity") == "matches_manifest"
+            and all(health.get(k) == cfg[k] for k in stage.IDENTITY)
+            and type(health.get("publisher_pid")) is int and health["publisher_pid"] > 0,
+            "historical keeper health does not identify this installed release")
     stage.require_qualification(home, cfg, plan)
     return cfg, state
 
