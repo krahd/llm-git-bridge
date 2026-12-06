@@ -18,6 +18,58 @@ spec.loader.exec_module(stage)
 
 
 class OperatorStageTests(unittest.TestCase):
+    def test_applications_entry_create_update_and_stale_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            root = home/"repos"
+            root.mkdir()
+            plans = []
+            for commit in ("a"*40, "b"*40):
+                release = home/".local/share/local-executor-bridge-releases"/commit
+                (release/stage.APPLICATION_NAME).mkdir(parents=True)
+                plans.append({"release_commit":commit,"release_dir":str(release)})
+            with patch.object(stage,"verify_native_stage"):
+                before = stage.applications_entry_preview(home,root,plans[0])
+                self.assertFalse((home/"Applications").exists())
+                first = stage.install_applications_entry(home,root,plans[0],before["fingerprint"])
+                link = Path(first["path"])
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(link.resolve(),Path(first["target"]))
+                again = stage.applications_entry_preview(home,root,plans[0])
+                self.assertTrue(again["already_current"])
+                second = stage.applications_entry_preview(home,root,plans[1])
+                with self.assertRaisesRegex(stage.v6.Hold,"review changed"):
+                    stage.install_applications_entry(home,root,plans[1],before["fingerprint"])
+                self.assertEqual(link.resolve(),Path(first["target"]))
+                result = stage.install_applications_entry(home,root,plans[1],second["fingerprint"])
+                self.assertEqual(link.resolve(),Path(result["target"]))
+                self.assertTrue(Path(first["target"]).is_dir())
+                self.assertEqual(list(link.parent.iterdir()),[link])
+
+    def test_applications_entry_refuses_foreign_app_and_redirected_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            root = home/"repos"
+            root.mkdir()
+            commit = "a"*40
+            release = home/".local/share/local-executor-bridge-releases"/commit
+            (release/stage.APPLICATION_NAME).mkdir(parents=True)
+            plan = {"release_commit":commit,"release_dir":str(release)}
+            apps = home/"Applications"
+            apps.mkdir()
+            link = apps/stage.APPLICATION_NAME
+            link.mkdir()
+            sentinel = link/"user-data"
+            sentinel.write_text("untouched")
+            with patch.object(stage,"verify_native_stage"):
+                with self.assertRaisesRegex(stage.v6.Hold,"unmanaged"):
+                    stage.applications_entry_preview(home,root,plan)
+                self.assertEqual(sentinel.read_text(),"untouched")
+                apps.rename(home/"actual-applications")
+                apps.symlink_to(home/"actual-applications")
+                with self.assertRaisesRegex(stage.v6.Hold,"securely owned"):
+                    stage.applications_entry_preview(home,root,plan)
+
     def test_direct_qualification_uses_short_private_checkout_and_temp_paths(self):
         import socket
         import conversation_workflows as flow

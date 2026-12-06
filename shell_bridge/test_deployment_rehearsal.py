@@ -252,6 +252,19 @@ exit 98
     old_inventory["."] = (stat.S_IFDIR|0o700, uid, gid, payload)
     require(inventory(vault)==old_inventory,"permission repair changed historical evidence")
     installed.v6.require_reconciled_runs(HOME)
+    # Exercise actual native startup through the stable Applications entry.
+    app_review = installed.applications_entry_preview(HOME,root,plan)
+    app_result = installed.install_applications_entry(HOME,root,plan,app_review["fingerprint"])
+    stable = Path(app_result["path"])
+    require(stable.is_symlink() and stable.resolve()==release/installed.APPLICATION_NAME,
+            "stable Applications entry did not resolve")
+    startup = subprocess.run([str(stable/"Contents/MacOS/local-executor-maintenance"),"--verify-staged"],
+                             capture_output=True,text=True,timeout=45,cwd=release,
+                             env=installed.git_env(HOME))
+    require(startup.returncode==0 and startup.stdout.strip()=="NATIVE_STAGED_VERIFIED "+HEAD,
+            "stable path native startup refused: "+startup.stderr[-2000:])
+    require(installed.existing_staged_receipt(HOME,cfg,HEAD)["already_staged"] is True,
+            "verified stage could not be reopened")
     # Exercise actual failed-suite reporting and refusal before allowing any receipt.
     identity = installed.qualification_identity(HOME,cfg,plan)
     receipt = installed._qualification_path(HOME,cfg,identity,create=True)
@@ -302,6 +315,7 @@ exit 98
                       "lanes":list(installed.ACTIONS),"native_startup_verified":True,"native_tamper_refusal_verified":True,
                       "prior_enrollment_repinned":True,"keeper_inventory_unchanged":True,
                       "legacy_recovery_permissions_repaired":True,
+                      "stable_applications_entry_verified":True,
                       "failed_lane_refused":True,"repeat_stage_refused":True,
                       "exact_receipt_verified":True,"production_accepted":False,
                       "substitutions":["local exact Git clone","synthetic keeper process/launchctl census",

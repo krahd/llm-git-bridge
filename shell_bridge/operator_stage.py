@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -247,6 +248,144 @@ def verify_native_stage(home: Path, release: Path, commit: str) -> None:
     need(result.returncode == 0 and result.stdout.strip() == "NATIVE_STAGED_VERIFIED " + commit,
          "native maintenance verification failed; preserve staged artifacts: " +
          result.stderr.strip()[:4000])
+
+
+APPLICATION_NAME = "Local Executor Maintenance.app"
+
+
+def _applications_directory(home: Path, root: Path, *, create=False):
+    path = home / "Applications"
+    need(home.resolve() == home and root.resolve(strict=True) == root and
+         not path.is_relative_to(root) and not root.is_relative_to(path),
+         "Applications entry overlaps agent root or home is redirected")
+    if create:
+        try:
+            path.mkdir(mode=0o700)
+            v6._fsync_dir(home)
+        except FileExistsError:
+            pass
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path, None
+    need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and
+         not info.st_mode & 0o022 and path.resolve() == path,
+         "user Applications directory is not securely owned")
+    return path, (info.st_dev, info.st_ino)
+
+
+def applications_entry_preview(home: Path, root: Path, plan: dict) -> dict:
+    """Inspect one managed link; never adopt or overwrite a foreign app."""
+    commit = plan["release_commit"]
+    release = Path(plan["release_dir"])
+    expected = home / ".local/share/local-executor-bridge-releases" / commit
+    need(HASH.fullmatch(commit) is not None and release == expected,
+         "Applications target is not an exact managed release")
+    verify_native_stage(home, release, commit)
+    app_dir, identity = _applications_directory(home, root)
+    link = app_dir / APPLICATION_NAME
+    target = release / APPLICATION_NAME
+    old = None
+    if os.path.lexists(link):
+        info = link.lstat()
+        need(stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid(),
+             "Applications name is occupied by an unmanaged item; it will not be replaced")
+        previous = Path(os.readlink(link))
+        base = previous.parent
+        need(previous.is_absolute() and previous.name == APPLICATION_NAME and
+             base.parent == expected.parent and HASH.fullmatch(base.name) is not None and
+             previous.resolve(strict=True) == previous,
+             "Applications link is not an exact managed release; it will not be replaced")
+        verify_native_stage(home, base, base.name)
+        old = {"target": str(previous), "device": info.st_dev, "inode": info.st_ino}
+    report = {"kind": "maintenance_applications_entry", "path": str(link),
+              "target": str(target), "commit": commit,
+              "directory_identity": list(identity) if identity else None,
+              "previous": old, "already_current": old is not None and old["target"] == str(target),
+              "effect": "Create or update one user Applications link to the verified maintenance app. No daemon, release or journal changes."}
+    report["fingerprint"] = hashlib.sha256(json.dumps(report, sort_keys=True).encode()).hexdigest()
+    return report
+
+
+def install_applications_entry(home: Path, root: Path, plan: dict, fingerprint: str) -> dict:
+    """Serialize managed writers; atomically replace only a reviewed managed link."""
+    parent = operator_parent(home)
+    need(not parent.is_relative_to(root) and not root.is_relative_to(parent),
+         "Applications entry lock overlaps agent root")
+    fd = os.open(parent / ".applications-entry.lock",
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+             not info.st_mode & 0o077 and info.st_nlink == 1, "unsafe Applications entry lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise v6.Hold("another Applications entry operation is running") from exc
+        report = applications_entry_preview(home, root, plan)
+        need(report["fingerprint"] == fingerprint, "Applications entry review changed; no change made")
+        app_dir, identity = _applications_directory(home, root, create=True)
+        need(report["directory_identity"] is None or list(identity) == report["directory_identity"],
+             "Applications directory changed")
+        dirfd = os.open(app_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            meta = os.fstat(dirfd)
+            need((meta.st_dev, meta.st_ino) == identity, "Applications directory identity changed")
+            target = report["target"]
+            old = report["previous"]
+            def check_previous():
+                if old is None:
+                    try:
+                        os.stat(APPLICATION_NAME, dir_fd=dirfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        return
+                    raise v6.Hold("Applications name is no longer vacant")
+                st = os.stat(APPLICATION_NAME, dir_fd=dirfd, follow_symlinks=False)
+                need(stat.S_ISLNK(st.st_mode) and st.st_uid == os.getuid() and
+                     (st.st_dev, st.st_ino) == (old["device"], old["inode"]) and
+                     os.readlink(APPLICATION_NAME, dir_fd=dirfd) == old["target"],
+                     "Applications link changed after review")
+            check_previous()
+            if not report["already_current"]:
+                if old is None:
+                    os.symlink(target, APPLICATION_NAME, dir_fd=dirfd)
+                else:
+                    # The operator lock serializes managed writers; same-user
+                    # processes outside the controller are not a security boundary.
+                    temp = ".local-executor-maintenance-" + os.urandom(16).hex()
+                    os.symlink(target, temp, dir_fd=dirfd)
+                    try:
+                        check_previous()
+                        os.replace(temp, APPLICATION_NAME, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                    finally:
+                        try:
+                            st = os.stat(temp, dir_fd=dirfd, follow_symlinks=False)
+                            if stat.S_ISLNK(st.st_mode) and os.readlink(temp, dir_fd=dirfd) == target:
+                                os.unlink(temp, dir_fd=dirfd)
+                        except FileNotFoundError:
+                            pass
+                os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+        verified = applications_entry_preview(home, root, plan)
+        need(verified["already_current"], "Applications entry did not verify")
+        return {"status": "applications_entry_verified", "path": verified["path"],
+                "commit": verified["commit"], "target": verified["target"],
+                "changed": not report["already_current"]}
+    finally:
+        os.close(fd)
+
+
+def existing_staged_receipt(home: Path, cfg: dict, commit: str) -> dict:
+    """Resume a fully verified inert stage, never recreate partial artifacts."""
+    plan = plan_for(home, cfg, commit)
+    path = home / "Library/Application Support/llm-git-bridge/operator-plans" / (commit + ".json")
+    raw = v6._owned_regular(path, 64000)
+    reviewed_migration_plan(home, cfg, commit, path, hashlib.sha256(raw).hexdigest())
+    verify_native_stage(home, Path(plan["release_dir"]), commit)
+    return {"status": "staged_verified", "commit": commit, "plan_path": str(path),
+            "live_daemon_unchanged": True, "native_identity_verified": True,
+            "native_approval_still_required": True, "already_staged": True}
 
 
 def stage(home: Path, cfg_path: Path, cfg: dict, commit: str) -> dict:
@@ -572,7 +711,8 @@ def qualify_reviewed(home: Path, cfg: dict, plan: dict) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed",
-                                            "recovery-permissions-preview", "recovery-permissions-repair"])
+                                            "recovery-permissions-preview", "recovery-permissions-repair",
+                                            "applications-entry-preview", "applications-entry-install", "open-staged"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
@@ -586,6 +726,18 @@ def main(argv: list[str] | None = None) -> int:
     v6.verify_operator_context(v6.Host())
     home = Path.home().resolve()
     cfg_path, cfg = read_current_config(home)
+    if args.command in ("applications-entry-preview", "applications-entry-install"):
+        need(bool(args.expected) and args.plan is not None and bool(args.plan_sha256),
+             "exact verified maintenance release is required")
+        plan = reviewed_migration_plan(home, cfg, args.expected, args.plan, args.plan_sha256)
+        root = Path(cfg["allowed_root"])
+        if args.command == "applications-entry-preview":
+            result = applications_entry_preview(home, root, plan)
+        else:
+            need(bool(args.fingerprint), "exact Applications entry review required")
+            result = install_applications_entry(home, root, plan, args.fingerprint)
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.command in ("recovery-permissions-preview", "recovery-permissions-repair"):
         need(bool(args.expected) and args.plan is not None and bool(args.plan_sha256),
              "exact staged release plan required for local permission review")
@@ -608,15 +760,25 @@ def main(argv: list[str] | None = None) -> int:
     commit = canonical_sha()
     plan = plan_for(home, cfg, commit)
     if args.command == "preview":
-        print(json.dumps({"action": "stage_inert_release", "source_commit": commit,
-                         "release_dir": plan["release_dir"],
-                         "effect": "fetch reviewed canonical GitHub source and stage inert release",
+        release_path = Path(plan["release_dir"])
+        config_path = home / ".config/local-executor-bridge-releases" / commit
+        already_staged = os.path.lexists(release_path) or os.path.lexists(config_path)
+        if already_staged:
+            existing_staged_receipt(home, cfg, commit)
+        print(json.dumps({"action": "open_staged_release" if already_staged else "stage_inert_release",
+                         "source_commit": commit, "release_dir": plan["release_dir"],
+                         "already_staged": already_staged,
+                         "effect": "open verified existing stage" if already_staged else
+                                   "fetch reviewed canonical GitHub source and stage inert release",
                          "live_daemon_unchanged": True}, sort_keys=True))
         return 0
     need(args.expected == commit, "canonical source moved since operator review")
     if args.command == "stage":
         require_deployment_ci(commit)
         result = stage(home, cfg_path, cfg, commit)
+    elif args.command == "open-staged":
+        require_deployment_ci(commit)
+        result = existing_staged_receipt(home, cfg, commit)
     elif args.command in ("qualify-reviewed", "migrate-reviewed"):
         need(args.plan is not None and bool(args.plan_sha256),
              "exact reviewed plan is required")
