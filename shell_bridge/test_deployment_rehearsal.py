@@ -307,6 +307,45 @@ exit 98
                 "qualification lanes missing")
         again = installed.qualify_reviewed(HOME,cfg,plan)
         require(again["already_qualified"] is True, "exact receipt reuse failed")
+    # Exercise combined preparation on the real staged release and qualified
+    # runtime, including exact stale review rejection and both concrete guarded
+    # effects. Reset only disposable fixture mode/link, not historical bytes.
+    vault.chmod(0o755)
+    stable.unlink()
+    with patch.object(installed,"canonical_sha",return_value=HEAD), \
+         patch.object(installed,"read_current_config",side_effect=keeper_read), \
+         patch.object(installed,"require_deployment_ci",side_effect=lambda commit: require(commit==HEAD,"wrong release gate")):
+        def preparation_command(command, extra=()):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = installed.main([command,"--expected",HEAD,"--plan",str(plan_path),
+                                     "--plan-sha256",digest,*extra])
+            require(rc==0,"installed combined preparation command failed")
+            return json.loads(out.getvalue())
+        prep = preparation_command("prepare-preview")
+        require(prep["recovery"]["current_mode"]=="0755" and
+                not prep["applications"]["already_current"],"preparation fixture missing effects")
+        try:
+            preparation_command("prepare-reviewed",("--fingerprint","0"*64))
+        except installed.v6.Hold:
+            pass
+        else:
+            raise RuntimeError("stale combined preparation review accepted")
+        require(stat.S_IMODE(vault.stat().st_mode)==0o755 and not os.path.lexists(stable),
+                "stale combined preparation changed fixture")
+        combined = preparation_command("prepare-reviewed",("--fingerprint",prep["fingerprint"]))
+        require(combined["status"]=="prepared_verified" and
+                combined["qualification"]["already_qualified"] is True and
+                combined["applications_verified"] is True and
+                combined["recovery_history_reconciled"] is True and
+                combined["service_changes"] is False,"combined preparation did not verify")
+        require(stable.resolve()==release/installed.APPLICATION_NAME and inventory(vault)==old_inventory,
+                "combined preparation did not preserve exact expected effects")
+        reuse = preparation_command("prepare-preview")
+        require(reuse["applications"]["already_current"] and reuse["recovery"]["current_mode"]=="0700",
+                "combined preparation not idempotently observable")
+        again_combined = preparation_command("prepare-reviewed",("--fingerprint",reuse["fingerprint"]))
+        require(again_combined["status"]=="prepared_verified","combined preparation reuse failed")
     require({str(p):inventory(p) for p in protected}==before
             and (old_release.parent.parent/"local-executor-bridge").resolve()==old_release
             and not unexpected.exists(),"inert rehearsal changed keeper state or invoked unexpected operation")
@@ -316,10 +355,12 @@ exit 98
                       "prior_enrollment_repinned":True,"keeper_inventory_unchanged":True,
                       "legacy_recovery_permissions_repaired":True,
                       "stable_applications_entry_verified":True,
+                      "combined_preparation_verified":True,
+                      "combined_preparation_stale_refused":True,
                       "failed_lane_refused":True,"repeat_stage_refused":True,
                       "exact_receipt_verified":True,"production_accepted":False,
                       "substitutions":["local exact Git clone","synthetic keeper process/launchctl census",
-                                       "read-only Drive fixture","no live launchd cutover"]},
+                                       "read-only Drive fixture","exact CI gate substitution for candidate rehearsal","no live launchd cutover"]},
                      sort_keys=True))
 
 

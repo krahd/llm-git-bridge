@@ -182,7 +182,7 @@ private struct ReleaseIdentity {
 
 /// Independent operator UI. It never reads the bridge mailbox and never
 /// installs a second LaunchAgent. The guarded v6 controller retains authority.
-final class MaintenanceController: NSObject, NSApplicationDelegate {
+final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var release: ReleaseIdentity!
     private var window: NSWindow!
     private var output: NSTextView!
@@ -212,6 +212,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         window = NSWindow(contentRect: NSRect(x: 200, y: 180, width: 850, height: 655),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
+        window.delegate = self
         window.title = "Local Executor Maintenance — " + String(verified.commit.prefix(7))
         window.minSize = NSSize(width: 850, height: 525)
         let content = NSView(frame: window.contentView!.bounds)
@@ -266,6 +267,25 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         if ReleaseIdentity.canonical(entry.path) != verified.bundle.path {
             append("Prepare and migrate release includes updating the single persistent Applications entry.")
         }
+    }
+
+    // Closing an idle window must terminate this release's UI, not leave a
+    // stale Dock/process entry. Never interrupt an in-flight controller action.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if busy { append("An operator action is running; the window cannot close yet.") }
+        return !busy
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return !busy
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if busy {
+            append("An operator action is running; quitting is refused.")
+            return .terminateCancel
+        }
+        return .terminateNow
     }
 
     private func append(_ text: String) {
