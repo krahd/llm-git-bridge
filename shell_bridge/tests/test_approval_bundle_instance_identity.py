@@ -56,6 +56,16 @@ class UniqueApprovalBundleIdentityTests(unittest.TestCase):
             self.assertTrue(staging["LSUIElement"])
             self.assertTrue(production["LSUIElement"])
 
+    def test_approval_app_remains_accessory_during_foreground_reviews(self):
+        source = (ROOT / "approval_gui.swift").read_text(encoding="utf-8")
+        self.assertIn("NSApp.setActivationPolicy(.accessory)", source)
+        self.assertNotIn("NSApp.setActivationPolicy(.regular)", source)
+        review = source.split("private func reviewRequest(", 1)[1].split("private func closeReview()", 1)[0]
+        self.assertIn("NSApp.activate(ignoringOtherApps: true)", review)
+        self.assertIn("alert.window.makeKeyAndOrderFront(nil)", review)
+        self.assertIn("alert.window.makeFirstResponder(contents)", review)
+        self.assertIn('button.keyEquivalent = ""', review)
+
     def test_build_metadata_has_validated_timestamp_and_commit(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
             root = Path(temp)
