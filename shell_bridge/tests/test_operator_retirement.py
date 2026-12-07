@@ -78,6 +78,8 @@ class RetirementConsoleTests(unittest.TestCase):
             self.assertTrue(args.interactive_confirm)
             self.assertFalse(args.allow_legacy)
             self.assertFalse(args.delete_remote_branch)
+            self.assertEqual(args.expected_job_sha256, selected["job_sha256"])
+            self.assertEqual(args.expected_release_commit, Path(console.__file__).resolve().parent.name)
         self.write(dict(self.job, changed=True))
         with patch.object(console.w,"gc_jobs") as gc:
             with self.assertRaisesRegex(console.v6.Hold,"metadata changed"):

@@ -622,6 +622,31 @@ def _restore_interrupted_lock(w, args, state: Path) -> None:
         w.git(repo, "worktree", "lock", "--reason", f"ChatGPT workspace {args.job}", str(wt))
 
 
+def _verify_native_selection(w, args, state: Path) -> None:
+    """Recheck the locally selected exact metadata and release under both locks."""
+    digest = getattr(args, "expected_job_sha256", None)
+    commit = getattr(args, "expected_release_commit", None)
+    if digest is None and commit is None:
+        return  # existing independently reviewed legacy CLI
+    _need(w, isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+          and isinstance(commit, str) and HASH.fullmatch(commit) is not None
+          and getattr(args, "interactive_confirm", False)
+          and not args.allow_legacy, "invalid native retirement selection")
+    raw = _state_bytes(w, state, w.job_path(state, args.job))
+    _need(w, hashlib.sha256(raw).hexdigest() == digest,
+          "selected metadata changed under exact job lock; review again")
+    import operator_retirement as console
+    import v6_consolidate as v6
+    home = Path.home().resolve()
+    release = home / ".local/share/local-executor-bridge-releases" / commit
+    try:
+        cfg, actual_state = console.installed_context(home, release)
+    except (v6.Hold, OSError, ValueError) as exc:
+        raise w.WorkspaceError("installed retirement release changed: " + str(exc)) from exc
+    _need(w, actual_state == state and cfg.get("allowed_root") == args.allowed_root,
+          "native retirement state or allowed root changed")
+
+
 def _retire_locked(w, args, state: Path) -> dict:
     job, repo, wt = _snapshot(w, state, args.job, args.repo,
                               args.retention_days, args.allow_legacy)
@@ -647,6 +672,7 @@ def _retire_locked(w, args, state: Path) -> dict:
     _check_quiescent_state(w, state)
     _need(w, _review_identity(w, state, current, repo, wt, stats, tip, allowed_root) == identity,
           "retirement preservation evidence changed after inspection")
+    _verify_native_selection(w, args, state)
     before = _volume_available(wt.parent)
     # A durable exact-job intent is written only *after* all validation.
     # If interrupted between Git removal and final metadata commit, the
@@ -714,6 +740,7 @@ def gc_jobs(args, w):
         except (OSError, ValueError) as exc:
             raise w.WorkspaceError("cannot acquire exact retirement job lock safely") from exc
         try:
+            _verify_native_selection(w, args, state)
             if interactive:
                 # Interrupted deletion has a different recovery workflow.
                 # Do not reinterpret a new UI confirmation as recovery approval.

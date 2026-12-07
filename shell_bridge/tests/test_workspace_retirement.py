@@ -143,6 +143,16 @@ class RetireTests(unittest.TestCase):
         args.update(overrides)
         return w.gc_jobs(argparse.Namespace(**args))
 
+    def test_native_selected_metadata_is_rechecked_inside_job_lock(self):
+        with patch.object(ret, "_require_operator"), \
+             patch.object(ret, "_retire_locked") as retire:
+            with self.assertRaisesRegex(w.WorkspaceError, "metadata changed under exact job lock"):
+                self.gc(confirm_job=None, interactive_confirm=True,
+                        expected_job_sha256="0"*64, expected_release_commit="a"*40,
+                        allowed_root=str(self.root))
+            retire.assert_not_called()
+        self.assertTrue(self.wt.exists())
+
     def test_lifecycle_status_identifies_integrated_backlog(self):
         info=w.lifecycle_status(argparse.Namespace(state_dir=str(self.state),repo=str(self.repo)))
         self.assertEqual(info["integrated_retained"],1)

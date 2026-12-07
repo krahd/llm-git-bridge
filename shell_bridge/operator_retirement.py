@@ -173,7 +173,9 @@ def retire_selected(cfg: dict, state: Path, selected: dict) -> list[dict]:
     args = argparse.Namespace(state_dir=str(state), repo=str(repo), job=jid,
         retention_days=ret.DEFAULT_RETENTION_DAYS, allow_legacy=False,
         delete_remote_branch=False, confirm_job=None, interactive_confirm=True,
-        enable_maintenance_gc=True, allowed_root=str(root))
+        enable_maintenance_gc=True, allowed_root=str(root),
+        expected_job_sha256=selected["job_sha256"],
+        expected_release_commit=Path(__file__).resolve().parent.name)
     return w.gc_jobs(args)
 
 
