@@ -708,11 +708,83 @@ def qualify_reviewed(home: Path, cfg: dict, plan: dict) -> dict:
             "evidence_path": str(path), "already_qualified": False}
 
 
+def preparation_preview(home: Path, cfg: dict, plan: dict, live_config: Path) -> dict:
+    """One read-only, exact-effect review for the routine preparation sequence."""
+    root = Path(cfg["allowed_root"])
+    identity = qualification_identity(home, cfg, plan)
+    recovery = v6.recovery_permissions_preview(home, root)
+    need(recovery["history_all_reconciled"] is True,
+         "unresolved recovery history; inspect independently before preparing migration")
+    entry = applications_entry_preview(home, root, plan)
+    report = {
+        "kind": "maintenance_preparation", "commit": plan["release_commit"],
+        "identity": identity, "applications": entry, "recovery": recovery,
+        "live_config": str(live_config),
+        "already_installed": live_config == home / ".config/local-executor-bridge-releases" /
+            plan["release_commit"] / "config.json",
+        "effects": ["Run or reuse exact direct Mac qualification; preserve its receipt",
+                    "Tighten only the reviewed recovery directory if needed",
+                    "Create or update only the reviewed managed Applications link"],
+        "service_changes": False,
+    }
+    report["fingerprint"] = hashlib.sha256(_canonical_json(report)).hexdigest()
+    return report
+
+
+def prepare_reviewed(home: Path, cfg: dict, plan: dict, live_config: Path,
+                     fingerprint: str) -> dict:
+    """Consume one reviewed preparation, without touching launchd or journals.
+
+    Individual effects retain their existing exact-object guards. If anything
+    changes, a fresh preview reconciles completed preparation; never retry a
+    cutover on the strength of preparation alone.
+    """
+    preview = preparation_preview(home, cfg, plan, live_config)
+    need(preview["fingerprint"] == fingerprint, "preparation review changed; no change made")
+    qualified = qualify_reviewed(home, cfg, plan)
+    need(qualified.get("status") == "qualified_verified" and
+         qualified.get("identity") == preview["identity"],
+         "qualification identity differs from reviewed preparation")
+    after_path, after_cfg = read_current_config(home)
+    need(after_path == live_config and after_cfg == cfg and
+         canonical_sha() == plan["release_commit"], "live configuration or canonical source changed")
+    need(preparation_preview(home, cfg, plan, live_config) == preview,
+         "preparation effects changed during qualification; reconcile before retry")
+    root = Path(cfg["allowed_root"])
+    recovery = preview["recovery"]
+    if recovery["current_mode"] != "0700":
+        repaired = v6.repair_recovery_permissions(home, root, recovery["fingerprint"])
+        need(repaired.get("status") == "recovery_permissions_verified",
+             "recovery directory repair requires reconciliation")
+    final_recovery = v6.recovery_permissions_preview(home, root)
+    need(final_recovery["current_mode"] == "0700" and
+         final_recovery["history_all_reconciled"] is True and
+         final_recovery["history"] == recovery["history"],
+         "recovery history or permissions changed during preparation")
+    entry = preview["applications"]
+    if not entry["already_current"]:
+        installed = install_applications_entry(home, root, plan, entry["fingerprint"])
+        need(installed.get("status") == "applications_entry_verified",
+             "Applications entry requires reconciliation")
+    final_entry = applications_entry_preview(home, root, plan)
+    need(final_entry["already_current"] is True, "Applications entry is not current")
+    need(require_qualification(home, cfg, plan)["identity"] == preview["identity"],
+         "qualification changed during preparation")
+    after_path, after_cfg = read_current_config(home)
+    need(after_path == live_config and after_cfg == cfg and
+         canonical_sha() == plan["release_commit"], "live configuration or canonical source changed")
+    return {"status": "prepared_verified", "commit": plan["release_commit"],
+            "identity": preview["identity"], "already_installed": preview["already_installed"],
+            "applications_verified": True, "recovery_history_reconciled": True,
+            "service_changes": False, "qualification": qualified}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed",
                                             "recovery-permissions-preview", "recovery-permissions-repair",
-                                            "applications-entry-preview", "applications-entry-install", "open-staged"])
+                                            "applications-entry-preview", "applications-entry-install", "open-staged",
+                                            "prepare-preview", "prepare-reviewed"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
@@ -779,6 +851,15 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "open-staged":
         require_deployment_ci(commit)
         result = existing_staged_receipt(home, cfg, commit)
+    elif args.command in ("prepare-preview", "prepare-reviewed"):
+        need(args.plan is not None and bool(args.plan_sha256), "exact reviewed plan is required")
+        require_deployment_ci(commit)
+        plan = reviewed_migration_plan(home, cfg, commit, args.plan, args.plan_sha256)
+        if args.command == "prepare-preview":
+            result = preparation_preview(home, cfg, plan, cfg_path)
+        else:
+            need(bool(args.fingerprint), "exact preparation review required")
+            result = prepare_reviewed(home, cfg, plan, cfg_path, args.fingerprint)
     elif args.command in ("qualify-reviewed", "migrate-reviewed"):
         need(args.plan is not None and bool(args.plan_sha256),
              "exact reviewed plan is required")

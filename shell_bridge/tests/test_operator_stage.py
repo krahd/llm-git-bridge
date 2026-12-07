@@ -18,6 +18,72 @@ spec.loader.exec_module(stage)
 
 
 class OperatorStageTests(unittest.TestCase):
+    def test_combined_preparation_refuses_stale_review_before_qualification(self):
+        home = Path("/operator")
+        cfg = {"allowed_root": "/operator/repos"}
+        plan = {"release_commit": "a"*40}
+        live = home / "live.json"
+        with patch.object(stage, "preparation_preview", return_value={"fingerprint": "a"}), \
+             patch.object(stage, "qualify_reviewed") as qualify:
+            with self.assertRaisesRegex(stage.v6.Hold, "review changed"):
+                stage.prepare_reviewed(home, cfg, plan, live, "b")
+            qualify.assert_not_called()
+
+    def test_combined_preparation_rechecks_effects_and_never_mutates_services(self):
+        home = Path("/operator")
+        cfg = {"allowed_root": "/operator/repos"}
+        plan = {"release_commit": "a"*40}
+        live = home / "live.json"
+        identity = {"source_commit": plan["release_commit"]}
+        recovery = {"current_mode": "0755", "history": [], "history_all_reconciled": True,
+                    "fingerprint": "recovery"}
+        entry = {"already_current": False, "fingerprint": "entry"}
+        preview = {"fingerprint": "review", "identity": identity, "recovery": recovery,
+                   "applications": entry, "already_installed": False}
+        qualified = {"status": "qualified_verified", "identity": identity}
+        with patch.object(stage, "preparation_preview", side_effect=[preview, preview]), \
+             patch.object(stage, "qualify_reviewed", return_value=qualified), \
+             patch.object(stage, "read_current_config", return_value=(live, cfg)), \
+             patch.object(stage, "canonical_sha", return_value=plan["release_commit"]), \
+             patch.object(stage.v6, "repair_recovery_permissions",
+                          return_value={"status": "recovery_permissions_verified"}) as repair, \
+             patch.object(stage.v6, "recovery_permissions_preview",
+                          return_value={**recovery, "current_mode": "0700"}), \
+             patch.object(stage, "install_applications_entry",
+                          return_value={"status": "applications_entry_verified"}) as install, \
+             patch.object(stage, "applications_entry_preview", return_value={"already_current": True}), \
+             patch.object(stage, "require_qualification", return_value={"identity": identity}), \
+             patch.object(stage.v6, "migrate") as migrate:
+            result = stage.prepare_reviewed(home, cfg, plan, live, "review")
+            self.assertEqual(result["status"], "prepared_verified")
+            self.assertFalse(result["service_changes"])
+            repair.assert_called_once_with(home, Path(cfg["allowed_root"]), "recovery")
+            install.assert_called_once_with(home, Path(cfg["allowed_root"]), plan, "entry")
+            migrate.assert_not_called()
+        with patch.object(stage, "preparation_preview",
+                          side_effect=[preview, {**preview, "fingerprint": "changed"}]), \
+             patch.object(stage, "qualify_reviewed", return_value=qualified), \
+             patch.object(stage, "read_current_config", return_value=(live, cfg)), \
+             patch.object(stage, "canonical_sha", return_value=plan["release_commit"]), \
+             patch.object(stage.v6, "repair_recovery_permissions") as repair, \
+             patch.object(stage, "install_applications_entry") as install:
+            with self.assertRaisesRegex(stage.v6.Hold, "effects changed"):
+                stage.prepare_reviewed(home, cfg, plan, live, "review")
+            repair.assert_not_called()
+            install.assert_not_called()
+
+    def test_combined_preparation_blocks_unresolved_history(self):
+        home = Path("/operator")
+        cfg = {"allowed_root": "/operator/repos"}
+        plan = {"release_commit": "a"*40}
+        with patch.object(stage, "qualification_identity", return_value={}), \
+             patch.object(stage.v6, "recovery_permissions_preview",
+                          return_value={"history_all_reconciled": False}), \
+             patch.object(stage, "applications_entry_preview") as entry:
+            with self.assertRaisesRegex(stage.v6.Hold, "unresolved recovery"):
+                stage.preparation_preview(home, cfg, plan, home/"live.json")
+            entry.assert_not_called()
+
     def test_applications_entry_create_update_and_stale_review(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
@@ -304,6 +370,9 @@ class OperatorStageTests(unittest.TestCase):
     def test_only_operator_app_can_stage_and_no_service_is_started_by_ui(self):
         swift = (ROOT / "maintenance_app.swift").read_text("utf-8")
         self.assertIn("Stage canonical GitHub release", swift)
+        self.assertIn("Prepare and migrate release", swift)
+        self.assertIn('"prepare-preview"', swift)
+        self.assertIn('"prepare-reviewed"', swift)
         self.assertIn("Qualify release on Mac", swift)
         self.assertIn("Mac qualification recorded for exact source", swift)
         self.assertIn("qualify-reviewed", swift)
