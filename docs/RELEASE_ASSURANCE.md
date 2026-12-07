@@ -72,3 +72,7 @@ Rehearse the legacy 0755 intermediate consolidation directory with private histo
 ## Operator launch and reopen
 
 Test initial stable user Applications entry, stale-review refusal, exact managed-link update, foreign item preservation and redirected parent refusal. The hosted Mac rehearsal invokes the real native startup verifier through the stable entry and reopens the exact previously staged receipt. This tests path identity, not Spotlight indexing or actual interactive LaunchServices behaviour; physical acceptance must include reopening the app from Applications and transitioning to the new verified release without a duplicate window.
+
+## Persistent menu-bar acceptance
+
+Migration deliberately stops obsolete approval UI processes. The exact managed dialog-mode daemon must request launch of its own manifest-verified native app after positive mailbox lock ownership, even if no approval is pending. Source-tree and non-dialog runs must not open a UI. LaunchServices acknowledgement is not proof of a visible icon; physical acceptance includes menu-bar presence and one actual native approval exercise. Preserve the separate approval gates and do not create another daemon or launch agent.
