@@ -86,6 +86,24 @@ class RetirementConsoleTests(unittest.TestCase):
                 console.retire_selected({"allowed_root":str(self.root)},self.state,selected)
             gc.assert_not_called()
 
+    def test_native_parent_requires_exact_independent_app(self):
+        release = self.home / ".local/share/local-executor-bridge-releases" / ("a"*40)
+        with patch.object(console.pwd, "getpwuid") as owner, \
+             patch.object(console, "__file__", str(release/"operator_retirement.py")), \
+             patch.object(console.v6, "verify_operator_context"), \
+             patch.object(console, "installed_context", return_value=({"allowed_root":str(self.root)}, self.state)), \
+             patch.object(console, "_native_parent_path", return_value=self.home/"unrelated"):
+            owner.return_value.pw_dir = str(self.home)
+            with self.assertRaisesRegex(console.v6.Hold, "direct parent"):
+                console.require_native_parent()
+
+    def test_native_command_never_reaches_selection_without_parent(self):
+        with patch.object(console, "require_native_parent", side_effect=console.v6.Hold("not app")), \
+             patch.object(console, "native_selection") as select:
+            with self.assertRaisesRegex(console.v6.Hold, "not app"):
+                console.native_main(["native-execute", "test-job", "a"*64, "b"*64])
+            select.assert_not_called()
+
     def test_native_selection_refuses_noncanonical_transport(self):
         self.write(dict(self.job, remote_url="ext::unexpected-command"))
         selected = console.candidates(self.home, self.root, self.state)["candidates"][0]
@@ -150,7 +168,9 @@ class RetirementConsoleTests(unittest.TestCase):
         self.assertIn("retirement_launcher_sha256",installer)
         self.assertIn("operator_retirement_sha256",installer)
         self.assertIn("Retire One Workspace.command",installer)
-        self.assertIn("activateFileViewerSelecting([launcher])",app)
+        self.assertIn("native-preview",app)
+        self.assertIn("native-execute",app)
+        self.assertNotIn("activateFileViewerSelecting([launcher])",app)
         self.assertNotIn("launchctl bootout",app)
         self.assertNotIn("workspace.py gc",app)
 

@@ -431,9 +431,10 @@ def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool, *,
     return tip
 
 
-def _require_operator(w) -> None:
-    _need(w, sys.stdin.isatty() and sys.stdout.isatty(),
-          "local interactive operator terminal required; not a mailbox command")
+def _require_operator(w, native: bool = False) -> None:
+    if not native:
+        _need(w, sys.stdin.isatty() and sys.stdout.isatty(),
+              "local interactive operator terminal required; not a mailbox command")
     _need(w, platform.system() == "Darwin", "retirement is macOS operator-only")
     _need(w, not any(os.environ.get(key) for key in (
           "_LOCAL_EXECUTOR_NESTED_VALIDATION", "CHATGPT_SHELL_BRIDGE_REQUEST_ID",
@@ -444,6 +445,9 @@ def _require_operator(w) -> None:
     host = v6.Host()
     try:
         v6.verify_operator_context(host)
+        if native:
+            import operator_retirement as console
+            console.require_native_parent()
         loaded = host.launchctl_list()
         # A failed launchctl query is never evidence of absence. The canonical
         # host adapter checks the exit status and filters known bridge labels.
@@ -473,7 +477,7 @@ def _check_quiescent_state(w, state: Path) -> None:
 
 
 @contextmanager
-def _operator_mutation(w, state: Path):
+def _operator_mutation(w, state: Path, native: bool = False):
     """Serialize retirement with the canonical independent migration controller."""
     import v6_consolidate as v6
     home = Path.home().resolve()
@@ -481,7 +485,7 @@ def _operator_mutation(w, state: Path):
           "retirement requires the canonical production journal")
     try:
         with v6.operator_mutation_guard(home):
-            _require_operator(w)
+            _require_operator(w, native)
             _check_quiescent_state(w, state)
             yield
     except (v6.Hold, OSError, ValueError) as exc:
@@ -647,16 +651,66 @@ def _verify_native_selection(w, args, state: Path) -> None:
           "native retirement state or allowed root changed")
 
 
+
+def _native_review_digest(job: dict, repo: Path, wt: Path, identity: dict,
+                          job_digest: str, release_commit: str) -> dict:
+    report = {
+        "kind": "native_retirement_review", "job_id": job["job_id"],
+        "repo": str(repo), "worktree": str(wt),
+        "checkpoint": job["last_remote_checkpoint"], "integration_commit": job["integration_commit"],
+        "job_sha256": job_digest, "release_commit": release_commit,
+        "preservation": identity,
+        "effect": "Remove only this verified checkout; keep branches, integration receipt and LFS store",
+        "service_changes": False,
+    }
+    report["fingerprint"] = hashlib.sha256(
+        (json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    ).hexdigest()
+    return report
+
+
+def native_review(w, args, state: Path) -> dict:
+    """Independent app review; both locks, same preservation checks, no removal."""
+    _need(w, isinstance(args.job, str) and JOB_ID.fullmatch(args.job) is not None,
+          "invalid selected job")
+    _require_operator(w, True)
+    with _operator_mutation(w, state, True):
+        lock = _retirement_job_lock(w, state, args.job)
+        try:
+            _verify_native_selection(w, args, state)
+            job, repo, wt = _snapshot(w, state, args.job, args.repo,
+                                      args.retention_days, False)
+            _need(w, not job.get("retirement_intent"), "interrupted retirement needs reconciliation")
+            root = Path(args.allowed_root)
+            tip = _check_remote(w, state, job, repo, False, allowed_root=root)
+            stats = _check_checkout(w, repo, wt, allowed_root=root)
+            _check_handles(w, wt)
+            identity = _review_identity(w, state, job, repo, wt, stats, tip, root)
+            _require_operator(w, True)
+            _check_quiescent_state(w, state)
+            _verify_native_selection(w, args, state)
+            return _native_review_digest(job, repo, wt, identity, args.expected_job_sha256,
+                                         args.expected_release_commit)
+        finally:
+            lock.close()
+
+
 def _retire_locked(w, args, state: Path) -> dict:
+    native_digest = getattr(args, "native_review_sha256", None)
+    native = native_digest is not None
     job, repo, wt = _snapshot(w, state, args.job, args.repo,
                               args.retention_days, args.allow_legacy)
     allowed_root = Path(getattr(args, "allowed_root", None) or repo.parent)
     tip = _check_remote(w, state, job, repo, args.allow_legacy, allowed_root=allowed_root)
     stats = _check_checkout(w, repo, wt, allowed_root=allowed_root)
     _check_handles(w, wt)
-    _require_operator(w)
+    _require_operator(w, native)
     identity = _review_identity(w, state, job, repo, wt, stats, tip, allowed_root)
-    if getattr(args, "interactive_confirm", False):
+    if native:
+        _need(w, _native_review_digest(job, repo, wt, identity, args.expected_job_sha256,
+                                      args.expected_release_commit)["fingerprint"] == native_digest,
+              "native preservation review changed; no retirement authorised")
+    elif getattr(args, "interactive_confirm", False):
         _interactive_confirmation(w, job, repo, wt, stats,
                                   identity["receipt_sha256"] is not None, identity)
     # The entire exact identity and all preservation checks must still hold
@@ -668,7 +722,7 @@ def _retire_locked(w, args, state: Path) -> dict:
     stats = _check_checkout(w, repo, wt, allowed_root=allowed_root)
     _check_handles(w, wt)
     tip = _check_remote(w, state, job, repo, args.allow_legacy, allowed_root=allowed_root)
-    _require_operator(w)
+    _require_operator(w, native)
     _check_quiescent_state(w, state)
     _need(w, _review_identity(w, state, current, repo, wt, stats, tip, allowed_root) == identity,
           "retirement preservation evidence changed after inspection")
@@ -732,9 +786,17 @@ def gc_jobs(args, w):
     else:
         _need(w, getattr(args, "confirm_job", None) == args.job,
               "explicit --confirm-job matching exact job ID is required")
-    _require_operator(w)
+    native_digest = getattr(args, "native_review_sha256", None)
+    native = native_digest is not None
+    if native:
+        _need(w, interactive and isinstance(native_digest, str)
+              and re.fullmatch(r"[0-9a-f]{64}", native_digest) is not None
+              and isinstance(getattr(args, "expected_job_sha256", None), str)
+              and isinstance(getattr(args, "expected_release_commit", None), str)
+              and not args.allow_legacy, "invalid native review binding")
+    _require_operator(w, native)
     state = w.state_root(args.state_dir)
-    with _operator_mutation(w, state):
+    with _operator_mutation(w, state, native):
         try:
             lock = _retirement_job_lock(w, state, args.job)
         except (OSError, ValueError) as exc:

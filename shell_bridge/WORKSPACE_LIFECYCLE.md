@@ -59,36 +59,9 @@ candidate*, even if a receipt appears present.
 The active production daemon must be **stopped using the canonical production
 operations procedure** before any deletion. Never stop/upgrade/restart the
 service from its own mailbox, and never execute these commands remotely.
-Use a real operator Terminal; the tool also verifies absence of the daemon
-process and current open handles. Inspect one exact job and its evidence first.
+The verified native maintenance app provides **Review exact worktree retirement**. It offers bounded age candidates and accepts no remote selection or consent. After independently established service quiescence, select one candidate, inspect the full preservation report, and approve one exact review using the native click-only panel. Its direct child verifies the parent executable and release manifest, acquires both locks, rechecks the exact job digest and complete preservation fingerprint, and refuses any changed or ambiguous state. It does not unload or restart the service; a separately validated quiescence/restoration controller remains required.
 
-```bash
-python3 shell_bridge/workspace.py --state-dir "$HOME/.local/state/chatgpt-shell-bridge" \
-  gc --repo "$HOME/tom-repos/professional-opportunities" \
-  --job EXACT_JOB_ID --confirm-job EXACT_JOB_ID --enable-maintenance-gc
-```
-
-### No-copy operator handoff
-
-After a qualified release is installed, the maintenance app's **Open retirement
-Terminal** action reveals its manifest-verified `Retire One Workspace.command`
-in Finder. Double-click the file locally after the bridge has been independently
-unloaded using the existing operator procedure. No shell commands or job IDs
-are copied from a conversation. The console verifies the exact registered and
-directly qualified release, offers at most 100 metadata-only age candidates,
-and asks the operator to select one. The existing GC gate then performs all
-preservation checks and requests the exact typed job confirmation. It does not
-stop or restart the service, reconcile interrupted deletions, offer a legacy
-override, or authorise any action from a mailbox. Service quiescence and
-restoration remain separate operator procedures.
-
-For interactive review, replace the prefilled `--confirm-job EXACT_JOB_ID`
-with `--interactive-confirm`. The tool runs the preservation inspection first,
-then displays the exact repository, checkout, checkpoint, integration SHA and
-inspection summary in the actual controlling terminal. The operator must type
-`RETIRE EXACT_JOB_ID`. It repeats the identity, preservation, handle, and
-quiescence checks after the confirmation. Interactive review cannot reconcile
-an interrupted deletion; use the explicit recovery procedure instead.
+The legacy interactive console is retained for emergency recovery only. No terminal commands or hidden-directory navigation are part of the normal native retirement review. Interrupted removal and explicitly authorised historical pre-receipt integrations use separate recovery procedures.
 
 A successful retirement records the signed before/after available-volume
 byte difference, when available. This is a filesystem observation, not an

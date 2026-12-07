@@ -193,6 +193,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
     private var controller: String { release.base.appendingPathComponent("v6_consolidate.py").path }
     private var stageScript: String { release.base.appendingPathComponent("operator_stage.py").path }
     private var workspace: String { release.base.appendingPathComponent("workspace.py").path }
+    private var retirement: String { release.base.appendingPathComponent("operator_retirement.py").path }
     private var state: String { release.state }
     private var root: String { release.root }
 
@@ -235,7 +236,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
             ("Verify installed owner", #selector(verify)),
             ("Review rollback", #selector(rollback)),
             ("Review worktree candidates", #selector(candidates)),
-            ("Open retirement Terminal", #selector(retirementTerminal)),
+            ("Review exact worktree retirement", #selector(retirementReview)),
             ("Review recovery permissions", #selector(recoveryPermissions)),
             ("Keep in Applications", #selector(keepInApplications))
         ]
@@ -298,7 +299,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
     private func process(_ script: String, _ arguments: [String],
                          completion: ((Int32, String) -> Void)? = nil) {
         guard !busy else { append("Another operator action is still running."); return }
-        guard release.reverified(), [controller, stageScript, workspace].contains(script), !arguments.isEmpty else {
+        guard release.reverified(), [controller, stageScript, workspace, retirement].contains(script), !arguments.isEmpty else {
             append("HOLD: installed operator paths are invalid.")
             return
         }
@@ -647,25 +648,60 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         }
     }
 
-    @objc private func retirementTerminal() {
-        guard !busy, release.reverified() else {
-            append("HOLD: another action is running or release identity changed.")
-            return
-        }
-        let launcher = release.base.appendingPathComponent("Retire One Workspace.command")
-        let description = "Opens the fixed independent local Terminal console. " +
-            "It will refuse to proceed while any bridge is loaded, or the journal is active. " +
-            "It does not stop or start services. Select one candidate there, review the full preservation checks, " +
-            "then type the exact job confirmation. Nothing is authorised by this click."
-        if review("Open independent retirement console?", description) {
-            guard release.reverified() else {
-                append("HOLD: release changed since review.")
+    @objc private func retirementReview() {
+        process(retirement, ["native-list"]) { status, report in
+            guard status == 0, let data = report.data(using: .utf8),
+                  let parsed = ReleaseIdentity.json(data),
+                  let rows = parsed["candidates"] as? [[String: Any]],
+                  let quiet = parsed["quiescent"] as? Bool else {
+                self.append("HOLD: exact retirement inventory unavailable.")
                 return
             }
-            // Finder reveals the exact verified launcher; the operator starts
-            // the actual Terminal session. No generated shell or consent token.
-            NSWorkspace.shared.activateFileViewerSelecting([launcher])
-            append("Double-click Retire One Workspace.command when the daemon has been independently unloaded.")
+            guard quiet else {
+                self.append("Retirement is not authorised while the service is loaded or the journal is active. Age candidates are inspection only.")
+                return
+            }
+            guard !rows.isEmpty else {
+                self.append("No eligible age candidates with retained integration receipts.")
+                return
+            }
+            let selection = NSAlert()
+            selection.messageText = "Select one age candidate for preservation review"
+            selection.informativeText = "Selection is not consent to delete. Preservation checks run before the separate click-only review."
+            selection.addButton(withTitle: "Inspect")
+            selection.addButton(withTitle: "Cancel")
+            let menu = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 640, height: 26), pullsDown: false)
+            var valid: [(String, String)] = []
+            for row in rows {
+                guard let job = row["job_id"] as? String,
+                      let digest = row["job_sha256"] as? String,
+                      let repo = row["repo"] as? String,
+                      job.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", options: .regularExpression) != nil,
+                      ReleaseIdentity.hex(digest, 64) else { continue }
+                valid.append((job, digest))
+                menu.addItem(withTitle: job + " — " + (repo as NSString).lastPathComponent)
+            }
+            guard !valid.isEmpty else { return }
+            selection.accessoryView = menu
+            guard selection.runModal() == .alertFirstButtonReturn,
+                  valid.indices.contains(menu.indexOfSelectedItem) else { return }
+            let (job, digest) = valid[menu.indexOfSelectedItem]
+            self.process(self.retirement, ["native-preview", job, digest]) { code, rendered in
+                guard code == 0, let bytes = rendered.data(using: .utf8),
+                      let review = ReleaseIdentity.json(bytes),
+                      review["kind"] as? String == "native_retirement_review",
+                      review["job_id"] as? String == job,
+                      review["job_sha256"] as? String == digest,
+                      review["release_commit"] as? String == self.release.commit,
+                      review["service_changes"] as? Bool == false,
+                      let fingerprint = review["fingerprint"] as? String,
+                      ReleaseIdentity.hex(fingerprint, 64) else {
+                    self.append("HOLD: full preservation review did not pass.")
+                    return
+                }
+                guard self.review("Retire this exact inspected checkout?", rendered) else { return }
+                self.process(self.retirement, ["native-execute", job, digest, fingerprint])
+            }
         }
     }
 

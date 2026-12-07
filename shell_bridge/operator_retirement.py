@@ -3,12 +3,15 @@
 
 This is not a trusted mailbox operation and does not unload, restart,
 disable or install any service. The existing exact-job GC gate remains
-the only deletion mechanism. Never accept selection or consent in argv.
+the only deletion mechanism. The independent native application can pass
+a locally selected exact review, only as its direct verified child.
+The emergency interactive console takes no caller-supplied arguments.
 """
 from __future__ import annotations
 
 import argparse
 import calendar
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -151,7 +154,84 @@ def choose(report: dict, output, input_) -> dict | None:
     return report["candidates"][int(raw) - 1]
 
 
-def retire_selected(cfg: dict, state: Path, selected: dict) -> list[dict]:
+def _native_parent_path() -> Path:
+    require(sys.platform == "darwin", "native retirement requires macOS")
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    call = lib.proc_pidpath
+    call.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    call.restype = ctypes.c_int
+    buf = ctypes.create_string_buffer(4096)
+    parent = os.getppid()
+    size = call(parent, buf, len(buf))
+    require(0 < size < len(buf) and os.getppid() == parent,
+            "cannot identify direct native operator parent")
+    return Path(os.fsdecode(buf.value))
+
+
+def require_native_parent() -> None:
+    """Only the verified immutable native controller may use the non-TTY path."""
+    require(not any(os.environ.get(k) for k in (
+        "CHATGPT_SHELL_BRIDGE_REQUEST_ID", "LOCAL_EXECUTOR_CALLER_BRIDGE_INSTANCE_ID",
+        "LOCAL_EXECUTOR_CALLER_STATE_DIR", "LOCAL_EXECUTOR_CALLER_DRIVE_ROOT_FOLDER_ID",
+        "_LOCAL_EXECUTOR_NESTED_VALIDATION")), "mailbox or nested context refused")
+    v6.verify_operator_context(v6.Host())
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    release = Path(__file__).resolve().parent
+    cfg, _ = installed_context(home, release)
+    root = Path(cfg["allowed_root"])
+    expected = release / "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance"
+    parent = _native_parent_path()
+    require(parent == expected and parent.resolve(strict=True) == expected,
+            "direct parent is not the exact native maintenance app")
+    stage._operator_owned_directory(home, expected.parent, root)
+    manifest = v6.verify_release(stage.plan_for(home, cfg, release.name))["manifest"]
+    require(v6.sha256(stage._private_evidence_bytes(expected, 64 << 20)) ==
+            manifest.get("maintenance_app_executable_sha256"), "native parent executable changed")
+
+
+def native_selection(cfg: dict, state: Path, job_id: str, digest: str) -> dict:
+    require(ret.JOB_ID.fullmatch(job_id) is not None and re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+            "invalid native candidate binding")
+    report = candidates(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(), Path(cfg["allowed_root"]), state)
+    matches = [r for r in report["candidates"] if r["job_id"] == job_id and r["job_sha256"] == digest]
+    require(len(matches) == 1, "selected exact age candidate changed; inspect again")
+    return matches[0]
+
+
+def native_main(argv: list[str]) -> int:
+    require_native_parent()
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    release = Path(__file__).resolve().parent
+    cfg, state = installed_context(home, release)
+    if argv == ["native-list"]:
+        report = candidates(home, Path(cfg["allowed_root"]), state)
+        try:
+            ret._require_operator(w, True)
+            ret._check_quiescent_state(w, state)
+            report["quiescent"] = True
+        except w.WorkspaceError as exc:
+            report["quiescent"] = False
+            report["hold"] = str(exc)
+        print(json.dumps(report, sort_keys=True))
+        return 0
+    require(len(argv) in (3, 4) and
+            ((argv[0] == "native-preview" and len(argv) == 3) or
+             (argv[0] == "native-execute" and len(argv) == 4)),
+            "only fixed native retirement actions allowed")
+    selected = native_selection(cfg, state, argv[1], argv[2])
+    args = selection_args(cfg, state, selected)
+    if argv[0] == "native-preview":
+        result = ret.native_review(w, args, state)
+    else:
+        require(re.fullmatch(r"[0-9a-f]{64}", argv[3]) is not None,
+                "invalid reviewed preservation fingerprint")
+        args.native_review_sha256 = argv[3]
+        result = w.gc_jobs(args)
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+def selection_args(cfg: dict, state: Path, selected: dict) -> argparse.Namespace:
     jid = selected["job_id"]
     require(ret.JOB_ID.fullmatch(jid) is not None, "invalid selected job")
     root = Path(cfg["allowed_root"])
@@ -176,10 +256,16 @@ def retire_selected(cfg: dict, state: Path, selected: dict) -> list[dict]:
         enable_maintenance_gc=True, allowed_root=str(root),
         expected_job_sha256=selected["job_sha256"],
         expected_release_commit=Path(__file__).resolve().parent.name)
-    return w.gc_jobs(args)
+    return args
+
+
+def retire_selected(cfg: dict, state: Path, selected: dict) -> list[dict]:
+    return w.gc_jobs(selection_args(cfg, state, selected))
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in ("native-list", "native-preview", "native-execute"):
+        return native_main(sys.argv[1:])
     require(len(sys.argv) == 1, "no caller-supplied arguments or authorisation accepted")
     ret._require_operator(w)
     home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()

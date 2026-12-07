@@ -143,6 +143,31 @@ class RetireTests(unittest.TestCase):
         args.update(overrides)
         return w.gc_jobs(argparse.Namespace(**args))
 
+    def test_native_review_digest_binds_exact_preservation_and_release(self):
+        job = {"job_id":"exact", "last_remote_checkpoint":"a"*40,
+               "integration_commit":"b"*40}
+        repo = Path("/operator/repos/project")
+        wt = repo / "checkout"
+        identity = {"canonical_tip":"c"*40, "receipt_sha256":"d"*64}
+        first = ret._native_review_digest(job, repo, wt, identity, "e"*64, "f"*40)
+        self.assertEqual(first, ret._native_review_digest(job, repo, wt, identity, "e"*64, "f"*40))
+        for changed in (
+            ret._native_review_digest(job, repo, wt, {**identity,"canonical_tip":"0"*40}, "e"*64,"f"*40),
+            ret._native_review_digest(job, repo, wt, identity,"0"*64,"f"*40),
+            ret._native_review_digest(job, repo, wt, identity,"e"*64,"0"*40)):
+            self.assertNotEqual(first["fingerprint"], changed["fingerprint"])
+
+    def test_native_stale_review_refuses_before_intent_or_removal(self):
+        digest = ret.hashlib.sha256(w.job_path(self.state,self.job["job_id"]).read_bytes()).hexdigest()
+        with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_verify_native_selection"):
+            with self.assertRaisesRegex(w.WorkspaceError, "native preservation review changed"):
+                self.gc(confirm_job=None, interactive_confirm=True, native_review_sha256="0"*64,
+                        expected_job_sha256=digest, expected_release_commit="a"*40,
+                        allowed_root=str(self.root))
+        self.assertTrue(self.wt.exists())
+        self.assertFalse(w.load_job(self.state,self.job["job_id"]).get("retirement_intent"))
+
     def test_native_selected_metadata_is_rechecked_inside_job_lock(self):
         with patch.object(ret, "_require_operator"), \
              patch.object(ret, "_retire_locked") as retire:
