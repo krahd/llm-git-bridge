@@ -607,6 +607,55 @@ def migrate(plan: dict, fingerprint: str, home: Path, host: Host, *,
                                qualified_identity=qualified_identity)
 
 
+def recovery_history_review(home: Path, vault: Path) -> list[dict]:
+    """Metadata-only history status, using the same admission rule as migration."""
+    entries = list(vault.iterdir())
+    if len(entries) > 1000:
+        raise Hold("operator recovery history requires bounded reconciliation")
+    records = []
+    for run in sorted(entries):
+        if run.name == ".operator.lock":
+            continue
+        record = {"run": run.name, "status": "unresolved", "last_event": None}
+        records.append(record)
+        if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", run.name):
+            record["reason"] = "unknown recovery entry"
+            continue
+        try:
+            _private_recovery_dir(home, run)
+            events = _action_lines(_recovery_bytes(run / "events.jsonl"))
+        except (OSError, ValueError, Hold):
+            record["reason"] = "recovery evidence is missing, unsafe or unreadable"
+            continue
+        if (events[0].get("event") != "begin" or
+                events[0].get("run_dir") != str(run)):
+            record["reason"] = "unverified prior operator run"
+            continue
+        names = [row.get("event") for row in events]
+        if isinstance(names[-1], str):
+            record["last_event"] = names[-1][:100]
+        if names[-1] in ("complete", "rollback_filesystem_restored"):
+            record["status"] = "terminal"
+            continue
+        if (events[0].get("mutation_protocol") == 1 and
+                "service_mutation_intent" not in names and
+                not (run / "recovery-actions.jsonl").exists() and
+                not (run / "rollback-started.json").exists() and
+                all(n in ("begin", "gate_live_work") for n in names)):
+            record["status"] = "preflight_only"
+            continue
+        record["reason"] = "prior mutation is not reconciled"
+    return records
+
+
+def require_reconciled_runs(home: Path) -> None:
+    vault = recovery_vault(home)
+    for record in recovery_history_review(home, vault):
+        if record["status"] == "unresolved":
+            raise Hold("unresolved prior operator run; preserve evidence: " +
+                       record["run"] + " (" + record["reason"] + ")")
+
+
 def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
                     qualified_identity: dict | None = None) -> dict:
     keeper = plan["keeper_label"]
@@ -614,6 +663,7 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
         raise Hold("keeper label is not a bridge label")
     release = verify_release(plan)
     verify_operator_context(host)
+    require_reconciled_runs(home)
     report = census(home, host)
     if report["fingerprint"] != fingerprint:
         raise Hold("live census changed since operator review; re-run census")
@@ -641,7 +691,7 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
     write_recovery_record(run_dir / "plan.json", plan)
     write_recovery_record(run_dir / "census-before.json", report)
     log.event("begin", run_dir=str(run_dir), fingerprint=fingerprint, keeper=keeper,
-              release_commit=plan["release_commit"])
+              release_commit=plan["release_commit"], mutation_protocol=1)
     # Preserve every registration and configuration byte-for-byte first.
     copies = run_dir / "copies"
     copies.mkdir(mode=0o700)
@@ -655,6 +705,10 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
             (copies / f"{i:02d}-config.json").write_bytes(Path(reg["config_path"]).read_bytes())
     _fsync_dir(copies)
     _gate_live_work(report, log, "pre-stop", plan["state_dir"])
+    # Fsync the intent before even the first disable call. A crash between
+    # a launchctl side effect and its acknowledgement cannot become a fresh
+    # migration merely because the operator reviews a new census.
+    log.event("service_mutation_intent")
 
     # 1) Labels without a running process first (respawn loops), so that no
     #    claimant can take the mailbox when a running owner later releases it.
@@ -753,6 +807,11 @@ def verify_single_owner(plan: dict, home: Path, host: Host, log: RunLog | None =
     keeper = plan["keeper_label"]
     release_dir = Path(plan["release_dir"]).expanduser()
     health_path = Path(plan["state_dir"]) / "health.json"
+    release = verify_release(plan)
+    cfg = release["config"]
+    identity_fields = ("remote", "base_path", "drive_root_folder_id",
+                       "requests_folder_id", "results_folder_id", "bridge_instance_id",
+                       "allowed_root", "state_dir")
 
     def healthy() -> bool:
         loaded = host.launchctl_list()
@@ -760,12 +819,24 @@ def verify_single_owner(plan: dict, home: Path, host: Host, log: RunLog | None =
         if pid is None:
             return False
         try:
-            health = json.loads(health_path.read_text())
-        except (OSError, ValueError):
+            health = json.loads(_owned_regular(health_path, 1 << 20))
+            if not isinstance(health, dict) or health.get("kind") != "shell_bridge_health":
+                return False
+            updated = dt.datetime.fromisoformat(health["updated_at"].replace("Z", "+00:00"))
+            if updated.tzinfo is None:
+                return False
+            age = host.now() - updated.timestamp()
+            interval = float(cfg.get("health_seconds", 60))
+            transport = float(cfg.get("rclone_timeout_seconds", 30))
+            if not -5 <= age <= max(2*interval, interval+transport+10):
+                return False
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, Hold, OverflowError):
             return False
         return (health.get("publisher_pid") == pid
                 and health.get("build_source_commit") == plan["release_commit"]
-                and health.get("build_code_integrity") == "matches_manifest")
+                and health.get("build_manifest_sha256") == release["manifest_sha256"]
+                and health.get("build_code_integrity") == "matches_manifest"
+                and all(health.get(k) == cfg.get(k) for k in identity_fields))
     wait_until(host, healthy, HEALTH_WAIT_SECONDS, "fresh PID-bound release health")
     report = census(home, host, queues=False)
     loaded = {l: s for l, s in report["services"].items() if s["loaded"]}
@@ -774,18 +845,29 @@ def verify_single_owner(plan: dict, home: Path, host: Host, log: RunLog | None =
     pid = loaded[keeper]["pid"]
     if list(report["daemon_processes"]) != [pid]:
         raise Hold("bridge daemon processes are not exactly the keeper's PID")
-    argv = shlex.split(report["daemon_processes"][pid])
-    if str(release_dir / "bridge.py") not in argv:
-        raise Hold("running keeper is not executing the release")
+    live = home / "Library/LaunchAgents" / (keeper + ".plist")
+    if (loaded[keeper]["registrations"] != [str(live)] or loaded[keeper]["disabled"]
+            or _owned_regular(live, 1 << 16) != release["plist_raw"]):
+        raise Hold("keeper registration differs from the verified release")
+    process = host.processes().get(pid)
+    if (process is None or _daemon_target(shlex.split(process[2])) !=
+            (str(release_dir / "bridge.py"), str(release["config_path"]))):
+        raise Hold("running keeper is not executing the release and configuration")
+    if not healthy() or host.launchctl_list().get(keeper) != pid:
+        raise Hold("keeper health or PID changed during verification")
+    if verify_release(plan)["manifest_sha256"] != release["manifest_sha256"]:
+        raise Hold("release manifest changed during owner verification")
     durable = home / ".local" / "state" / "local-executor-bridge-locks"
-    held = [f for f in loaded[keeper]["lock_files"] if f.startswith(str(durable))]
+    held = [f for f in loaded[keeper]["lock_files"]
+            if Path(f).parent == durable and Path(f).suffix == ".lock"]
     if not held:
         raise Hold("keeper does not hold the durable mailbox locks")
     for svc_label, svc in report["services"].items():
         if svc_label != keeper and svc["registrations"]:
             raise Hold(f"obsolete registration remains: {svc_label}")
     result = {"keeper_pid": pid, "durable_locks_held": len(held),
-              "release_commit": plan["release_commit"]}
+              "release_commit": plan["release_commit"],
+              "manifest_sha256": release["manifest_sha256"]}
     if run_dir is not None:
         (run_dir / "census-after.json").write_text(json.dumps(report, indent=2, sort_keys=True, default=str))
     if log is not None:
@@ -798,6 +880,82 @@ RECOVERY_FILES = ("plan.json", "census-before.json", "census-stopped.json",
                   "recovery-actions.jsonl", "indeterminate-ledger.json")
 
 
+@contextmanager
+def _open_recovery_vault_for_review(home: Path, root: Path):
+    """Pin the one managed vault via directory FDs; never follow symlinks."""
+    home = home.resolve(strict=True)
+    vault = home / "Library/Application Support/llm-git-bridge/consolidation"
+    if (not root.is_absolute() or root.resolve(strict=True) != root
+            or vault.is_relative_to(root) or root.is_relative_to(vault)):
+        raise Hold("operator recovery vault overlaps agent root or root is redirected")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(home, flags)
+    try:
+        for part in vault.relative_to(home).parts:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            meta = os.fstat(fd)
+            if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+                raise Hold("unsafe recovery path owner or writable ancestor: " + part)
+        meta = os.fstat(fd)
+        mode = stat.S_IMODE(meta.st_mode)
+        if mode not in (0o700, 0o755):
+            raise Hold("unsupported recovery vault mode: " + oct(mode))
+        if vault.resolve(strict=True) != vault:
+            raise Hold("recovery vault redirected")
+        actual = vault.lstat()
+        if (actual.st_dev, actual.st_ino) != (meta.st_dev, meta.st_ino):
+            raise Hold("recovery vault identity changed")
+        yield vault, fd, meta
+    finally:
+        os.close(fd)
+
+
+def _vault_permission_report(vault: Path, meta) -> dict:
+    report = {"kind": "recovery_vault_permissions", "path": str(vault),
+              "device": meta.st_dev, "inode": meta.st_ino, "owner": meta.st_uid,
+              "group": meta.st_gid, "current_mode": format(stat.S_IMODE(meta.st_mode), "04o"),
+              "target_mode": "0700",
+              "effect": "Tighten only this directory; no recursive changes, no service changes."}
+    report["fingerprint"] = sha256(json.dumps(report, sort_keys=True).encode())
+    return report
+
+
+def recovery_permissions_preview(home: Path, root: Path) -> dict:
+    with _open_recovery_vault_for_review(home, root) as (vault, fd, meta):
+        report = _vault_permission_report(vault, meta)
+        # History is advisory here: permission review binds the inode/mode;
+        # migration independently rechecks every run under its mutation lock.
+        report["history"] = recovery_history_review(home.resolve(), vault)
+        report["history_all_reconciled"] = all(
+            item["status"] != "unresolved" for item in report["history"])
+        return report
+
+
+def repair_recovery_permissions(home: Path, root: Path, fingerprint: str) -> dict:
+    with _open_recovery_vault_for_review(home, root) as (vault, fd, meta):
+        report = _vault_permission_report(vault, meta)
+        if report["fingerprint"] != fingerprint:
+            raise Hold("recovery permission review is stale; no change made")
+        # No service control or journal edit. Only narrow an existing
+        # operator-owned 0755 directory to 0700, on the reviewed inode.
+        if stat.S_IMODE(meta.st_mode) == 0o755:
+            os.fchmod(fd, 0o700)
+            os.fsync(fd)
+        after = os.fstat(fd)
+        current = vault.lstat()
+        if (stat.S_IMODE(after.st_mode) != 0o700
+                or (current.st_dev, current.st_ino) != (after.st_dev, after.st_ino)
+                or after.st_uid != meta.st_uid or after.st_gid != meta.st_gid):
+            raise Hold("recovery permission change requires reconciliation")
+        _private_recovery_dir(home.resolve(), vault)
+        return {"status": "recovery_permissions_verified", "path": str(vault),
+                "mode": "0700", "changed": report["current_mode"] == "0755",
+                "service_changes": False,
+                "history": recovery_history_review(home.resolve(), vault)}
+
+
 def _private_recovery_dir(home: Path, path: Path) -> None:
     if not path.is_absolute() or home not in path.parents or path.resolve() != path:
         raise Hold("redirected or foreign operator recovery directory")
@@ -807,7 +965,9 @@ def _private_recovery_dir(home: Path, path: Path) -> None:
         meta = node.lstat()
         if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid()
                 or meta.st_mode & (0o077 if node == path else 0o022)):
-            raise Hold("operator recovery directory is not private and owned")
+            raise Hold("operator recovery directory is not private and owned: " + str(node) +
+                       " (mode " + format(stat.S_IMODE(meta.st_mode), "04o") +
+                       ", uid " + str(meta.st_uid) + ")")
 
 
 def recovery_vault(home: Path, *, create: bool = False) -> Path:

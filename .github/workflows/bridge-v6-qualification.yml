@@ -37,6 +37,8 @@ jobs:
         run: xcrun swiftc -typecheck -framework AppKit -framework CryptoKit shell_bridge/maintenance_app.swift
       - name: Exercise native staged release verification
         run: python3 shell_bridge/test_native_release_identity.py
+      - name: Exercise actual native controller process diagnostics
+        run: python3 shell_bridge/test_native_controller_diagnostics.py
       - name: Run focused workflow and staging regressions
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_conversation_workflows.py -q
@@ -45,6 +47,8 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_operator_upgrade.py -q
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_operator_retirement.py -q
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_verify_upgrade_stage_source.py -q
+      - name: Exercise complete core suite in direct operator qualification layout
+        run: python3 shell_bridge/test_operator_qualification_layout.py
       - name: Run canonical repository regression suite
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -111,8 +115,26 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: PYTHONPATH=src python3 -m unittest discover -s tests -v
 
+  deployment-rehearsal:
+    name: deployment-rehearsal (${{ matrix.python }})
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Rehearse real inert installer and installed qualification
+        run: python3 shell_bridge/test_deployment_rehearsal.py
+
   maintenance-bootstrap-artifact:
-    needs: [bridge-v6-regressions, core-repository-regressions]
+    needs: [bridge-v6-regressions, core-repository-regressions, deployment-rehearsal]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -1,5 +1,6 @@
 """Offline regressions for the single-owner consolidation controller."""
 import hashlib
+import datetime as dt
 import json
 import os
 from pathlib import Path
@@ -151,10 +152,14 @@ class ConsolidationFixture:
             write_private(release / rel, raw)
             files[key] = sha(raw)
         config_path = self.home / ".config/local-executor-bridge-releases" / COMMIT / "config.json"
+        root = self.home / "repos"
+        root.mkdir(exist_ok=True)
         cfg = {"drive_root_folder_id": ROOT, "requests_folder_id": REQS,
                "results_folder_id": RESULTS, "state_dir": self.state, "remote": "drive:",
                "base_path": "Bridge", "bridge_instance_id": "inst-" + ROOT,
+               "allowed_root": str(root),
                "operator_approval_app": str(release / "Local Executor Approval.app")}
+        self.release_config = cfg
         raw_cfg = json.dumps(cfg).encode()
         write_private(config_path, raw_cfg)
         raw_plist = plistlib.dumps({
@@ -181,8 +186,11 @@ class ConsolidationFixture:
         durable = self.home / ".local/state/local-executor-bridge-locks"
         self.host.locks[pid] = [str(durable / "x.lock")]
         write_private(Path(self.state) / "health.json", json.dumps({
+            **self.release_config, "kind": "shell_bridge_health",
             "publisher_pid": pid, "build_source_commit": COMMIT,
-            "build_code_integrity": "matches_manifest"}).encode())
+            "build_manifest_sha256": sha((self.release_dir / "install-manifest.json").read_bytes()),
+            "build_code_integrity": "matches_manifest",
+            "updated_at": dt.datetime.fromtimestamp(self.host.now(), dt.timezone.utc).isoformat()}).encode())
 
     def production_mess(self):
         """The observed Mac: v5 + v6 on production, two staging owners,
@@ -339,6 +347,37 @@ class MigrationTests(unittest.TestCase):
             vc.migrate(plan, self.fingerprint(), self.fx.home, self.fx.host)
         self.assert_no_service_mutation()
 
+    def test_acceptance_rejects_stale_or_wrong_manifest_and_mailbox_health(self):
+        from unittest.mock import patch
+        result = vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, self.fx.host)
+        health = Path(self.fx.state) / "health.json"
+        good = json.loads(health.read_bytes())
+        self.assertEqual(result["manifest_sha256"], good["build_manifest_sha256"])
+        for change in ({"build_manifest_sha256":"0"*64},
+                       {"drive_root_folder_id":"other-root"},
+                       {"requests_folder_id":"other-requests"},
+                       {"updated_at":"2000-01-01T00:00:00Z"},
+                       {"publisher_pid":1}):
+            with self.subTest(change=change), patch.object(vc,"HEALTH_WAIT_SECONDS",1):
+                write_private(health,json.dumps(dict(good,**change)).encode())
+                with self.assertRaisesRegex(vc.Hold,"fresh PID-bound release health"):
+                    vc.verify_single_owner(self.fx.plan(),self.fx.home,self.fx.host)
+        write_private(health,json.dumps(good).encode())
+
+    def test_acceptance_rejects_wrong_running_config_and_registration(self):
+        vc.migrate(self.fx.plan(),self.fingerprint(),self.fx.home,self.fx.host)
+        pid = self.fx.host.loaded[KEEPER]
+        original = self.fx.host.procs[pid]
+        ppid, pgid, command = original
+        self.fx.host.procs[pid] = (ppid,pgid,command.rsplit(" --config ",1)[0]+" --config /wrong/config.json")
+        with self.assertRaisesRegex(vc.Hold,"release and configuration"):
+            vc.verify_single_owner(self.fx.plan(),self.fx.home,self.fx.host)
+        self.fx.host.procs[pid] = original
+        registration = self.fx.agents/(KEEPER+".plist")
+        registration.write_bytes(registration.read_bytes()+b"\n")
+        with self.assertRaisesRegex(vc.Hold,"registration differs"):
+            vc.verify_single_owner(self.fx.plan(),self.fx.home,self.fx.host)
+
     def test_second_claimant_after_start_holds_without_restoring_old_owner(self):
         def respawn(pid):
             self.fx.healthy_on_bootstrap(pid)
@@ -417,6 +456,133 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(foreign.read_text(), "preserve me")
         with self.assertRaisesRegex(vc.Hold, "not an exact managed recovery run"):
             vc.recovery_snapshot(self.fx.home, self.fx.home, self.fx.host)
+
+    def test_interrupted_migration_matrix_never_replays_or_loses_journal(self):
+        from unittest.mock import patch
+        # Inject after durable event acknowledgement, plus before a recorded
+        # filesystem action is consumed. No real launchctl or Mac file touched.
+        for boundary in ("service_mutation_intent", "disabled", "stopped",
+                         "ledger_written", "action:link_then_unlink",
+                         "registrations_archived", "action:rename",
+                         "release_installed", "rollback_prepared",
+                         "point_of_no_automatic_return", "bootstrapped",
+                         "verified_single_owner"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as tmp:
+                fx = ConsolidationFixture(Path(tmp).resolve())
+                fx.production_mess()
+                fx.release()
+                fx.host.on_bootstrap = fx.healthy_on_bootstrap
+                original = {p.name:p.read_bytes() for p in fx.agents.glob("*.plist")}
+                journal = Path(fx.state)/"requests/historical"
+                write_private(journal/"started.json",b"{}")
+                write_private(journal/"finished.json",b'{"status":"indeterminate"}')
+                prior = {p.name:p.read_bytes() for p in journal.iterdir()}
+                real_event, real_action = vc.RunLog.event, vc.RunLog.action
+                def event(log,name,**data):
+                    real_event(log,name,**data)
+                    if boundary == name:
+                        raise vc.Hold("injected interrupted migration")
+                def action(log,kind,**data):
+                    real_action(log,kind,**data)
+                    if boundary == "action:"+kind:
+                        raise vc.Hold("injected interrupted migration")
+                with patch.object(vc.RunLog,"event",event), patch.object(vc.RunLog,"action",action):
+                    with self.assertRaisesRegex(vc.Hold,"injected interrupted"):
+                        vc.migrate(fx.plan(),vc.census(fx.home,fx.host)["fingerprint"],fx.home,fx.host)
+                run = next(p for p in vc.recovery_vault(fx.home).iterdir() if p.is_dir())
+                self.assertEqual({p.name:p.read_bytes() for p in journal.iterdir()},prior)
+                # Every original registration survives at its original name
+                # or in a byte-identical archived copy.
+                for name,data in original.items():
+                    current = fx.agents/name
+                    archived = run/"retired-launchagents"/name
+                    self.assertTrue(any(p.is_file() and p.read_bytes()==data
+                                        for p in (current,archived)),name)
+                calls = list(fx.host.calls)
+                with self.assertRaisesRegex(vc.Hold,"unresolved prior operator run"):
+                    vc.migrate(fx.plan(),vc.census(fx.home,fx.host)["fingerprint"],fx.home,fx.host)
+                self.assertEqual(fx.host.calls,calls)
+                if boundary=="rollback_prepared":
+                    review,_ = vc.recovery_snapshot(run,fx.home,fx.host)
+                    vc.rollback(run,fx.home,fx.host,review["fingerprint"])
+                    self.assertEqual({p.name:p.read_bytes() for p in fx.agents.glob("*.plist")},original)
+                    vc.require_reconciled_runs(fx.home)
+                else:
+                    with self.assertRaises(vc.Hold):
+                        vc.recovery_snapshot(run,fx.home,fx.host)
+                self.assertEqual(fx.host.calls,calls)
+                self.assertEqual({p.name:p.read_bytes() for p in journal.iterdir()},prior)
+
+    def test_preflight_refusal_is_not_ambiguous_service_mutation(self):
+        pending = Path(self.fx.state)/"requests/in-flight"
+        write_private(pending/"started.json",b"{}")
+        with self.assertRaisesRegex(vc.Hold,"in-flight or unresolved STARTED"):
+            vc.migrate(self.fx.plan(),self.fingerprint(),self.fx.home,self.fx.host)
+        self.assert_no_service_mutation()
+        vc.require_reconciled_runs(self.fx.home)
+
+    def test_interrupted_rollback_cannot_be_replayed_or_replaced(self):
+        from unittest.mock import patch
+        run = self.prepare_without_bootstrap()
+        review,_ = vc.recovery_snapshot(run,self.fx.home,self.fx.host)
+        original = vc.RunLog.event
+        def interrupt(log,name,**data):
+            original(log,name,**data)
+            if name=="rollback_step":
+                raise vc.Hold("injected interrupted rollback")
+        with patch.object(vc.RunLog,"event",interrupt):
+            with self.assertRaisesRegex(vc.Hold,"injected interrupted rollback"):
+                vc.rollback(run,self.fx.home,self.fx.host,review["fingerprint"])
+        calls = list(self.fx.host.calls)
+        with self.assertRaisesRegex(vc.Hold,"already attempted"):
+            vc.rollback(run,self.fx.home,self.fx.host,review["fingerprint"])
+        with self.assertRaisesRegex(vc.Hold,"unresolved prior operator run"):
+            vc.migrate(self.fx.plan(),self.fingerprint(),self.fx.home,self.fx.host)
+        self.assertEqual(self.fx.host.calls,calls)
+
+    def test_legacy_recovery_vault_permissions_are_repaired_only_after_review(self):
+        vault = vc.recovery_vault(self.fx.home, create=True)
+        run = vault / "20261025T100431Z"
+        run.mkdir(mode=0o700)
+        evidence = run / "events.jsonl"
+        write_private(evidence, b'{"event":"historical sentinel"}\n')
+        vault.chmod(0o755)
+        root = Path(self.fx.release_config["allowed_root"])
+        with self.assertRaisesRegex(vc.Hold, "not private and owned"):
+            vc.migrate(self.fx.plan(), self.fingerprint(), self.fx.home, self.fx.host)
+        self.assert_no_service_mutation()
+        review = vc.recovery_permissions_preview(self.fx.home, root)
+        self.assertEqual(review["current_mode"], "0755")
+        self.assertFalse(review["history_all_reconciled"])
+        self.assertEqual(review["history"][0]["status"], "unresolved")
+        with self.assertRaisesRegex(vc.Hold, "stale"):
+            vc.repair_recovery_permissions(self.fx.home, root, "0"*64)
+        self.assertEqual(vault.stat().st_mode & 0o777, 0o755)
+        result = vc.repair_recovery_permissions(self.fx.home, root, review["fingerprint"])
+        self.assertTrue(result["changed"])
+        self.assertEqual(vault.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(evidence.read_bytes(), b'{"event":"historical sentinel"}\n')
+        self.assertEqual(run.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.fx.host.calls, [])
+        with self.assertRaisesRegex(vc.Hold, "stale"):
+            vc.repair_recovery_permissions(self.fx.home, root, review["fingerprint"])
+        # Repair must never certify or silently discard unresolved history.
+        with self.assertRaises(vc.Hold):
+            vc.require_reconciled_runs(self.fx.home)
+
+    def test_recovery_permission_review_rejects_unsafe_mode_and_symlink(self):
+        vault = vc.recovery_vault(self.fx.home, create=True)
+        root = Path(self.fx.release_config["allowed_root"])
+        for mode in (0o775, 0o750, 0o777):
+            vault.chmod(mode)
+            with self.assertRaises(vc.Hold):
+                vc.recovery_permissions_preview(self.fx.home, root)
+        vault.chmod(0o700)
+        displaced = vault.with_name("displaced")
+        vault.rename(displaced)
+        vault.symlink_to(displaced)
+        with self.assertRaises((vc.Hold, OSError)):
+            vc.recovery_permissions_preview(self.fx.home, root)
 
     def test_operator_mutation_lock_blocks_second_operator(self):
         with vc.operator_mutation_guard(self.fx.home):

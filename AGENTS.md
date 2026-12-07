@@ -15,7 +15,9 @@ using `shell_bridge/v6_consolidate.py`. v5 is retired, not a fallback.
   `~/Library/LaunchAgents`; stage releases inertly under
   `~/.local/share/local-executor-bridge-releases/<commit>/`.
 - Never run service-management, install or migration commands through a
-  bridge mailbox; they run in an operator Terminal on the Mac.
+  bridge mailbox; use the independent native maintenance application on the Mac.
+  Do not prescribe pasted Terminal commands as a normal operator workflow.
+  Retain documented legacy CLI only for explicitly approved emergency recovery.
 - Never weaken the mailbox lock union, the per-request claim, the
   no-replace STARTED marker or their regression tests
   (`shell_bridge/tests/test_mailbox_exclusivity_v6.py`): their absence let v5
@@ -34,3 +36,16 @@ When modifying the project:
 - every ChatGPT Shell Bridge protocol-1 request must include a concise, non-empty, human-readable `explanation` describing what the command will do and why; this applies to read-only diagnostics as well as mutations;
 - keep the standard-library-only runtime unless a dependency has a clear benefit;
 - run `PYTHONPATH=src python3 -m unittest discover -s tests -v` and `python3 -m unittest discover -s shell_bridge/tests` before committing.
+
+## Release assurance
+
+Follow [the mandatory release assurance contract](docs/RELEASE_ASSURANCE.md).
+A component-level green CI run is not deployment rehearsal or production acceptance.
+Before recommending any local upgrade, verify the exact main deployment-rehearsal
+jobs and bootstrap packaging; record test adequacy, substitutions, and remaining
+acceptance boundaries in the canonical PR/issue. Never ask the operator to test
+known reproducible defects.
+
+## Operator discoverability
+
+Provide one stable user Applications entry, explicitly reviewed and pinned to an exact verified maintenance release. Do not instruct the operator to browse hidden release directories or paste shell commands for routine maintenance. Preserve immutable release bundles, refuse foreign items at the stable name, and make reopening an existing verified stage distinct from retrying a partial stage.

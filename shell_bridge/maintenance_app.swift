@@ -209,22 +209,23 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         }
         release = verified
         if verified.planBytes() != nil { currentPlan = verified.plan }
-        window = NSWindow(contentRect: NSRect(x: 200, y: 180, width: 850, height: 610),
+        window = NSWindow(contentRect: NSRect(x: 200, y: 180, width: 850, height: 655),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
-        window.title = "Local Executor Bridge — operator maintenance"
-        window.minSize = NSSize(width: 710, height: 480)
+        window.title = "Local Executor Maintenance — " + String(verified.commit.prefix(7))
+        window.minSize = NSSize(width: 850, height: 525)
         let content = NSView(frame: window.contentView!.bounds)
         content.autoresizingMask = [.width, .height]
         window.contentView = content
 
         let explanation = NSTextField(labelWithString:
             "Runs locally after your explicit review. No mailbox requests, daemon self-upgrade or automatic deletion.")
-        explanation.frame = NSRect(x: 22, y: 548, width: 800, height: 25)
+        explanation.frame = NSRect(x: 22, y: 593, width: 800, height: 25)
         explanation.autoresizingMask = [.width, .minYMargin]
         content.addSubview(explanation)
 
         let actions: [(String, Selector)] = [
+            ("Prepare and migrate release", #selector(prepareAndMigrate)),
             ("Read-only census", #selector(census)),
             ("Stage canonical GitHub release", #selector(stageRelease)),
             ("Qualify release on Mac", #selector(qualifyRelease)),
@@ -233,13 +234,15 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Verify installed owner", #selector(verify)),
             ("Review rollback", #selector(rollback)),
             ("Review worktree candidates", #selector(candidates)),
-            ("Open retirement Terminal", #selector(retirementTerminal))
+            ("Open retirement Terminal", #selector(retirementTerminal)),
+            ("Review recovery permissions", #selector(recoveryPermissions)),
+            ("Keep in Applications", #selector(keepInApplications))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
             button.bezelStyle = .rounded
             let col = i % 3, row = i / 3
-            button.frame = NSRect(x: 22 + col * 270, y: 503 - row * 45,
+            button.frame = NSRect(x: 22 + col * 270, y: 548 - row * 45,
                                   width: 255, height: 32)
             button.autoresizingMask = [.minYMargin]
             content.addSubview(button)
@@ -259,11 +262,15 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        let entry = verified.home.appendingPathComponent("Applications/Local Executor Maintenance.app")
+        if ReleaseIdentity.canonical(entry.path) != verified.bundle.path {
+            append("Prepare and migrate release includes updating the single persistent Applications entry.")
+        }
     }
 
     private func append(_ text: String) {
         DispatchQueue.main.async {
-            self.output.string += text + "\n"
+            self.output.string = String((self.output.string + text + "\n").suffix(2_100_000))
             self.output.scrollToEndOfDocument(nil)
         }
     }
@@ -280,35 +287,9 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         let invocation = ["-I", "-S", "-B", "-c", launcher, script] + arguments
         append("Executing reviewed local operation: " + arguments.first! + "\n")
         DispatchQueue.global(qos: .userInitiated).async {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: self.python)
-            task.arguments = invocation
-            task.currentDirectoryURL = self.release.base
-            task.standardInput = FileHandle.nullDevice
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            task.standardError = pipe
-            let capture = BoundedCapture()
-            pipe.fileHandleForReading.readabilityHandler = { handle in capture.consume(handle) }
-            // Do not inherit credential-bearing environment from a caller.
-            task.environment = [
-                "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                "HOME": NSHomeDirectory(),
-                "PYTHONDONTWRITEBYTECODE": "1"
-            ]
-            var status: Int32 = 3
-            var message = ""
-            do {
-                try task.run()
-                pipe.fileHandleForWriting.closeFile()
-                task.waitUntilExit()
-                let result = capture.finish()
-                status = result.1 ? task.terminationStatus : 3
-                message = result.1 ? result.0 : "HOLD: incomplete or oversized output; reconcile before retry."
-            } catch {
-                message = "HOLD: failed to start operator controller: " + error.localizedDescription
-            }
-            pipe.fileHandleForReading.readabilityHandler = nil
+            let (status, message) = runControllerProcess(
+                executable: URL(fileURLWithPath: self.python), arguments: invocation,
+                directory: self.release.base, home: NSHomeDirectory())
             DispatchQueue.main.async {
                 self.busy = false
                 self.append("Exit code: \(status)\n" + message)
@@ -332,13 +313,15 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                 self.append("HOLD: no verified source-stage preview.")
                 return
             }
+            let existing = preview["already_staged"] as? Bool == true
             let description =
                 "GitHub source revision: " + commit +
-                "\\nRelease: " + releaseDir +
-                "\\nCreate an inert release, with fixed conversation workflows." +
-                "\\nThe live daemon will NOT be changed or restarted."
-            if self.review("Stage exact reviewed release?", description) {
-                self.process(self.stageScript, ["stage", "--expected", commit]) { status, result in
+                "\nRelease: " + releaseDir +
+                (existing ? "\nReopen the already verified inert release." :
+                            "\nCreate an inert release, with fixed conversation workflows.") +
+                "\nThe live daemon will NOT be changed or restarted."
+            if self.review(existing ? "Open exact reviewed release?" : "Stage exact reviewed release?", description) {
+                self.process(self.stageScript, [existing ? "open-staged" : "stage", "--expected", commit]) { status, result in
                     guard status == 0,
                           let bytes = result.data(using: .utf8),
                           let staged = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
@@ -355,7 +338,21 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                         return
                     }
                     self.append("Inert release staged. Opening independently verified maintenance app.")
-                    NSWorkspace.shared.open(candidate.bundle)
+                    if candidate.commit == self.release.commit {
+                        self.append("This verified release is already open.")
+                        return
+                    }
+                    let configuration = NSWorkspace.OpenConfiguration()
+                    NSWorkspace.shared.openApplication(at: candidate.bundle, configuration: configuration) { opened, error in
+                        DispatchQueue.main.async {
+                            guard error == nil, let opened = opened,
+                                  opened.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+                                self.append("HOLD: new maintenance window did not open; keep this window.")
+                                return
+                            }
+                            if !self.busy { NSApp.terminate(nil) }
+                        }
+                    }
                 }
             }
         }
@@ -458,6 +455,53 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         return release.base.appendingPathComponent(relative).path
     }
 
+    @objc private func prepareAndMigrate() {
+        guard let commit = selectedReleaseCommit(), let plan = currentPlan,
+              let bytes = release.planBytes(),
+              let exactPlan = String(data: bytes, encoding: .utf8) else {
+            append("HOLD: exact verified plan unavailable.")
+            return
+        }
+        let digest = ReleaseIdentity.sha(bytes)
+        let args = ["--expected", commit, "--plan", plan.path, "--plan-sha256", digest]
+        process(stageScript, ["prepare-preview"] + args) { status, report in
+            guard status == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "maintenance_preparation",
+                  value["commit"] as? String == commit,
+                  value["service_changes"] as? Bool == false,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no verified preparation review.")
+                return
+            }
+            let description = "Exact plan:\n" + exactPlan + "\nReviewed preparation:\n" + report +
+                "\nQualification, recovery directory and Applications entry are handled together." +
+                "\nNo service changes. Any later cutover requires a separate fresh census review."
+            guard self.review("Prepare exact verified release?", description) else { return }
+            self.process(self.stageScript, ["prepare-reviewed"] + args + ["--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let result = response.data(using: .utf8),
+                      let prepared = ReleaseIdentity.json(result),
+                      prepared["status"] as? String == "prepared_verified",
+                      prepared["commit"] as? String == commit,
+                      prepared["applications_verified"] as? Bool == true,
+                      prepared["recovery_history_reconciled"] as? Bool == true,
+                      prepared["service_changes"] as? Bool == false,
+                      let alreadyInstalled = prepared["already_installed"] as? Bool,
+                      self.release.planBytes() == bytes else {
+                    self.append("HOLD: preparation incomplete or changed; reconcile before migration.")
+                    return
+                }
+                self.append("Exact release prepared and qualified; recovery and Applications entry verified.")
+                if alreadyInstalled {
+                    self.verify()
+                } else {
+                    self.migrate()
+                }
+            }
+        }
+    }
+
     @objc private func qualifyRelease() {
         guard let plan = currentPlan, let commit = selectedReleaseCommit(),
               let data = release.planBytes(),
@@ -506,6 +550,62 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         let digest = ReleaseIdentity.sha(data)
         process(stageScript, ["verify-reviewed", "--expected", commit,
                               "--plan", plan.path, "--plan-sha256", digest])
+    }
+
+    @objc private func keepInApplications() {
+        guard let data = release.planBytes() else {
+            append("HOLD: this release has no verified plan."); return
+        }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let args = ["--expected", release.commit, "--plan", release.plan.path, "--plan-sha256", digest]
+        process(stageScript, ["applications-entry-preview"] + args) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  value["kind"] as? String == "maintenance_applications_entry",
+                  let fingerprint = value["fingerprint"] as? String,
+                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+                self.append("HOLD: no verified Applications entry review."); return
+            }
+            if value["already_current"] as? Bool == true {
+                self.append("Local Executor Maintenance is already available in Applications.")
+                return
+            }
+            guard self.review("Keep this verified release in Applications?", report) else { return }
+            self.process(self.stageScript, ["applications-entry-install"] + args + ["--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let bytes = response.data(using: .utf8),
+                      let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                      value["status"] as? String == "applications_entry_verified",
+                      value["commit"] as? String == self.release.commit else {
+                    self.append("HOLD: Applications entry was not verified."); return
+                }
+                self.append("Launch Local Executor Maintenance from Applications; no release-directory navigation needed.")
+            }
+        }
+    }
+
+    @objc private func recoveryPermissions() {
+        guard let commit = selectedReleaseCommit(), let data = release.planBytes() else {
+            append("HOLD: select an exact reviewed release plan first."); return
+        }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let args = ["--expected", commit, "--plan", release.plan.path, "--plan-sha256", digest]
+        process(stageScript, ["recovery-permissions-preview"] + args) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  value["kind"] as? String == "recovery_vault_permissions",
+                  let fingerprint = value["fingerprint"] as? String,
+                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+                  value["target_mode"] as? String == "0700" else {
+                self.append("HOLD: no verified permission review."); return
+            }
+            if value["current_mode"] as? String == "0700" {
+                self.append("Recovery vault is already private. Review the history status above; unresolved runs block migration.")
+                return
+            }
+            guard self.review("Tighten only the reviewed recovery directory?", report) else { return }
+            self.process(self.stageScript, ["recovery-permissions-repair"] + args +
+                         ["--fingerprint", fingerprint])
+        }
     }
 
     @objc private func rollback() {
@@ -607,6 +707,42 @@ private final class BoundedCapture {
         return (String(decoding: bytes, as: UTF8.self), complete && !overflow)
     }
 }
+// Shared with the disposable native diagnostics regression. The production
+// caller accepts only verified release scripts and an exact pinned interpreter.
+private func runControllerProcess(executable: URL, arguments: [String],
+                                  directory: URL, home: String) -> (Int32, String) {
+    let task = Process()
+    task.executableURL = executable
+    task.arguments = arguments
+    task.currentDirectoryURL = directory
+    task.standardInput = FileHandle.nullDevice
+    let pipe = Pipe()
+    task.standardOutput = pipe
+    task.standardError = pipe
+    let capture = BoundedCapture()
+    pipe.fileHandleForReading.readabilityHandler = { handle in capture.consume(handle) }
+    // Do not inherit credential-bearing environment from a caller.
+    task.environment = [
+        "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": home,
+        "PYTHONDONTWRITEBYTECODE": "1"
+    ]
+    var status: Int32 = 3
+    var message = ""
+    do {
+        try task.run()
+        pipe.fileHandleForWriting.closeFile()
+        task.waitUntilExit()
+        let result = capture.finish()
+        status = result.1 ? task.terminationStatus : 3
+        message = result.1 ? result.0 : "HOLD: incomplete or oversized output; reconcile before retry.\n" + String(result.0.suffix(8192))
+    } catch {
+        message = "HOLD: failed to start operator controller: " + error.localizedDescription
+    }
+    pipe.fileHandleForReading.readabilityHandler = nil
+    return (status, message)
+}
+
 // Read-only check of precisely the GUI startup identity, plus the private plan.
 if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--verify-staged" {
     var diagnostics: [String] = []

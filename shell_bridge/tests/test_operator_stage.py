@@ -18,6 +18,169 @@ spec.loader.exec_module(stage)
 
 
 class OperatorStageTests(unittest.TestCase):
+    def test_combined_preparation_refuses_stale_review_before_qualification(self):
+        home = Path("/operator")
+        cfg = {"allowed_root": "/operator/repos"}
+        plan = {"release_commit": "a"*40}
+        live = home / "live.json"
+        with patch.object(stage, "preparation_preview", return_value={"fingerprint": "a"}), \
+             patch.object(stage, "qualify_reviewed") as qualify:
+            with self.assertRaisesRegex(stage.v6.Hold, "review changed"):
+                stage.prepare_reviewed(home, cfg, plan, live, "b")
+            qualify.assert_not_called()
+
+    def test_combined_preparation_rechecks_effects_and_never_mutates_services(self):
+        home = Path("/operator")
+        cfg = {"allowed_root": "/operator/repos"}
+        plan = {"release_commit": "a"*40}
+        live = home / "live.json"
+        identity = {"source_commit": plan["release_commit"]}
+        recovery = {"current_mode": "0755", "history": [], "history_all_reconciled": True,
+                    "fingerprint": "recovery"}
+        entry = {"already_current": False, "fingerprint": "entry"}
+        preview = {"fingerprint": "review", "identity": identity, "recovery": recovery,
+                   "applications": entry, "already_installed": False}
+        qualified = {"status": "qualified_verified", "identity": identity}
+        with patch.object(stage, "preparation_preview", side_effect=[preview, preview]), \
+             patch.object(stage, "qualify_reviewed", return_value=qualified), \
+             patch.object(stage, "read_current_config", return_value=(live, cfg)), \
+             patch.object(stage, "canonical_sha", return_value=plan["release_commit"]), \
+             patch.object(stage.v6, "repair_recovery_permissions",
+                          return_value={"status": "recovery_permissions_verified"}) as repair, \
+             patch.object(stage.v6, "recovery_permissions_preview",
+                          return_value={**recovery, "current_mode": "0700"}), \
+             patch.object(stage, "install_applications_entry",
+                          return_value={"status": "applications_entry_verified"}) as install, \
+             patch.object(stage, "applications_entry_preview", return_value={"already_current": True}), \
+             patch.object(stage, "require_qualification", return_value={"identity": identity}), \
+             patch.object(stage.v6, "migrate") as migrate:
+            result = stage.prepare_reviewed(home, cfg, plan, live, "review")
+            self.assertEqual(result["status"], "prepared_verified")
+            self.assertFalse(result["service_changes"])
+            repair.assert_called_once_with(home, Path(cfg["allowed_root"]), "recovery")
+            install.assert_called_once_with(home, Path(cfg["allowed_root"]), plan, "entry")
+            migrate.assert_not_called()
+        with patch.object(stage, "preparation_preview",
+                          side_effect=[preview, {**preview, "fingerprint": "changed"}]), \
+             patch.object(stage, "qualify_reviewed", return_value=qualified), \
+             patch.object(stage, "read_current_config", return_value=(live, cfg)), \
+             patch.object(stage, "canonical_sha", return_value=plan["release_commit"]), \
+             patch.object(stage.v6, "repair_recovery_permissions") as repair, \
+             patch.object(stage, "install_applications_entry") as install:
+            with self.assertRaisesRegex(stage.v6.Hold, "effects changed"):
+                stage.prepare_reviewed(home, cfg, plan, live, "review")
+            repair.assert_not_called()
+            install.assert_not_called()
+
+    def test_combined_preparation_blocks_unresolved_history(self):
+        home = Path("/operator")
+        cfg = {"allowed_root": "/operator/repos"}
+        plan = {"release_commit": "a"*40}
+        with patch.object(stage, "qualification_identity", return_value={}), \
+             patch.object(stage.v6, "recovery_permissions_preview",
+                          return_value={"history_all_reconciled": False}), \
+             patch.object(stage, "applications_entry_preview") as entry:
+            with self.assertRaisesRegex(stage.v6.Hold, "unresolved recovery"):
+                stage.preparation_preview(home, cfg, plan, home/"live.json")
+            entry.assert_not_called()
+
+    def test_applications_entry_create_update_and_stale_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            root = home/"repos"
+            root.mkdir()
+            plans = []
+            for commit in ("a"*40, "b"*40):
+                release = home/".local/share/local-executor-bridge-releases"/commit
+                (release/stage.APPLICATION_NAME).mkdir(parents=True)
+                plans.append({"release_commit":commit,"release_dir":str(release)})
+            with patch.object(stage,"verify_native_stage"):
+                before = stage.applications_entry_preview(home,root,plans[0])
+                self.assertFalse((home/"Applications").exists())
+                first = stage.install_applications_entry(home,root,plans[0],before["fingerprint"])
+                link = Path(first["path"])
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(link.resolve(),Path(first["target"]))
+                again = stage.applications_entry_preview(home,root,plans[0])
+                self.assertTrue(again["already_current"])
+                second = stage.applications_entry_preview(home,root,plans[1])
+                with self.assertRaisesRegex(stage.v6.Hold,"review changed"):
+                    stage.install_applications_entry(home,root,plans[1],before["fingerprint"])
+                self.assertEqual(link.resolve(),Path(first["target"]))
+                result = stage.install_applications_entry(home,root,plans[1],second["fingerprint"])
+                self.assertEqual(link.resolve(),Path(result["target"]))
+                self.assertTrue(Path(first["target"]).is_dir())
+                self.assertEqual(list(link.parent.iterdir()),[link])
+
+    def test_applications_entry_refuses_foreign_app_and_redirected_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            root = home/"repos"
+            root.mkdir()
+            commit = "a"*40
+            release = home/".local/share/local-executor-bridge-releases"/commit
+            (release/stage.APPLICATION_NAME).mkdir(parents=True)
+            plan = {"release_commit":commit,"release_dir":str(release)}
+            apps = home/"Applications"
+            apps.mkdir()
+            link = apps/stage.APPLICATION_NAME
+            link.mkdir()
+            sentinel = link/"user-data"
+            sentinel.write_text("untouched")
+            with patch.object(stage,"verify_native_stage"):
+                with self.assertRaisesRegex(stage.v6.Hold,"unmanaged"):
+                    stage.applications_entry_preview(home,root,plan)
+                self.assertEqual(sentinel.read_text(),"untouched")
+                apps.rename(home/"actual-applications")
+                apps.symlink_to(home/"actual-applications")
+                with self.assertRaisesRegex(stage.v6.Hold,"securely owned"):
+                    stage.applications_entry_preview(home,root,plan)
+
+    def test_direct_qualification_uses_short_private_checkout_and_temp_paths(self):
+        import socket
+        import conversation_workflows as flow
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d).resolve() / ("long-operator-home-" * 6)
+            home.mkdir()
+            root = home / "repos"
+            root.mkdir()
+            cfg = {"allowed_root": str(root)}
+            seen = []
+            def snapshot(parent, commit):
+                source = parent / "source"
+                source.mkdir()
+                self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
+                self.assertFalse(parent.is_relative_to(root))
+                self.assertLessEqual(len(os.fsencode(source)), 55)
+                seen.append(parent)
+                return source
+            def run_suite(argv, cwd, env, timeout, log):
+                # Exercise the exact path shape of test_harness_protocol.py.
+                with tempfile.TemporaryDirectory(prefix=".harness-test-", dir=cwd) as tmp:
+                    path = Path(tmp) / "sock" / "harness.sock"
+                    path.parent.mkdir()
+                    self.assertLess(len(os.fsencode(path)), 104)
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                        listener.bind(str(path))
+                self.assertEqual(env["TMPDIR"], env["TEMP"])
+                self.assertEqual(env["TMPDIR"], env["TMP"])
+                self.assertLessEqual(len(os.fsencode(env["TMPDIR"])), 55)
+                self.assertNotIn("_LOCAL_EXECUTOR_NESTED_VALIDATION", env)
+                self.assertEqual(argv[-2:], ["tests", "-q"])
+                return {"passed": True, "exit_code": 0}
+            with patch.object(stage, "plan_for"), patch.object(stage.v6, "verify_release"), \
+                 patch.object(stage, "verify_python"), patch.object(stage, "snapshot", side_effect=snapshot), \
+                 patch.object(flow, "run_bounded", side_effect=run_suite):
+                result = stage.qualify(home, cfg, "a" * 40, "bridge-core-tests")
+            self.assertTrue(result["passed"])
+            self.assertEqual(len(seen), 1)
+            self.assertFalse(seen[0].exists())
+
+    def test_qualification_scratch_rejects_agent_root_ancestor(self):
+        with self.assertRaisesRegex(stage.v6.Hold, "overlaps agent root"):
+            with stage.qualification_scratch({"allowed_root": "/"}):
+                self.fail("overlapping scratch accepted")
+
     def test_staging_plan_has_one_production_owner_and_pinned_identity(self):
         with tempfile.TemporaryDirectory() as d:
             home = Path(d)
@@ -63,6 +226,32 @@ class OperatorStageTests(unittest.TestCase):
             with patch.object(stage, "run", side_effect=AssertionError("must not execute")):
                 with self.assertRaisesRegex(stage.v6.Hold, "already staged"):
                     stage.stage(home, home / "config.json", cfg, "c" * 40)
+
+    def test_deployment_gate_requires_latest_exact_attempt_and_both_rehearsals(self):
+        commit = "a" * 40
+        green = {"head_sha": commit, "head_branch": "main", "event": "push",
+                 "id": 10, "run_attempt": 1, "status": "completed", "conclusion": "success"}
+        jobs = [{"name": n, "status": "completed", "conclusion": "success"}
+                for n in stage.REQUIRED_RELEASE_JOBS]
+        def fetch(path):
+            if path == "/git/ref/heads/main":
+                return {"object": {"sha": commit}}
+            if "/workflows/" in path:
+                return {"workflow_runs": runs}
+            self.assertEqual(path, "/actions/runs/10/attempts/1/jobs?per_page=100")
+            return {"jobs": current_jobs}
+        runs = [green]
+        current_jobs = jobs
+        stage.require_deployment_ci(commit, fetch)
+        for current_jobs in ([j for j in jobs if j["name"] != "deployment-rehearsal (3.11)"],
+                             [j for j in jobs if j["name"] != "deployment-rehearsal (3.13)"],
+                             jobs + [jobs[0]]):
+            with self.assertRaises(stage.v6.Hold):
+                stage.require_deployment_ci(commit, fetch)
+        current_jobs = jobs
+        runs = [green, dict(green, id=11, conclusion="failure")]
+        with self.assertRaisesRegex(stage.v6.Hold, "latest exact-main"):
+            stage.require_deployment_ci(commit, fetch)
 
     def test_canonical_preview_parses_exact_public_main_ref(self):
         with patch.object(stage, "run", return_value="b" * 40 + "\trefs/heads/main") as call:
@@ -181,6 +370,9 @@ class OperatorStageTests(unittest.TestCase):
     def test_only_operator_app_can_stage_and_no_service_is_started_by_ui(self):
         swift = (ROOT / "maintenance_app.swift").read_text("utf-8")
         self.assertIn("Stage canonical GitHub release", swift)
+        self.assertIn("Prepare and migrate release", swift)
+        self.assertIn('"prepare-preview"', swift)
+        self.assertIn('"prepare-reviewed"', swift)
         self.assertIn("Qualify release on Mac", swift)
         self.assertIn("Mac qualification recorded for exact source", swift)
         self.assertIn("qualify-reviewed", swift)
@@ -283,6 +475,23 @@ class OperatorQualificationTests(unittest.TestCase):
             with patch.object(stage, "qualification_identity", return_value=dict(self.identity, **{key: "changed"})):
                 with self.assertRaisesRegex(stage.v6.Hold, "no direct Mac"):
                     stage.require_qualification(self.home, self.cfg, self.plan)
+
+    def test_failed_lane_surfaces_bounded_tail_without_passing_receipt(self):
+        self.setup_mocks()
+        def report(home, cfg, commit, action):
+            result = self.report(action)
+            if action == "bridge-core-tests":
+                result.update(passed=False, exit_code=1,
+                              tail="discard-prefix" + "x" * 9000 + "\nAF_UNIX path too long")
+            return result
+        with patch.object(stage, "qualify", side_effect=report):
+            with self.assertRaises(stage.v6.Hold) as error:
+                stage.qualify_reviewed(self.home, self.cfg, self.plan)
+        self.assertIn("bridge-core-tests", str(error.exception))
+        self.assertIn("Exit code: 1", str(error.exception))
+        self.assertIn("AF_UNIX path too long", str(error.exception))
+        self.assertNotIn("discard-prefix", str(error.exception))
+        self.assertFalse(list((self.parent / "operator-qualifications").iterdir()))
 
     def test_failed_lane_and_changed_identity_do_not_publish(self):
         self.setup_mocks()

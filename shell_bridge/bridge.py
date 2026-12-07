@@ -801,6 +801,37 @@ def _launch_operator_approval_helper(app_path: Path, pending_path: Path, decisio
     return True, ""
 
 
+def launch_idle_approval_app(cfg: dict) -> str:
+    """Restore the persistent native menu bar after an installed daemon starts.
+
+    No request or approval is created; no service is registered. Source-tree
+    tests, non-Mac hosts and non-dialog policies must never launch a UI.
+    An accepted LaunchServices open is not proof of a visible status item.
+    """
+    if sys.platform != "darwin" or operator_confirmation_mode(cfg) != "dialog":
+        return "not_applicable"
+    install = Path(__file__).resolve().parent
+    releases = Path.home().resolve() / ".local/share/local-executor-bridge-releases"
+    if install.parent != releases or not re.fullmatch(r"[0-9a-f]{40}", install.name):
+        return "not_managed_release"
+    expected = install / "Local Executor Approval.app"
+    configured = cfg.get("operator_approval_app")
+    try:
+        root = Path(cfg["allowed_root"]).resolve(strict=True)
+        if (configured != str(expected) or expected.resolve(strict=True) != expected
+                or install.is_relative_to(root) or root.is_relative_to(install)):
+            return "identity_refused"
+        identity = installed_build_identity()
+        if (identity.get("build_code_integrity") != "matches_manifest"
+                or identity.get("build_source_commit") != install.name):
+            return "identity_refused"
+        cp = subprocess.run(["/usr/bin/open", str(expected)], capture_output=True,
+                            timeout=10, check=False)
+        return "launch_requested" if cp.returncode == 0 else "launch_failed"
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired):
+        return "launch_failed"
+
+
 def request_operator_confirmation(*, request_id: str, cwd: Path, command: str, category: str,
                                   cfg: dict, explanation: str) -> dict:
     mode = operator_confirmation_mode(cfg)
@@ -2589,6 +2620,7 @@ def daemon(config_path: Path) -> None:
     _SHUTDOWN.clear()
     old_handlers = {}
     lock_lost = False
+    approval_startup_checked = False
     for sig in (signal.SIGTERM, signal.SIGINT):
         old_handlers[sig] = signal.signal(sig, _signal_shutdown)
     try:
@@ -2601,6 +2633,12 @@ def daemon(config_path: Path) -> None:
                 print("MAILBOX_LOCK_LOST: stopping admission; draining admitted work", flush=True)
                 lock_lost = True
                 break
+            if not approval_startup_checked:
+                approval_startup_checked = True
+                # Do this only after positive lock ownership. The existing
+                # request approval path may still reopen a manually closed UI.
+                approval_status = launch_idle_approval_app(cfg)
+                print("APPROVAL_UI_STARTUP: " + approval_status, flush=True)
             names: list[str] = []
             try:
                 names = list_requests_cfg(cfg)

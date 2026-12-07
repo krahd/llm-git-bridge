@@ -36,6 +36,48 @@ def hold_legacy_lock(path: Path):
     return handle
 
 
+class IdleApprovalAppTests(unittest.TestCase):
+    def test_verified_managed_mac_starts_menu_bar_without_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            install = home / ".local/share/local-executor-bridge-releases" / ("a"*40)
+            app = install / "Local Executor Approval.app"
+            app.mkdir(parents=True)
+            root = home / "repos"
+            root.mkdir()
+            cfg = {"allowed_root": str(root), "operator_approval_app": str(app),
+                   "operator_confirmation_mode": "dialog"}
+            with patch.object(b.sys, "platform", "darwin"), \
+                 patch.object(b.Path, "home", return_value=home), \
+                 patch.object(b, "__file__", str(install/"bridge.py")), \
+                 patch.object(b, "installed_build_identity", return_value={
+                     "build_code_integrity": "matches_manifest", "build_source_commit": "a"*40}), \
+                 patch.object(b.subprocess, "run", return_value=subprocess.CompletedProcess([],0)) as run:
+                self.assertEqual(b.launch_idle_approval_app(cfg), "launch_requested")
+                run.assert_called_once_with(["/usr/bin/open", str(app)],capture_output=True,
+                                            timeout=10,check=False)
+                for bad in ({**cfg, "operator_confirmation_mode": "off"},
+                            {**cfg, "operator_approval_app": str(root/"Foreign.app")},
+                            {**cfg, "allowed_root": str(home)}):
+                    run.reset_mock()
+                    self.assertNotEqual(b.launch_idle_approval_app(bad), "launch_requested")
+                    run.assert_not_called()
+                run.reset_mock()
+                with patch.object(b, "installed_build_identity", return_value={
+                        "build_code_integrity": "mismatch"}):
+                    self.assertEqual(b.launch_idle_approval_app(cfg), "identity_refused")
+                    run.assert_not_called()
+                with patch.object(b.subprocess, "run", side_effect=subprocess.TimeoutExpired("open",10)):
+                    self.assertEqual(b.launch_idle_approval_app(cfg), "launch_failed")
+
+    def test_source_checkout_never_launches_operator_ui(self):
+        with patch.object(b.sys,"platform","darwin"), \
+             patch.object(b.subprocess,"run") as run:
+            self.assertEqual(b.launch_idle_approval_app({"operator_confirmation_mode":"dialog"}),
+                             "not_managed_release")
+            run.assert_not_called()
+
+
 class HermeticLockTestCase(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()

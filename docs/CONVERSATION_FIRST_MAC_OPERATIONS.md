@@ -21,7 +21,7 @@ conversation can then submit protocol-1 trusted-operation requests with
 
 | Action | Effect |
 | --- | --- |
-| `bridge-health` | Read bounded local health metadata |
+| `bridge-health` | Read bounded local health metadata and a fixed aggregate Mac process/launchd owner observation (no raw process details; not a native cutover or lock-ownership receipt) |
 | `bridge-disk` | Read filesystem capacity; does not estimate reclaimable bytes |
 | `bridge-worktrees` | Read bounded coordinator state metadata and age candidate IDs, without Git execution |
 | `bridge-static` | Parse bridge Python sources and validate installer shell syntax |
@@ -64,6 +64,8 @@ The operator-owned v6 installer bundles **Local Executor Maintenance.app** in
 the inert release directory. It is not a daemon, never owns the mailbox, does
 not automatically start at login, and cannot be triggered as a remote
 `trusted_operation`.
+
+Routine upgrades use **Prepare and migrate release** in the verified staged app. One exact preparation review covers the direct Mac qualification (or reuse of a matching receipt), the narrow recovery directory permission repair if needed, and the single managed Applications link update. The helper verifies the canonical revision, review fingerprint, live configuration, runtime identity, and recovery history before and after qualification. It does not mutate services or journals. The app then obtains a fresh exact census and offers one separate cutover review; migration itself verifies the installed single owner before returning. If the exact release is already installed, it verifies the owner instead of replaying migration. Failed or stale preparation requires reconciliation, not an automatic cutover. The individual inspection and recovery buttons remain available for exceptional cases.
 
 From a locally launched copy of the app, the operator may:
 

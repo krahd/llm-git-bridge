@@ -410,11 +410,93 @@ def state_path() -> Path:
     return Path.home().resolve() / ".local/state/chatgpt-shell-bridge"
 
 
+def _owner_census(health: dict) -> dict:
+    """Fixed, bounded aggregate observation; never service control or a cutover gate."""
+    home = Path.home().resolve()
+    commit = health.get("build_source_commit")
+    require(sys.platform == "darwin" and isinstance(commit, str)
+            and re.fullmatch(r"[0-9a-f]{40}", commit) is not None,
+            "managed Mac health identity unavailable")
+    release = home / ".local/share/local-executor-bridge-releases" / commit
+    require(Path(__file__).resolve() == release / "conversation_workflows.py"
+            and health.get("build_code_integrity") == "matches_manifest",
+            "health is not from this managed release")
+    manifest, raw = private_json_bytes(release / "install-manifest.json", 65536, secret=True)
+    require(manifest.get("source_commit") == commit
+            and hashlib.sha256(raw).hexdigest() == health.get("build_manifest_sha256"),
+            "manifest identity unavailable")
+    pid = health.get("publisher_pid")
+    require(type(pid) is int and pid > 0, "invalid health publisher")
+    def fresh(value):
+        try:
+            updated = calendar.timegm(time.strptime(value["updated_at"], "%Y-%m-%dT%H:%M:%SZ"))
+            return -5 <= time.time() - updated <= 120
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return False
+    require(fresh(health), "stale publisher health")
+
+    def query(argv):
+        cp = subprocess.run(argv, cwd="/", env={"PATH": SAFE_PATH, "LC_ALL": "C"},
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        require(cp.returncode == 0 and not cp.stderr and 0 < len(cp.stdout) <= 2*1024*1024,
+                "owner census command failed or exceeded bounds")
+        return cp.stdout.splitlines()
+
+    daemon_rows, approval_rows = [], []
+    script = str(release / "bridge.py")
+    config = str(home / ".config/local-executor-bridge-releases" / commit / "config.json")
+    exact_daemon = script + " daemon --config " + config
+    exact_approval = str(release / "Local Executor Approval.app/Contents/MacOS/local-executor-approval")
+    seen = set()
+    for line in query(["/bin/ps", "-axww", "-o", "pid=,command="]):
+        parts = line.split(None, 1)
+        require(len(parts) == 2 and parts[0].isdecimal(), "unparseable owner process census")
+        p = int(parts[0])
+        require(p not in seen, "duplicate process census PID")
+        seen.add(p)
+        cmd = parts[1]
+        if re.search(r"(?:^|/)bridge\.py\s+daemon(?:\s|$)", cmd):
+            daemon_rows.append((p, cmd == exact_daemon or cmd.endswith(" " + exact_daemon)))
+        if re.search(r"/[^/]+\.app/Contents/MacOS/local-executor-approval$", cmd):
+            approval_rows.append((p, cmd == exact_approval))
+    labels = {}
+    label_re = re.compile(r"(?:com\.tom\.chatgpt-shell-bridge(?:[-.][A-Za-z0-9._-]+)?"
+                          r"|io\.llm-git-bridge\.[A-Za-z0-9._-]+"
+                          r"|net\.laurenzo\.local-executor-bridge(?:[-.][A-Za-z0-9._-]+)?)\Z")
+    lines = query(["/bin/launchctl", "list"])
+    require(lines[0].split() == ["PID", "Status", "Label"], "unparseable launchd census header")
+    for line in lines[1:]:
+        parts = line.split(None, 2)
+        require(len(parts) == 3 and (parts[0].isdecimal() or parts[0] == "-"),
+                "unparseable launchd census")
+        if label_re.fullmatch(parts[2]):
+            require(parts[2] not in labels, "duplicate bridge label")
+            labels[parts[2]] = int(parts[0]) if parts[0].isdecimal() else None
+    after = private_json(state_path() / "health.json", 1 << 20)
+    require(fresh(after) and all(after.get(k) == health.get(k) for k in
+            ("publisher_pid", "build_source_commit", "build_manifest_sha256", "build_code_integrity")),
+            "publisher changed during census")
+    return {"status": "observed", "daemon_count": len(daemon_rows),
+            "approval_app_count": len(approval_rows),
+            "expected_approval_app_count": sum(match for _, match in approval_rows),
+            "bridge_label_count": len(labels),
+            "single_expected_owner_observed": daemon_rows == [(pid, True)] and
+                labels == {"net.laurenzo.local-executor-bridge": pid},
+            "note": "Aggregate process/launchd observation only; not lock or native cutover acceptance."}
+
+
 def read_health() -> dict:
     health = private_json(state_path() / "health.json", 1 << 20)
-    return {key: health.get(key) for key in
-            ("bridge_version", "build_source_commit", "build_code_integrity",
-             "active_requests", "state", "updated_at")}
+    result = {key: health.get(key) for key in
+              ("bridge_version", "build_source_commit", "build_code_integrity",
+               "active_requests", "state", "updated_at")}
+    try:
+        result["owner_census"] = _owner_census(health)
+    except (Refused, OSError, ValueError, subprocess.SubprocessError):
+        # Do not return raw process details, private paths or exception text.
+        result["owner_census"] = {"status": "unavailable",
+                                  "single_expected_owner_observed": False}
+    return result
 
 
 def disk_status(root: Path) -> dict:
