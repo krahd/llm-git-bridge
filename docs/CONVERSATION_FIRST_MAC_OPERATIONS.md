@@ -21,7 +21,7 @@ conversation can then submit protocol-1 trusted-operation requests with
 
 | Action | Effect |
 | --- | --- |
-| `bridge-health` | Read bounded local health metadata |
+| `bridge-health` | Read bounded local health metadata and a fixed aggregate Mac process/launchd owner observation (no raw process details; not a native cutover or lock-ownership receipt) |
 | `bridge-disk` | Read filesystem capacity; does not estimate reclaimable bytes |
 | `bridge-worktrees` | Read bounded coordinator state metadata and age candidate IDs, without Git execution |
 | `bridge-static` | Parse bridge Python sources and validate installer shell syntax |

@@ -22,6 +22,46 @@ spec.loader.exec_module(flow)
 
 
 class ConversationWorkflowTests(unittest.TestCase):
+    def test_owner_census_observes_exact_release_and_rejects_other_owner(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            commit = "a"*40
+            release = home / ".local/share/local-executor-bridge-releases" / commit
+            raw = b"manifest"
+            health = {"build_source_commit": commit, "build_code_integrity": "matches_manifest",
+                      "build_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+                      "publisher_pid": 222, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            cfg = home / ".config/local-executor-bridge-releases" / commit / "config.json"
+            proc = (f"222 /usr/bin/python3 {release}/bridge.py daemon --config {cfg}\n"
+                    f"223 {release}/Local Executor Approval.app/Contents/MacOS/local-executor-approval\n")
+            labels = "PID Status Label\n222 0 net.laurenzo.local-executor-bridge\n"
+            def query(argv, **kwargs):
+                return subprocess.CompletedProcess(argv, 0, proc if argv[0] == "/bin/ps" else labels, "")
+            with patch.object(flow.sys, "platform", "darwin"), \
+                 patch.object(flow.Path, "home", return_value=home), \
+                 patch.object(flow, "__file__", str(release/"conversation_workflows.py")), \
+                 patch.object(flow, "private_json_bytes", return_value=({"source_commit":commit}, raw)), \
+                 patch.object(flow, "private_json", return_value=health), \
+                 patch.object(flow.subprocess, "run", side_effect=query):
+                result = flow._owner_census(health)
+                self.assertTrue(result["single_expected_owner_observed"])
+                self.assertEqual(result["expected_approval_app_count"], 1)
+                self.assertNotIn(str(home), str(result))
+                proc += "999 /some/other/bridge.py daemon --config /tmp/other.json\n"
+                self.assertFalse(flow._owner_census(health)["single_expected_owner_observed"])
+                proc = "222 /usr/bin/python3 " + str(release/"bridge.py") + " daemon --config " + str(cfg) + "\n"
+                labels += "- 1 net.laurenzo.local-executor-bridge-stale\n"
+                self.assertFalse(flow._owner_census(health)["single_expected_owner_observed"])
+
+    def test_health_census_failure_is_not_success_or_raw_process_disclosure(self):
+        with patch.object(flow, "private_json", return_value={"bridge_version":"6"}), \
+             patch.object(flow, "_owner_census", side_effect=flow.Refused("private detail")):
+            result = flow.read_health()
+            self.assertEqual(result["owner_census"]["status"], "unavailable")
+            self.assertFalse(result["owner_census"]["single_expected_owner_observed"])
+            self.assertNotIn("private detail", str(result))
+
     def test_no_user_supplied_shell_or_paths_and_fixed_action_set(self):
         self.assertEqual(set(flow.ACTIONS), {
             "bridge-health", "bridge-disk", "bridge-worktrees",
