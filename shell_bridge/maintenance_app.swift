@@ -223,6 +223,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         content.addSubview(explanation)
 
         let actions: [(String, Selector)] = [
+            ("Prepare and migrate release", #selector(prepareAndMigrate)),
             ("Read-only census", #selector(census)),
             ("Stage canonical GitHub release", #selector(stageRelease)),
             ("Qualify release on Mac", #selector(qualifyRelease)),
@@ -260,7 +261,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let entry = verified.home.appendingPathComponent("Applications/Local Executor Maintenance.app")
         if ReleaseIdentity.canonical(entry.path) != verified.bundle.path {
-            append("Use Keep in Applications to set the single persistent launch entry for this release.")
+            append("Prepare and migrate release includes updating the single persistent Applications entry.")
         }
     }
 
@@ -449,6 +450,53 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         guard expectedCommit == release.commit, release.reverified(),
               ReleaseIdentity.artifacts[relative] == digestKey else { return nil }
         return release.base.appendingPathComponent(relative).path
+    }
+
+    @objc private func prepareAndMigrate() {
+        guard let commit = selectedReleaseCommit(), let plan = currentPlan,
+              let bytes = release.planBytes(),
+              let exactPlan = String(data: bytes, encoding: .utf8) else {
+            append("HOLD: exact verified plan unavailable.")
+            return
+        }
+        let digest = ReleaseIdentity.sha(bytes)
+        let args = ["--expected", commit, "--plan", plan.path, "--plan-sha256", digest]
+        process(stageScript, ["prepare-preview"] + args) { status, report in
+            guard status == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "maintenance_preparation",
+                  value["commit"] as? String == commit,
+                  value["service_changes"] as? Bool == false,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no verified preparation review.")
+                return
+            }
+            let description = "Exact plan:\n" + exactPlan + "\nReviewed preparation:\n" + report +
+                "\nQualification, recovery directory and Applications entry are handled together." +
+                "\nNo service changes. Any later cutover requires a separate fresh census review."
+            guard self.review("Prepare exact verified release?", description) else { return }
+            self.process(self.stageScript, ["prepare-reviewed"] + args + ["--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let result = response.data(using: .utf8),
+                      let prepared = ReleaseIdentity.json(result),
+                      prepared["status"] as? String == "prepared_verified",
+                      prepared["commit"] as? String == commit,
+                      prepared["applications_verified"] as? Bool == true,
+                      prepared["recovery_history_reconciled"] as? Bool == true,
+                      prepared["service_changes"] as? Bool == false,
+                      let alreadyInstalled = prepared["already_installed"] as? Bool,
+                      self.release.planBytes() == bytes else {
+                    self.append("HOLD: preparation incomplete or changed; reconcile before migration.")
+                    return
+                }
+                self.append("Exact release prepared and qualified; recovery and Applications entry verified.")
+                if alreadyInstalled {
+                    self.verify()
+                } else {
+                    self.migrate()
+                }
+            }
+        }
     }
 
     @objc private func qualifyRelease() {
