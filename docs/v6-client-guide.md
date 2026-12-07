@@ -2,6 +2,10 @@
 
 This is the supported **v6** client workflow. The old protocol-v2 transaction mailbox, repository index and `llm-git-bridge` CLI are legacy features; see [legacy usage](usage.md) and [legacy protocol](protocol.md) only when intentionally testing that implementation.
 
+## Conversation-first execution
+
+Run the client and validation commands yourself using available tools. They are machine-facing examples, not instructions for the operator to paste into Terminal. Do not ask the operator to download or run scripts or navigate hidden release paths. Use the native approval interface and independently launched verified Maintenance app for supported local actions. If no permitted capability exists, record the exact blocker and preserve the working installation. Emergency recovery remains an explicit independent operator decision.
+
 ## Boundaries and prerequisites
 
 Local Executor Bridge executes commands as the logged-in Mac user, subject to its sandbox and local approval gate. The mailbox is privileged infrastructure: restrict its Google Drive permissions. Do not publish real mailbox IDs, tokens or private repository paths in public skill bundles.
@@ -115,7 +119,7 @@ The full safety/installation and independent operator-UI contract is in
 [Conversation-first Mac operations](CONVERSATION_FIRST_MAC_OPERATIONS.md).
 The release app is a locally launched, non-daemon frontend to the existing
 verified migration controller; it is not a remote trusted operation.
-Actual retirement remains operator Terminal-only.
+Actual retirement remains independently operator-only. Do not prescribe a Terminal workaround when the required native capability is unavailable.
 
 ## Modes and durable Git work
 
@@ -123,7 +127,7 @@ Actual retirement remains operator Terminal-only.
 - `repository`: scoped repository/worktree writes, **no raw-shell network**.
 - `auto`: authority selected locally; never an escalation guarantee.
 - Trusted installed `workspace.py`: isolated job branches/worktrees, checkpoint, fetch/push/integration and verification under its own policy. Remote-supplied job commands and validations remain sandboxed.
-- `system`: operator-approved ordinary user authority where the local policy determines it is genuinely required; never use it to bypass repository safeguards.
+- `system`: do not request unrestricted raw-shell authority when the live catalogue reports `unbounded_system_shell: false`. Native approval does not override that prohibition. Use only installed bounded capabilities.
 
 For substantive work, use the [Mac Git Bridge skill](../skills/mac-git-bridge/SKILL.md) and its trusted coordinator. After edits, run tests, checkpoint/commit, integrate, push to the intended remote and independently verify the target ref. Never force-push or discard uncommitted work to manufacture a clean result.
 

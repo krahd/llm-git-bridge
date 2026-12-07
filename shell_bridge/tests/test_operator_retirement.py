@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -88,7 +89,8 @@ class RetirementConsoleTests(unittest.TestCase):
 
     def test_native_parent_requires_exact_independent_app(self):
         release = self.home / ".local/share/local-executor-bridge-releases" / ("a"*40)
-        with patch.object(console.pwd, "getpwuid") as owner, \
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.object(console.pwd, "getpwuid") as owner, \
              patch.object(console, "__file__", str(release/"operator_retirement.py")), \
              patch.object(console.v6, "verify_operator_context"), \
              patch.object(console, "installed_context", return_value=({"allowed_root":str(self.root)}, self.state)), \
@@ -96,6 +98,17 @@ class RetirementConsoleTests(unittest.TestCase):
             owner.return_value.pw_dir = str(self.home)
             with self.assertRaisesRegex(console.v6.Hold, "direct parent"):
                 console.require_native_parent()
+
+    def test_native_parent_refuses_nested_and_mailbox_contexts(self):
+        for key in ("_LOCAL_EXECUTOR_NESTED_VALIDATION", "CHATGPT_SHELL_BRIDGE_REQUEST_ID",
+                    "LOCAL_EXECUTOR_CALLER_BRIDGE_INSTANCE_ID",
+                    "LOCAL_EXECUTOR_CALLER_STATE_DIR",
+                    "LOCAL_EXECUTOR_CALLER_DRIVE_ROOT_FOLDER_ID"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: "1"}, clear=True), \
+                 patch.object(console.v6, "verify_operator_context") as ancestry:
+                with self.assertRaisesRegex(console.v6.Hold, "mailbox or nested context refused"):
+                    console.require_native_parent()
+                ancestry.assert_not_called()
 
     def test_native_command_never_reaches_selection_without_parent(self):
         with patch.object(console, "require_native_parent", side_effect=console.v6.Hold("not app")), \
