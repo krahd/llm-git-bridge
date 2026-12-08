@@ -347,8 +347,9 @@ class BridgeV6SecurityTests(unittest.TestCase):
         self.assertIn("menu.autoenablesItems = false", source)
         self.assertIn("submenu.autoenablesItems = false", source)
         self.assertIn("reviewed[req.request_id] == req.payload_sha256", source)
-        # Live GUI approvals must not rely on a hidden menu or blindly trust a summary.
-        self.assertIn("NSApp.setActivationPolicy(.regular)", source)
+        # Foreground review must remain reachable without making the utility a regular app.
+        self.assertNotIn("NSApp.setActivationPolicy(.regular)", source)
+        self.assertIn("NSApp.activate(ignoringOtherApps: true)", presentation)
         self.assertIn("DispatchQueue.main.async", source)
         self.assertIn("foregrounded[req.request_id] = req.payload_sha256", source)
         self.assertIn("Exact command (read the entire command before allowing):", source)

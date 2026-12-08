@@ -76,3 +76,7 @@ Test initial stable user Applications entry, stale-review refusal, exact managed
 ## Persistent menu-bar acceptance
 
 Migration deliberately stops obsolete approval UI processes. The exact managed dialog-mode daemon must request launch of its own manifest-verified native app after positive mailbox lock ownership, even if no approval is pending. Source-tree and non-dialog runs must not open a UI. LaunchServices acknowledgement is not proof of a visible icon; physical acceptance includes menu-bar presence and one actual native approval exercise. Preserve the separate approval gates and do not create another daemon or launch agent.
+
+### Approval application activation policy
+
+The approval application must remain an LSUIElement/accessory app at idle, while foregrounding a new exact-command review, while reviewing from its menu, and after allowing, rejecting, deferring or expiring a request. The menu-bar icon stays available; the Dock and Command-Tab switcher must not show the approval application. Preserve foreground presentation, exact payload inspection, click-only decisions and fail-closed expiry. Source regression and hosted compilation are necessary but not physical GUI acceptance: on the qualified operator Mac, exercise a harmless bounded approval and deferral/reopen; check the Dock and switcher during and after review, and verify the exact decision receipt. Do not infer visibility from successful compilation or daemon health.
