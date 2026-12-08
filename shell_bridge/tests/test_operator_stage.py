@@ -438,7 +438,7 @@ class OperatorQualificationTests(unittest.TestCase):
         release_dir.mkdir(parents=True)
         plan = dict(self.plan, release_dir=str(release_dir))
         manifest = {k: "b" * 64 for k in ("conversation_workflows_sha256",
-                    "v6_consolidate_sha256", "operator_stage_sha256",
+                    "v6_consolidate_sha256", "operator_stage_sha256", "operator_quiescence_sha256",
                     "maintenance_app_info_sha256", "maintenance_app_executable_sha256")}
         manifest.update(maintenance_python_path=str(Path(sys.executable).resolve()),
                         maintenance_python_sha256="e" * 64)

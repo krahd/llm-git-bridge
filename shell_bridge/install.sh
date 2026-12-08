@@ -341,7 +341,8 @@ cp "$SCRIPT_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/ssh_pinned_helper.py"
 cp "$SCRIPT_DIR/conversation_workflows.py" "$INSTALL_DIR/conversation_workflows.py"
 cp "$SCRIPT_DIR/v6_consolidate.py" "$INSTALL_DIR/v6_consolidate.py"
 cp "$SCRIPT_DIR/operator_stage.py" "$INSTALL_DIR/operator_stage.py"
-chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/workspace_retirement.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py"
+cp "$SCRIPT_DIR/operator_quiescence.py" "$INSTALL_DIR/operator_quiescence.py"
+chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/workspace_retirement.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py" "$INSTALL_DIR/operator_quiescence.py"
 SOURCE_COMMIT="$(git -C "$SCRIPT_DIR/.." rev-parse HEAD)"
 SOURCE_UPDATED_AT="$(git -C "$SCRIPT_DIR/.." show -s --format=%cI HEAD)"
 BRIDGE_VERSION="$(tr -d '\r\n' < "$SCRIPT_DIR/VERSION")"
@@ -563,9 +564,9 @@ chmod 700 "$APP_BUNDLE/Contents/MacOS/local-executor-approval"
 MAINTENANCE_BUNDLE="$INSTALL_DIR/Local Executor Maintenance.app"
 mkdir -p "$MAINTENANCE_BUNDLE/Contents/MacOS"
 python3 - "$MAINTENANCE_BUNDLE/Contents/Info.plist" "$PYTHON_BIN" \
-  "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/workspace.py" "$STATE_DIR" "$ALLOWED_ROOT" "$BRIDGE_VERSION" "$SOURCE_COMMIT" <<'PYMAINTENANCE'
+  "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py" "$INSTALL_DIR/operator_quiescence.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/workspace.py" "$STATE_DIR" "$ALLOWED_ROOT" "$BRIDGE_VERSION" "$SOURCE_COMMIT" <<'PYMAINTENANCE'
 import os,plistlib,sys
-path,python,controller,stage,workflow,workspace,state,allowed,version,commit=sys.argv[1:]
+path,python,controller,stage,quiescence,workflow,workspace,state,allowed,version,commit=sys.argv[1:]
 obj={
  'CFBundleIdentifier':'net.laurenzo.local-executor-maintenance.'+commit,
  'MaintenanceSourceCommit':commit,
@@ -579,6 +580,7 @@ obj={
  'MaintenancePythonPath':os.path.realpath(python),
  'MaintenanceControllerPath':controller,
  'MaintenanceStagePath':stage,
+ 'MaintenanceQuiescencePath':quiescence,
  'MaintenanceWorkflowPath':workflow,
  'MaintenanceWorkspacePath':workspace,
  'MaintenanceStateDir':state,
@@ -623,6 +625,7 @@ manifest.update({
     'conversation_workflows_sha256':sha256(os.path.join(install_dir,'conversation_workflows.py')),
     'v6_consolidate_sha256':sha256(os.path.join(install_dir,'v6_consolidate.py')),
     'operator_stage_sha256':sha256(os.path.join(install_dir,'operator_stage.py')),
+    'operator_quiescence_sha256':sha256(os.path.join(install_dir,'operator_quiescence.py')),
     'maintenance_python_path':os.path.realpath(python),
     'maintenance_python_sha256':sha256(os.path.realpath(python)),
     'maintenance_app_info_sha256':sha256(os.path.join(install_dir,'Local Executor Maintenance.app/Contents/Info.plist')),

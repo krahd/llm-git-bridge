@@ -22,6 +22,7 @@ private struct ReleaseIdentity {
         "bridge_mailbox_inspector.py": "bridge_mailbox_inspector_sha256", "ssh_pinned_helper.py": "ssh_pinned_helper_sha256",
         "conversation_workflows.py": "conversation_workflows_sha256", "v6_consolidate.py": "v6_consolidate_sha256",
         "operator_stage.py": "operator_stage_sha256",
+        "operator_quiescence.py": "operator_quiescence_sha256",
         "Local Executor Approval.app/Contents/Info.plist": "approval_app_info_sha256",
         "Local Executor Approval.app/Contents/MacOS/local-executor-approval": "approval_app_executable_sha256",
         "Local Executor Maintenance.app/Contents/Info.plist": "maintenance_app_info_sha256",
@@ -145,6 +146,7 @@ private struct ReleaseIdentity {
             "MaintenanceSourceCommit": commit, "MaintenancePythonPath": python,
             "MaintenanceControllerPath": base.appendingPathComponent("v6_consolidate.py").path,
             "MaintenanceStagePath": base.appendingPathComponent("operator_stage.py").path,
+            "MaintenanceQuiescencePath": base.appendingPathComponent("operator_quiescence.py").path,
             "MaintenanceWorkflowPath": base.appendingPathComponent("conversation_workflows.py").path,
             "MaintenanceWorkspacePath": base.appendingPathComponent("workspace.py").path,
             "MaintenanceStateDir": state, "MaintenanceAllowedRoot": root
@@ -190,6 +192,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     private var python: String { release.python }
     private var controller: String { release.base.appendingPathComponent("v6_consolidate.py").path }
     private var stageScript: String { release.base.appendingPathComponent("operator_stage.py").path }
+    private var quiescenceScript: String { release.base.appendingPathComponent("operator_quiescence.py").path }
     private var workspace: String { release.base.appendingPathComponent("workspace.py").path }
     private var state: String { release.state }
     private var root: String { release.root }
@@ -233,7 +236,9 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Review rollback", #selector(rollback)),
             ("Review worktree candidates", #selector(candidates)),
             ("Review recovery permissions", #selector(recoveryPermissions)),
-            ("Keep in Applications", #selector(keepInApplications))
+            ("Keep in Applications", #selector(keepInApplications)),
+            ("Review maintenance pause", #selector(pauseMaintenance)),
+            ("Cancel hold / restore service", #selector(resumeMaintenance))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
@@ -245,7 +250,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             content.addSubview(button)
         }
 
-        let scroll = NSScrollView(frame: NSRect(x: 22, y: 22, width: 805, height: 377))
+        let scroll = NSScrollView(frame: NSRect(x: 22, y: 22, width: 805, height: 330))
         scroll.autoresizingMask = [.width, .height]
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
@@ -275,7 +280,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     private func process(_ script: String, _ arguments: [String],
                          completion: ((Int32, String) -> Void)? = nil) {
         guard !busy else { append("Another operator action is still running."); return }
-        guard release.reverified(), [controller, stageScript, workspace].contains(script), !arguments.isEmpty else {
+        guard release.reverified(), [controller, stageScript, workspace, quiescenceScript].contains(script), !arguments.isEmpty else {
             append("HOLD: installed operator paths are invalid.")
             return
         }
@@ -547,6 +552,54 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         let digest = ReleaseIdentity.sha(data)
         process(stageScript, ["verify-reviewed", "--expected", commit,
                               "--plan", plan.path, "--plan-sha256", digest])
+    }
+
+    @objc private func pauseMaintenance() { reviewQuiescence("pause") }
+    @objc private func resumeMaintenance() { reviewQuiescence("resume") }
+
+    private func reviewQuiescence(_ action: String) {
+        guard let commit = selectedReleaseCommit(), let data = release.planBytes() else {
+            append("HOLD: select the exact installed, directly qualified release plan first.")
+            return
+        }
+        let args = ["--action", action, "--expected", commit, "--plan", release.plan.path,
+                    "--plan-sha256", ReleaseIdentity.sha(data)]
+        process(quiescenceScript, ["preview"] + args) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  value["kind"] as? String == "operator_quiescence_review",
+                  value["source_commit"] as? String == commit,
+                  value["action"] as? String == action,
+                  let step = value["step"] as? String,
+                  (action == "pause" ? ["hold", "stop"] : ["bootstrap", "release"]).contains(step),
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("No actionable pause/resume review. Preserve any existing hold; inspect the diagnostic above.")
+                return
+            }
+            let heading = step == "hold" ? "Drain admitted work without interruption?" :
+                step == "stop" ? "Pause the exact drained keeper?" :
+                step == "bootstrap" ? "Restore the exact registered keeper?" :
+                "Release this exact admission hold?"
+            guard self.review(heading, report) else { return }
+            self.process(self.quiescenceScript, ["apply"] + args + ["--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let data = response.data(using: .utf8),
+                      let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let state = result["status"] as? String else {
+                    self.append("HOLD: effect may be incomplete; inspect pause/resume again, never repeat an uncertain launchctl action.")
+                    return
+                }
+                if state == "hold_created" {
+                    self.append("Admission hold recorded. Existing work continues. Review maintenance pause again after drainage.")
+                } else if state == "stopped" {
+                    self.append("Keeper stopped with its hold retained. Restore it using Cancel hold / restore service.")
+                } else if state == "resumed" {
+                    self.append("Exact keeper verified with open admission.")
+                } else {
+                    self.append("HOLD: unexpected controller result; reconcile locally.")
+                }
+            }
+        }
     }
 
     @objc private func keepInApplications() {

@@ -593,7 +593,7 @@ def qualification_identity(home: Path, cfg: dict, plan: dict) -> dict:
     need(all(
          re.fullmatch(r"[0-9a-f]{64}", str(manifest.get(k, ""))) for k in (
              "conversation_workflows_sha256", "v6_consolidate_sha256",
-             "operator_stage_sha256", "maintenance_app_info_sha256",
+             "operator_stage_sha256", "operator_quiescence_sha256", "maintenance_app_info_sha256",
              "maintenance_app_executable_sha256")),
          "qualification requires all verified native maintenance assets")
     python = Path(sys.executable).resolve(strict=True)

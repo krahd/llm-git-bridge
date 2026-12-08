@@ -1,5 +1,7 @@
 """Controller state transitions with real durable files and a fake host."""
+import fcntl
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -38,8 +40,9 @@ class QuiescenceTests(unittest.TestCase):
         p = patch.object(q.stage, "_operator_owned_directory")
         p.start()
         self.addCleanup(p.stop)
-        self.owner = patch.object(self.ctl, "owner", side_effect=self.fake_owner).start()
-        self.addCleanup(patch.stopall)
+        p = patch.object(self.ctl, "owner", side_effect=self.fake_owner)
+        self.owner = p.start()
+        self.addCleanup(p.stop)
         self.admission = "drained"
         self.census = {"daemon_processes": {123: "keeper"}}
         self.service = {"loaded": True, "pid": 123}
@@ -144,6 +147,43 @@ class QuiescenceTests(unittest.TestCase):
         with self.assertRaises(v6.Hold):
             self.ctl.inspect("resume")
         self.assertTrue(self.ctl.marker.exists())
+
+    def test_shared_migration_guard_refuses_active_hold_and_restoration(self):
+        self.hold()
+        with self.assertRaises(v6.Hold):
+            v6.require_no_quiescence(self.home)
+        self.apply("resume")
+        v6.require_no_quiescence(self.home)
+
+    def test_kernel_lock_evidence_rejects_busy_and_missing_lock(self):
+        root = self.ctl.marker.parent
+        self.ctl.lock_roots = MagicMock(return_value={root})
+        for name in q.lock_names(self.cfg):
+            q.create_private(root / name, b"fixture")
+        with self.ctl.unowned_locks():
+            pass
+        path = root / sorted(q.lock_names(self.cfg))[0]
+        with path.open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(v6.Hold):
+                with self.ctl.unowned_locks():
+                    self.fail("busy lock was accepted")
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            with self.ctl.unowned_locks():
+                self.fail("missing lock was accepted")
+
+    def test_private_marker_rejects_symlink_and_hardlink(self):
+        path = self.ctl.marker
+        other = path.with_name("other")
+        q.create_private(other, b"fixture")
+        path.symlink_to(other)
+        with self.assertRaises(OSError):
+            q.private_read(path)
+        path.unlink()
+        os.link(other, path)
+        with self.assertRaises(v6.Hold):
+            q.private_read(path)
 
     def test_unowned_marker_never_adopted(self):
         q.create_private(self.ctl.marker, b"unknown")

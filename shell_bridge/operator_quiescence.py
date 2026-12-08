@@ -125,7 +125,10 @@ class Controller:
             need(not os.path.lexists(self.marker), "unowned hold; independent reconciliation required")
             return None, {}, False
         stage._operator_owned_directory(self.home, self.active, self.root, private_leaf=True)
-        names = {p.name for p in self.active.iterdir()}
+        names = set()
+        for path in self.active.iterdir():
+            need(len(names) < 1 + len(EVENTS), "quiescence evidence inventory exceeds bound")
+            names.add(path.name)
         need("intent.json" in names and names <= {"intent.json", *(x + ".json" for x in EVENTS)},
              "unknown or incomplete quiescence operation evidence")
         intent = v6._decode_recovery(private_read(self.active / "intent.json"))
@@ -243,13 +246,16 @@ class Controller:
              "canonical registration disabled or competing loaded service")
         return report, service
 
+    def lock_roots(self):
+        directory = f"chatgpt-shell-bridge-{self.host.uid}"
+        return {self.marker.parent, (Path("/tmp") / directory).resolve(),
+                (self.host.user_temp_dir() / directory).resolve()}
+
     @contextmanager
     def unowned_locks(self):
         # Positive kernel lock acquisition, not an empty lsof result. Do not
         # create, unlink or repair lock files. Missing evidence is a hold.
-        directory = f"chatgpt-shell-bridge-{self.host.uid}"
-        roots = {self.marker.parent, (Path("/tmp") / directory).resolve(),
-                 (self.host.user_temp_dir() / directory).resolve()}
+        roots = self.lock_roots()
         descriptors = []
         try:
             for root in sorted(roots, key=str):
@@ -362,6 +368,7 @@ class Controller:
         if "release-intent" not in events:
             self.write_event("release-intent", intent, fingerprint, pid)
         if present:
+            need(self.owner(intent, True)[0] == pid, "keeper changed before hold release")
             self.remove_marker(intent)
         def open_health():
             try:
@@ -391,6 +398,10 @@ class Controller:
         intent = review["intent"]
         pid = review["keeper_pid"]
         if step == "stop":
+            self.validate_paths()
+            need(self.owner(intent, True) == (pid, "drained") and
+                 private_read(self.marker, 4096) == marker_bytes(self.cfg, intent["nonce"]),
+                 "exact drained hold changed before stop")
             self.write_event("stop-intent", intent, fingerprint, pid)
             # Admission remains held even if this call throws or the controller
             # dies. Never retry a recorded stop-intent.
