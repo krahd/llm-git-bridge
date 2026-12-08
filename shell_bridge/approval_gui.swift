@@ -176,7 +176,8 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
             return
         }
         closeReview()
-        NSApp.setActivationPolicy(.regular)
+        // Keep this a menu-bar accessory even during review. Accessory apps
+        // can activate and present key windows without a Dock/Cmd-Tab entry.
         let detail = """
         Bridge instance: \(instanceLabel)
         Request: \(req.request_id)
