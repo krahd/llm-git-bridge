@@ -2054,6 +2054,84 @@ def _durable_lock_root() -> Path:
     return Path.home() / ".local" / "state" / "local-executor-bridge-locks"
 
 
+def _maintenance_hold(cfg: dict) -> dict | None:
+    """Observe an independent local operator's persistent admission hold.
+
+    A missing marker means ordinary service. Unreadable or malformed evidence
+    blocks admission, but is never acknowledged as a valid drained hold.
+    No request action creates, removes or changes this marker.
+    """
+    folder = cfg.get("drive_root_folder_id")
+    if not isinstance(folder, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", folder):
+        return None  # unpinned legacy/test config, not a qualified production keeper
+    root = _durable_lock_root()
+    name = "maintenance-" + _lock_digest("drive-mailbox:" + folder) + ".json"
+    invalid = {"state": "invalid_hold"}
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return invalid
+    try:
+        meta = os.fstat(root_fd)
+        if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid()
+                or meta.st_mode & 0o077 or root.resolve() != root):
+            return invalid
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+                    or meta.st_mode & 0o077 or meta.st_nlink != 1
+                    or not 0 < meta.st_size < 4096):
+                return invalid
+            raw = stream.read(4096)
+            final = os.fstat(stream.fileno())
+            current = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            if (len(raw) != meta.st_size or
+                    (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns) !=
+                    (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns) or
+                    (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) !=
+                    (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns)):
+                return invalid
+        def unique_pairs(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate hold key")
+                obj[key] = value
+            return obj
+        obj = json.loads(raw, object_pairs_hook=unique_pairs)
+        if (not isinstance(obj, dict) or set(obj) != {
+                "schema", "kind", "drive_root_folder_id", "bridge_instance_id", "nonce"}
+                or type(obj["schema"]) is not int or obj["schema"] != 1
+                or obj["kind"] != "operator_maintenance_hold"
+                or obj["drive_root_folder_id"] != folder
+                or not isinstance(obj["bridge_instance_id"], str)
+                or obj["bridge_instance_id"] != cfg.get("bridge_instance_id")
+                or not isinstance(obj["nonce"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", obj["nonce"])):
+            return invalid
+        return {"state": "draining", "nonce": obj["nonce"],
+                "hold_sha256": hashlib.sha256(raw).hexdigest()}
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return invalid
+    finally:
+        os.close(root_fd)
+
+
+def _maintenance_admission(cfg: dict, *, busy: bool) -> dict:
+    hold = _maintenance_hold(cfg)
+    if hold is None:
+        return {"state": "open"}
+    if hold["state"] == "draining" and not busy:
+        return {**hold, "state": "drained"}
+    return hold
+
+
 def _mailbox_lock_identities(cfg: dict) -> list[str]:
     """Every identity under which any released build has locked this mailbox.
 
@@ -2523,10 +2601,12 @@ def doctor(cfg: dict, *, probe_transport: bool = True) -> dict:
     return info
 
 
-def publish_health(cfg: dict) -> None:
+def publish_health(cfg: dict, *, admission: dict | None = None) -> None:
     state_dir = Path(cfg["state_dir"]).expanduser()
     payload = doctor(cfg, probe_transport=False)
     payload["kind"] = "shell_bridge_health"
+    if admission is not None:
+        payload["maintenance_admission"] = admission
     payload["publisher_pid"] = os.getpid()
     payload["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     local = state_dir / "health.json"
@@ -2619,6 +2699,7 @@ def daemon(config_path: Path) -> None:
     old_handlers = {}
     lock_lost = False
     approval_startup_checked = False
+    last_admission = None
     for sig in (signal.SIGTERM, signal.SIGINT):
         old_handlers[sig] = signal.signal(sig, _signal_shutdown)
     try:
@@ -2639,11 +2720,12 @@ def daemon(config_path: Path) -> None:
                 print("APPROVAL_UI_STARTUP: " + approval_status, flush=True)
             names: list[str] = []
             try:
-                names = list_requests_cfg(cfg)
+                if _maintenance_hold(cfg) is None:
+                    names = list_requests_cfg(cfg)
                 if names:
                     wake.acquire("request_queue")
                 for name in names:
-                    if _SHUTDOWN.is_set():
+                    if _SHUTDOWN.is_set() or _maintenance_hold(cfg) is not None:
                         break
                     with active_lock:
                         if name in active_names:
@@ -2661,9 +2743,16 @@ def daemon(config_path: Path) -> None:
                     wake.enter_idle_grace()
             wake.tick()
             now = time.monotonic()
-            if now - last_health >= health_seconds:
-                publish_health(cfg)
+            # Observe only after the admission pass. A drained acknowledgement
+            # requires every admitted worker, including result publication, to
+            # have returned; it is not inferred from the running-child counter.
+            with active_lock:
+                busy = bool(active_names) or any(t.is_alive() for t in threads)
+            admission = _maintenance_admission(cfg, busy=busy)
+            if now - last_health >= health_seconds or admission != last_admission:
+                publish_health(cfg, admission=admission)
                 last_health = now
+                last_admission = admission
             _SHUTDOWN.wait(poll)
     finally:
         if not lock_lost:
@@ -2688,8 +2777,12 @@ def once(config_path: Path) -> None:
     cfg = load_config(config_path)
     lock_file = acquire_instance_lock(cfg)
     try:
+        if _maintenance_hold(cfg) is not None:
+            raise SystemExit(75)
         ensure_remote_dirs(cfg)
         for name in list_requests_cfg(cfg):
+            if _maintenance_hold(cfg) is not None:
+                raise SystemExit(75)
             process_one(name, cfg)
     finally:
         lock_file.close()
