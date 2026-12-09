@@ -917,13 +917,67 @@ def model_profile_apply(home, cfg_path, cfg, action, fingerprint):
         os.close(fd)
 
 
+def preview_update_proposal(home, cfg_path, cfg):
+    import bridge
+    import time
+    state, identity = bridge.update_proposal_context(cfg)
+    root = state / "maintenance-proposals"
+    raw = bridge._private_release_bytes(root / "latest.json", home)
+    record = json.loads(raw)
+    required = {"schema", "kind", "proposal_id", "request_sha256", "current_commit", "target_commit",
+                "current_manifest_sha256", "bridge_instance_id", "drive_root_folder_id",
+                "created_at", "expires_at"}
+    need(type(record) is dict and set(record) == required and type(record["schema"]) is int
+         and record["schema"] == 1 and record["kind"] == "bridge_update_proposal"
+         and isinstance(record["proposal_id"], str) and bridge.ID_RE.fullmatch(record["proposal_id"])
+         and type(record["created_at"]) is int and type(record["expires_at"]) is int
+         and record["expires_at"] == record["created_at"] + 86400
+         and record["created_at"] <= time.time() < record["expires_at"],
+         "invalid or expired advisory update proposal")
+    need(record["current_commit"] == identity["build_source_commit"] and
+         record["current_manifest_sha256"] == identity["build_manifest_sha256"] and
+         record["bridge_instance_id"] == cfg["bridge_instance_id"] and
+         record["drive_root_folder_id"] == cfg["drive_root_folder_id"],
+         "advisory update proposal belongs to another release or mailbox")
+    rid = record["proposal_id"]
+    need(bridge._private_release_bytes(root / ("proposal-" + rid + ".json"), home) == raw,
+         "advisory proposal record differs from pointer")
+    journal = state / "requests" / rid
+    request_raw = bridge._private_release_bytes(journal / "request.json", home, 2 << 20)
+    sha = hashlib.sha256(request_raw).hexdigest()
+    req = bridge.load_json_bytes(request_raw)
+    params = bridge.validate_maintenance_proposal(req.get("maintenance_proposal"))
+    need(sha == record["request_sha256"] and req.get("id") == rid and
+         params["current_commit"] == record["current_commit"] and
+         params["target_commit"] == record["target_commit"],
+         "advisory update proposal does not match the original request")
+    started = json.loads(bridge._private_release_bytes(journal / "started.json", home))
+    finished = json.loads(bridge._private_release_bytes(journal / "finished.json", home))
+    result = json.loads(bridge._private_release_bytes(journal / "result.json", home))
+    need(started.get("request_sha256") == sha and finished.get("request_sha256") == sha
+         and result.get("request_sha256") == sha and finished.get("status") == "completed"
+         and result.get("protocol") == 1 and result.get("kind") == "result"
+         and result.get("status") == "completed" and result.get("id") == rid
+         and result.get("proposal_sha256") == hashlib.sha256(raw).hexdigest()
+         and result.get("exit_code") == 0 and result.get("service_changes") is False,
+         "advisory update proposal has no verified terminal receipt")
+    target = record["target_commit"]
+    need(canonical_sha() == target, "proposed release is not exact canonical main")
+    require_deployment_ci(target)
+    return {"kind": "verified_update_proposal", "proposal_id": rid,
+            "current_commit": record["current_commit"], "target_commit": target,
+            "proposal_sha256": hashlib.sha256(raw).hexdigest(),
+            "service_changes": False, "operator_review_required": True}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed",
                                             "recovery-permissions-preview", "recovery-permissions-repair",
                                             "applications-entry-preview", "applications-entry-install", "open-staged",
                                             "prepare-preview", "prepare-reviewed",
-                                            "local-model-profile-preview", "local-model-profile-apply"])
+                                            "local-model-profile-preview", "local-model-profile-apply",
+                                            "preview-update-proposal"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
@@ -938,6 +992,9 @@ def main(argv: list[str] | None = None) -> int:
     v6.verify_operator_context(v6.Host())
     home = Path.home().resolve()
     cfg_path, cfg = read_current_config(home)
+    if args.command == "preview-update-proposal":
+        print(json.dumps(preview_update_proposal(home, cfg_path, cfg), sort_keys=True))
+        return 0
     if args.command in ("local-model-profile-preview", "local-model-profile-apply"):
         need(args.profile_action is not None, "model profile action required")
         if args.command == "local-model-profile-preview":

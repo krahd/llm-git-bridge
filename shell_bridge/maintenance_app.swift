@@ -269,6 +269,9 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         if ReleaseIdentity.canonical(entry.path) != verified.bundle.path {
             append("Prepare and migrate release includes updating the single persistent Applications entry.")
         }
+        if CommandLine.arguments == [CommandLine.arguments[0], "--review-update-proposal"] {
+            DispatchQueue.main.async { self.reviewProposedUpdate() }
+        }
     }
 
     private func append(_ text: String) {
@@ -305,13 +308,33 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         process(controller, ["census"])
     }
 
-    @objc private func stageRelease() {
+    private func reviewProposedUpdate() {
+        process(stageScript, ["preview-update-proposal"]) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(bytes),
+                  value["kind"] as? String == "verified_update_proposal",
+                  value["current_commit"] as? String == self.release.commit,
+                  value["service_changes"] as? Bool == false,
+                  let target = value["target_commit"] as? String,
+                  ReleaseIdentity.hex(target, 40) else {
+                self.append("HOLD: no currently eligible advisory update proposal.")
+                return
+            }
+            self.append("Verified advisory proposal; no production changes have been authorised.")
+            self.stageRelease(expectedCommit: target)
+        }
+    }
+
+    @objc private func stageRelease() { stageRelease(expectedCommit: nil) }
+
+    private func stageRelease(expectedCommit: String?) {
         process(stageScript, ["preview"]) { code, response in
             guard code == 0,
                   let data = response.data(using: .utf8),
                   let preview = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let commit = preview["source_commit"] as? String,
                   commit.count == 40,
+                  expectedCommit == nil || expectedCommit == commit,
                   let releaseDir = preview["release_dir"] as? String else {
                 self.append("HOLD: no verified source-stage preview.")
                 return

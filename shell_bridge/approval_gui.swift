@@ -482,6 +482,46 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return item
     }
 
+    private func proposedUpdate() -> String? {
+        // A display hint only. The independent controller verifies the exact
+        // receipt, installed release and canonical CI before offering staging.
+        let url = approvalRoot.deletingLastPathComponent()
+            .appendingPathComponent("maintenance-proposals/latest.json")
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              st.st_uid == getuid(), (st.st_mode & 0o077) == 0, st.st_nlink == 1,
+              st.st_size > 0, st.st_size < 65536,
+              let data = try? handle.read(upToCount: 65536),
+              data.count == Int(st.st_size),
+              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              value["kind"] as? String == "bridge_update_proposal",
+              value["current_commit"] as? String == bridgeSourceCommit,
+              let target = value["target_commit"] as? String,
+              target.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
+              let expiry = value["expires_at"] as? Double,
+              expiry > Date().timeIntervalSince1970 else { return nil }
+        return target
+    }
+
+    @objc private func openProposedUpdate(_ sender: NSMenuItem) {
+        guard proposedUpdate() != nil else { refresh(); return }
+        // A deliberate local click opens the fixed sibling app. The proposal
+        // cannot supply an app path or invoke a maintenance operation.
+        let bundle = Bundle.main.bundleURL.deletingLastPathComponent()
+            .appendingPathComponent("Local Executor Maintenance.app")
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.arguments = ["--review-update-proposal"]
+        NSWorkspace.shared.openApplication(at: bundle, configuration: configuration) { _, error in
+            if let error = error {
+                DispatchQueue.main.async { self.lastDecisionError = error.localizedDescription; self.refresh() }
+            }
+        }
+    }
+
     private func refresh() {
         let records = pendingRequests()
         // Retire stale windows without recording a decision or replaying a request.
@@ -523,7 +563,15 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 menu.addItem(item)
             }
         }
-        statusItem.button?.title = records.isEmpty ? "" : " \(records.count)"
+        let target = proposedUpdate()
+        statusItem.button?.title = (records.isEmpty ? "" : " \(records.count)") + (target == nil ? "" : " ↑")
+        if let target {
+            menu.addItem(.separator())
+            let update = NSMenuItem(title: "Review proposed update " + String(target.prefix(12)) + "…",
+                                    action: #selector(openProposedUpdate(_:)), keyEquivalent: "")
+            update.target = self
+            menu.addItem(update)
+        }
         if activeReview == nil, let req = records.first(where: {
             foregrounded[$0.request_id] != $0.payload_sha256
         }) {
