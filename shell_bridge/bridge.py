@@ -263,8 +263,14 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
     if not cwd.is_dir():
         raise ValueError("cwd does not exist or is not a directory")
     trusted = req.get("trusted_operation")
+    proposal = req.get("maintenance_proposal")
     command = req.get("command")
-    if trusted is not None:
+    if proposal is not None:
+        if trusted is not None or command is not None or "stdin_b64" in req:
+            raise ValueError("maintenance proposal cannot contain executable instructions")
+        validate_maintenance_proposal(proposal)
+        command = "advisory bridge update proposal"
+    elif trusted is not None:
         if command is not None:
             raise ValueError("cannot combine trusted_operation with shell command")
         if isinstance(trusted, dict) and trusted.get("name") == "local-model":
@@ -305,19 +311,20 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
     if len(stdin) > max_stdin_bytes:
         raise ValueError("stdin is too large")
     write_scope = req.get("write_scope", "auto")
-    if trusted is not None and (write_scope != "auto" or stdin):
+    if (trusted is not None or proposal is not None) and (write_scope != "auto" or stdin):
         raise ValueError("trusted operations require auto scope and no arbitrary stdin")
     if write_scope not in WRITE_SCOPES:
         raise ValueError("write_scope must be auto, read_only, repository, or system")
     operation_id = req.get("operation_id")
     if operation_id is not None and (not isinstance(operation_id, str) or not ID_RE.fullmatch(operation_id)):
         raise ValueError("operation_id must be a stable lowercase ASCII identifier")
-    if trusted is not None and operation_id is None:
+    if (trusted is not None or proposal is not None) and operation_id is None:
         raise ValueError("trusted operations require a durable logical operation_id")
     return {
         "id": rid, "cwd": cwd, "command": command, "timeout": timeout, "stdin": stdin,
         "write_scope": write_scope, "explanation": explanation, "operation_id": operation_id,
         "trusted_operation": trusted,
+        **({"maintenance_proposal": proposal} if proposal is not None else {}),
     }
 
 
@@ -562,6 +569,82 @@ def _private_release_bytes(path: Path, home: Path, limit: int = 65536) -> bytes:
         return raw
     finally:
         os.close(fd)
+
+
+def validate_maintenance_proposal(value):
+    if (type(value) is not dict or set(value) != {"schema", "action", "current_commit", "target_commit"}
+            or type(value["schema"]) is not int or value["schema"] != 1
+            or value["action"] != "propose-update"
+            or not all(type(value[key]) is str and re.fullmatch(r"[0-9a-f]{40}", value[key])
+                       for key in ("current_commit", "target_commit"))
+            or value["current_commit"] == value["target_commit"]):
+        raise ValueError("invalid advisory update proposal")
+    return dict(value)
+
+
+def update_proposal_context(cfg):
+    """An advisory publication is not service management or update authority."""
+    home = Path.home().resolve()
+    install = Path(__file__).resolve().parent
+    identity = installed_build_identity()
+    if (sys.platform != "darwin" or install.parent != home / ".local/share/local-executor-bridge-releases"
+            or re.fullmatch(r"[0-9a-f]{40}", install.name) is None
+            or identity.get("build_source_commit") != install.name
+            or identity.get("build_code_integrity") != "matches_manifest"):
+        raise ValueError("advisory proposal requires a verified installed release")
+    raw_manifest = _private_release_bytes(install / "install-manifest.json", home)
+    manifest = json.loads(raw_manifest)
+    raw_cfg = _private_release_bytes(
+        home / ".config/local-executor-bridge-releases" / install.name / "config.json", home)
+    if (sha256_bytes(raw_manifest) != identity.get("build_manifest_sha256")
+            or manifest.get("config_sha256") != sha256_bytes(raw_cfg)
+            or json.loads(raw_cfg) != cfg):
+        raise ValueError("advisory proposal release configuration mismatch")
+    state = home / ".local/state/chatgpt-shell-bridge"
+    allowed = Path(cfg["allowed_root"]).resolve()
+    if (Path(cfg["state_dir"]) != state or state.resolve() != state
+            or state.is_relative_to(allowed) or allowed.is_relative_to(state)):
+        raise ValueError("advisory proposal state path is not independent")
+    for node in (state, *state.parents):
+        st = node.lstat()
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
+                or st.st_mode & (0o077 if node == state else 0o022)):
+            raise ValueError("advisory proposal state is not private")
+        if node == home:
+            break
+    return state, identity
+
+
+def publish_update_proposal(request, request_sha, cfg, plan):
+    """Publish data only, after existing durable STARTED admission."""
+    state, identity = update_proposal_context(cfg)
+    proposal = validate_maintenance_proposal(request["maintenance_proposal"])
+    if (proposal["current_commit"] != identity["build_source_commit"]
+            or identity["build_manifest_sha256"] != plan["current_manifest_sha256"]
+            or proposal != plan["maintenance_proposal"]):
+        raise ValueError("advisory proposal identity changed")
+    root = state / "maintenance-proposals"
+    ensure_directory_durable(root, mode=0o700)
+    info = root.lstat()
+    if (root.resolve() != root or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise ValueError("advisory proposal vault is not private")
+    now = int(time.time())
+    record = {"schema": 1, "kind": "bridge_update_proposal", "proposal_id": request["id"],
+              "request_sha256": request_sha, "current_commit": proposal["current_commit"],
+              "target_commit": proposal["target_commit"],
+              "current_manifest_sha256": identity["build_manifest_sha256"],
+              "bridge_instance_id": cfg["bridge_instance_id"],
+              "drive_root_folder_id": cfg["drive_root_folder_id"],
+              "created_at": now, "expires_at": now + 86400}
+    raw = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii")
+    # Never replace an immutable proposal record. The latest pointer is
+    # convenience only and confers no authority even if publication is torn.
+    atomic_create(root / ("proposal-" + request["id"] + ".json"), raw)
+    atomic_write(root / "latest.json", raw)
+    return {"exit_code": 0, "proposal_id": request["id"],
+            "proposal_sha256": sha256_bytes(raw), "target_commit": proposal["target_commit"],
+            "service_changes": False, "operator_review_required": True}
 
 
 def local_model_release_evidence(operation, cfg):
@@ -987,6 +1070,16 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
     allowed_root = Path(cfg["allowed_root"]).expanduser().resolve()
     state_dir = Path(cfg["state_dir"]).expanduser().resolve()
     requested = request.get("write_scope", "auto")
+    if request.get("maintenance_proposal") is not None:
+        proposal = validate_maintenance_proposal(request["maintenance_proposal"])
+        _, identity = update_proposal_context(cfg)
+        if proposal["current_commit"] != identity["build_source_commit"]:
+            raise ValueError("advisory update proposal has stale installed source")
+        return {"requested": requested, "effective": "maintenance_proposal",
+                "write_roots": None, "read_roots": None, "allow_network": False,
+                "confirmation_category": None, "maintenance_proposal": proposal,
+                "current_manifest_sha256": identity["build_manifest_sha256"],
+                "service_changes": False, "operator_review_required": True}
     if request.get("trusted_operation") is not None:
         requested_op = request["trusted_operation"]
         operation = registered_operation_from_config(
@@ -2205,21 +2298,24 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 from local_model import MAX_CAPTURE_BYTES
                 model_capture = LocalModelStreamCapture(
                     request_dir / "model-stream.ndjson", min(max_output_bytes, MAX_CAPTURE_BYTES))
-            exec_result = run_shell(
-                execution_cwd, v["command"], execution_stdin, v["timeout"],
-                cfg.get("shell", DEFAULT_SHELL), max_output_bytes,
-                request_id=v["id"],
-                caller_bridge_instance_id=cfg.get("bridge_instance_id"),
-                caller_drive_root_folder_id=cfg.get("drive_root_folder_id"),
-                caller_state_dir=cfg.get("state_dir"),
-                on_spawn=on_spawn,
-                sandbox_write_roots=write_plan["write_roots"],
-                sandbox_allow_network=write_plan.get("allow_network", True),
-                sandbox_read_roots=write_plan.get("read_roots"),
-                sandbox_deny_home_reads=bool(write_plan.get("deny_home_reads", False)),
-                argv_override=trusted_argv,
-                **({"on_stdout": model_capture.append} if model_capture is not None else {}),
-            )
+            if write_plan.get("effective") == "maintenance_proposal":
+                exec_result = publish_update_proposal(v, request_sha, cfg, write_plan)
+            else:
+                exec_result = run_shell(
+                    execution_cwd, v["command"], execution_stdin, v["timeout"],
+                    cfg.get("shell", DEFAULT_SHELL), max_output_bytes,
+                    request_id=v["id"],
+                    caller_bridge_instance_id=cfg.get("bridge_instance_id"),
+                    caller_drive_root_folder_id=cfg.get("drive_root_folder_id"),
+                    caller_state_dir=cfg.get("state_dir"),
+                    on_spawn=on_spawn,
+                    sandbox_write_roots=write_plan["write_roots"],
+                    sandbox_allow_network=write_plan.get("allow_network", True),
+                    sandbox_read_roots=write_plan.get("read_roots"),
+                    sandbox_deny_home_reads=bool(write_plan.get("deny_home_reads", False)),
+                    argv_override=trusted_argv,
+                    **({"on_stdout": model_capture.append} if model_capture is not None else {}),
+                )
             if model_locked:
                 model_capture.close()
                 try:
@@ -3171,9 +3267,16 @@ def conversation_capabilities(cfg: dict) -> dict:
                 if policy.preapproved:
                     entry["preapproved_actions"] = list(entry["actions"])
             advertised.append(entry)
+    try:
+        update_proposal_context(cfg)
+        proposal_capability = {"schema": 1, "actions": ["propose-update"],
+                               "service_changes": False, "operator_review_required": True}
+    except (OSError, ValueError, TypeError, KeyError):
+        proposal_capability = None
     return {
         "schema": 1,
         "advisory_only": True,
+        **({"maintenance_proposals": proposal_capability} if proposal_capability else {}),
         "raw_shell": ["read_only", "repository"],
         "trusted_operations": advertised,
         "unbounded_system_shell": False,

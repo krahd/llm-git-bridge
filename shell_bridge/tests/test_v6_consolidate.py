@@ -420,6 +420,13 @@ class MigrationTests(unittest.TestCase):
             vc.rollback(run, self.fx.home, self.fx.host, "wrong")
         vc.rollback(run, self.fx.home, self.fx.host, review["fingerprint"])
         self.assertEqual(sorted(p.name for p in self.fx.agents.glob("*.plist")), before)
+        for name in before:
+            live = self.fx.agents / name
+            archived = run / "retired-launchagents" / name
+            self.assertEqual(live.read_bytes(), archived.read_bytes())
+            self.assertEqual(live.stat().st_nlink, 1)
+            self.assertEqual(archived.stat().st_nlink, 1)
+            self.assertNotEqual(live.stat().st_ino, archived.stat().st_ino)
         self.assertTrue(v5_bridge.is_file())
         self.assertFalse((self.fx.home / ".local/share/local-executor-bridge").is_symlink())
         self.assertIn(KEEPER, self.fx.host.disabled)

@@ -53,8 +53,21 @@ def check_request(path):
     if not isinstance(cwd, str) or not cwd.startswith("/") or ".." in Path(cwd).parts:
         raise CheckError("cwd must be an absolute path without parent traversal")
     trusted = d.get("trusted_operation")
+    proposal = d.get("maintenance_proposal")
     command = d.get("command")
-    if trusted is not None:
+    if proposal is not None:
+        if (command is not None or trusted is not None or "stdin_b64" in d
+                or type(proposal) is not dict
+                or set(proposal) != {"schema", "action", "current_commit", "target_commit"}
+                or type(proposal["schema"]) is not int or proposal["schema"] != 1
+                or proposal["action"] != "propose-update"
+                or not all(type(proposal[k]) is str and re.fullmatch(r"[0-9a-f]{40}", proposal[k])
+                           for k in ("current_commit", "target_commit"))
+                or proposal["current_commit"] == proposal["target_commit"]
+                or not isinstance(d.get("operation_id"), str)
+                or not ID_RE.fullmatch(d["operation_id"])):
+            raise CheckError("invalid advisory maintenance proposal")
+    elif trusted is not None:
         if isinstance(trusted, dict) and trusted.get("name") == "local-model":
             if (command is not None or set(trusted) != {"name", "action", "parameters"}
                     or trusted.get("action") not in ("status", "generate")
@@ -79,7 +92,7 @@ def check_request(path):
     scope = d.get("write_scope", "auto")
     if not isinstance(scope, str) or scope not in SCOPES:
         raise CheckError("invalid write_scope")
-    if trusted is not None and (scope != "auto" or d.get("stdin_b64") is not None):
+    if (trusted is not None or proposal is not None) and (scope != "auto" or d.get("stdin_b64") is not None):
         raise CheckError("trusted_operation requires auto scope and no stdin")
     opid = d.get("operation_id")
     if opid is not None and (not isinstance(opid, str) or not ID_RE.fullmatch(opid)):

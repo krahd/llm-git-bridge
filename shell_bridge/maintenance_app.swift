@@ -244,7 +244,9 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Keep in Applications", #selector(keepInApplications)),
             ("Local model policy", #selector(localModelPolicy)),
             ("Review maintenance pause", #selector(pauseMaintenance)),
-            ("Cancel hold / restore service", #selector(resumeMaintenance))
+            ("Cancel hold / restore service", #selector(resumeMaintenance)),
+            ("Review proposed update", #selector(reviewLatestProposal)),
+            ("Reconcile interrupted upgrade", #selector(reconcileUpgrade))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
@@ -256,7 +258,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             content.addSubview(button)
         }
 
-        let scroll = NSScrollView(frame: NSRect(x: 22, y: 22, width: 805, height: 330))
+        let scroll = NSScrollView(frame: NSRect(x: 22, y: 22, width: 805, height: 285))
         scroll.autoresizingMask = [.width, .height]
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
@@ -273,6 +275,12 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         let entry = verified.home.appendingPathComponent("Applications/Local Executor Maintenance.app")
         if ReleaseIdentity.canonical(entry.path) != verified.bundle.path {
             append("Prepare and migrate release includes updating the single persistent Applications entry.")
+        }
+        if CommandLine.arguments.count == 3,
+           CommandLine.arguments[1] == "--review-update-proposal",
+           ReleaseIdentity.hex(CommandLine.arguments[2], 40) {
+            let target = CommandLine.arguments[2]
+            DispatchQueue.main.async { self.reviewProposedUpdate(expectedCommit: target) }
         }
     }
 
@@ -310,13 +318,54 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         process(controller, ["census"])
     }
 
-    @objc private func stageRelease() {
+    @objc private func reconcileUpgrade() {
+        let args = ["--expected", release.commit]
+        process(stageScript, ["upgrade-reconcile-preview"] + args) { code, report in
+            guard code == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "upgrade_reconciliation",
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no independently provable upgrade reconciliation; preserve evidence.")
+                return
+            }
+            guard self.review("Reconcile this exact interrupted upgrade?", report) else { return }
+            self.process(self.stageScript, ["upgrade-reconcile-reviewed"] + args + ["--fingerprint", fingerprint])
+        }
+    }
+
+    @objc private func reviewLatestProposal() { reviewProposedUpdate(expectedCommit: nil) }
+
+    private func reviewProposedUpdate(expectedCommit: String?) {
+        var arguments = ["preview-update-proposal"]
+        if let expectedCommit { arguments += ["--expected", expectedCommit] }
+        process(stageScript, arguments) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(bytes),
+                  value["kind"] as? String == "verified_update_proposal",
+                  value["current_commit"] as? String == self.release.commit,
+                  value["service_changes"] as? Bool == false,
+                  let target = value["target_commit"] as? String,
+                  ReleaseIdentity.hex(target, 40),
+                  expectedCommit == nil || expectedCommit == target else {
+                self.append("HOLD: no currently eligible advisory update proposal.")
+                return
+            }
+            self.append("Verified advisory proposal; no production changes have been authorised.")
+            self.stageExactRelease(expectedCommit: target)
+        }
+    }
+
+    @objc private func stageRelease() { stageExactRelease(expectedCommit: nil) }
+
+    private func stageExactRelease(expectedCommit: String?) {
         process(stageScript, ["preview"]) { code, response in
             guard code == 0,
                   let data = response.data(using: .utf8),
                   let preview = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let commit = preview["source_commit"] as? String,
                   commit.count == 40,
+                  expectedCommit == nil || expectedCommit == commit,
                   let releaseDir = preview["release_dir"] as? String else {
                 self.append("HOLD: no verified source-stage preview.")
                 return
@@ -616,7 +665,36 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             append("HOLD: staged migration controller differs from exact release manifest.")
             return
         }
-        runWithFreshCensus(trustedController, trustedStage, commit: commit)
+        guard let plan = currentPlan, let bytes = release.planBytes() else {
+            append("HOLD: exact activation plan unavailable."); return
+        }
+        let digest = ReleaseIdentity.sha(bytes)
+        let args = ["--expected", commit, "--plan", plan.path, "--plan-sha256", digest]
+        process(trustedStage, ["activation-preview"] + args) { code, report in
+            guard code == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "maintenance_activation",
+                  value["commit"] as? String == commit,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64),
+                  let supported = value["drain_supported"] as? Bool else {
+                self.append("HOLD: no exact independently verified activation review.")
+                return
+            }
+            if !supported {
+                guard self.review("Review initial legacy cutover policy?", report) else { return }
+                self.runWithFreshCensus(trustedController, trustedStage, commit: commit)
+                return
+            }
+            guard self.review("Activate this exact qualified release?", report) else { return }
+            self.process(trustedStage, ["activation-reviewed"] + args + ["--fingerprint", fingerprint]) { status, response in
+                guard status == 0 else {
+                    self.append("HOLD: activation incomplete; preserve the intent and admission marker. Do not retry.")
+                    return
+                }
+                self.append("Independent activation controller completed. Verify installed owner and canary.")
+            }
+        }
     }
 
     @objc private func verify() {
