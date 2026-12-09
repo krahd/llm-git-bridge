@@ -77,3 +77,24 @@ model store remains explicit. The worker's actual Seatbelt profile is exercised
 with disposable loopback listeners: only the selected port is reachable, and
 home/agent-root reads and writes are refused. The test substitutes an ephemeral
 port to avoid colliding with the user's real Ollama. Production always uses 11434.
+
+## Service identity and durable uncertainty gate
+
+Native enrolment pins the canonical owner-installed Ollama binary and verifies
+one loopback-only listener, effective cloud-disabled policy, and stable process
+identity. Every admitted operation rechecks the exact binary and listener
+identity before and after the worker. A native profile lock serializes the
+last policy recheck and durable STARTED admission against revocation. The
+private operation flock serializes bridge model work and independent recovery.
+Generation creates an immutable exact attempt and a no-replace active pointer
+before contacting Ollama. Verified success is journalled before pointer removal.
+Uncertain completion retains the pointer across daemon restart and blocks new
+generation; status remains available. Native reconciliation requires exact
+terminal receipt evidence or proof the prior Ollama process is gone, the same
+pinned executable owns a new loopback listener, cloud is disabled and the new
+service reports no loaded models. It preserves all history and never replays
+inference. It does not stop or restart the user's independent model service.
+The service and model store remain owner trust boundaries, not an OS isolation
+claim. No arbitrary process, host, port, executable or control action is supplied
+by a mailbox request. Real listener/worker qualification and physical acceptance
+remain required.

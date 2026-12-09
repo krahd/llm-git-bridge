@@ -103,8 +103,19 @@ def mailbox_identity(cfg):
     return {key: cfg[key] for key in keys}
 
 
+def service_pin(value):
+    exact_keys(value, ("executable", "sha256"))
+    path = value["executable"]
+    require(type(path) is str and path.startswith("/") and "\x00" not in path
+            and len(path.encode("utf-8")) <= 4096 and ".." not in path.split("/"),
+            "invalid reviewed Ollama executable path")
+    model_digest(value["sha256"])
+    return dict(value)
+
+
 def profile_policy(record, cfg):
-    exact_keys(record, ("schema", "mailbox", "enabled", "service_policy", "policy", "previous_sha256"))
+    exact_keys(record, ("schema", "mailbox", "enabled", "service_policy", "policy",
+                        "service_pin", "previous_sha256"))
     require(type(record["schema"]) is int and record["schema"] == 1
             and record["mailbox"] == mailbox_identity(cfg)
             and type(record["enabled"]) is bool,
@@ -112,11 +123,12 @@ def profile_policy(record, cfg):
     if record["previous_sha256"] is not None:
         model_digest(record["previous_sha256"])
     if not record["enabled"]:
-        require(record["policy"] is None and record["service_policy"] == "disabled",
+        require(record["policy"] is None and record["service_pin"] is None and record["service_policy"] == "disabled",
                 "invalid disabled profile")
         return None
     require(record["service_policy"] == "owner-reviewed-local-only",
             "local-only service review missing")
+    service_pin(record["service_pin"])
     return ModelPolicy.parse(record["policy"])
 
 
@@ -189,6 +201,7 @@ def request_identity(raw, policy):
 # arbitrary method. The caller MUST also enforce an outer process deadline.
 _ROUTES = {"tags": ("GET", "/api/tags"), "version": ("GET", "/api/version"),
            "status": ("GET", "/api/status"), "show": ("POST", "/api/show"),
+           "ps": ("GET", "/api/ps"),
            "chat": ("POST", "/api/chat")}
 
 

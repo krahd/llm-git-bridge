@@ -24,6 +24,12 @@ class OwnerModelProfileTests(unittest.TestCase):
         self.cfg = {"allowed_root": str(self.root), "drive_root_folder_id": "root-id",
                     "bridge_instance_id": "owner-instance"}
         self.commit = "a"*40
+        self.service = {"pid": 100, "started": "fixture start",
+                        "pin": {"executable": "/Applications/Ollama.app/ollama", "sha256": "e"*64}}
+        import bridge
+        patcher = patch.object(bridge, "local_model_service_identity", return_value=self.service)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.inventory = {"models": [{"name": "qwen4:tag", "digest": "b"*64, "size": 123},
                                       {"name": "remote:cloud", "digest": "c"*64, "size": 1}]}
         patcher = patch.object(stage, "verify_local_model_release", return_value=(self.profile, self.commit))

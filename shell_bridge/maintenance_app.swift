@@ -414,8 +414,10 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         choice.informativeText = "Review exact installed local models and bounded inference policy, or disable future model requests. No model is downloaded or removed."
         choice.addButton(withTitle: "Review enrolment")
         choice.addButton(withTitle: "Review disable")
+        choice.addButton(withTitle: "Reconcile interrupted run")
         choice.addButton(withTitle: "Cancel")
         let selection = choice.runModal()
+        if selection == .alertThirdButtonReturn { reconcileLocalModel(); return }
         guard selection == .alertFirstButtonReturn || selection == .alertSecondButtonReturn else { return }
         let action = selection == .alertFirstButtonReturn ? "enable" : "disable"
         let args = ["--profile-action", action]
@@ -431,7 +433,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                 return
             }
             let explanation = action == "enable" ?
-                "Confirm that your local Ollama service cannot send inference to a cloud provider and that model tags will not be modified during inference. This authorises bounded requests for the exact models listed without repeated clicks. Prompts and results use the private bridge journal." :
+                "The exact local Ollama listener and disabled cloud policy were checked. Confirm the reviewed executable and that model tags will not be modified during inference. This authorises bounded requests for the listed models without repeated clicks. Prompts and results use the private bridge journal." :
                 "Disable future admissions. Existing admitted operations may finish; no model is removed."
             guard self.review("Apply exact local-model policy?", explanation + "\n\n" + report) else { return }
             self.process(self.stageScript, ["local-model-profile-apply"] + args + ["--fingerprint", fingerprint]) { code, response in
@@ -443,6 +445,32 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                     return
                 }
                 self.append("Local-model policy verified. The bridge will advertise only the current enrolled policy.")
+            }
+        }
+    }
+
+    private func reconcileLocalModel() {
+        process(stageScript, ["local-model-reconcile-preview"]) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(bytes),
+                  value["kind"] as? String == "local_model_reconciliation_review",
+                  value["release_commit"] as? String == self.release.commit,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no proven terminal completion or independently restarted idle Ollama service. Preserve the attempt.")
+                return
+            }
+            guard self.review("Release the exact model admission hold?", report) else { return }
+            self.process(self.stageScript, ["local-model-reconcile-apply", "--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let data = response.data(using: .utf8),
+                      let applied = ReleaseIdentity.json(data),
+                      applied["status"] as? String == "local_model_reconciled",
+                      applied["history_preserved"] as? Bool == true,
+                      applied["replayed"] as? Bool == false else {
+                    self.append("HOLD: incomplete reconciliation; inspect evidence before retry.")
+                    return
+                }
+                self.append("Model admission hold released. Original inference was not replayed.")
             }
         }
     }
