@@ -56,24 +56,35 @@ def _canonical(value):
 
 
 def _model_parameters(value):
-    if type(value) is not dict or type(value.get("schema")) is not int or value["schema"] != 1:
+    if type(value) is not dict or type(value.get("schema")) is not int or value["schema"] not in (1, 2):
         raise CheckError("invalid local-model schema")
     if value.get("action") == "status":
-        if set(value) != {"schema", "action"}:
+        if value["schema"] != 1 or set(value) != {"schema", "action"}:
             raise CheckError("invalid local-model status parameters")
         return
-    if (value.get("action") != "generate" or set(value) != {"schema", "action", "model",
-            "digest", "prompt", "context", "max_tokens", "thinking"}):
+    keys = {"schema", "action", "model", "digest", "context", "max_tokens", "thinking"}
+    extra = {"prompt"} if value["schema"] == 1 else {"messages", "response_format"}
+    if value.get("action") != "generate" or set(value) != keys | extra:
         raise CheckError("invalid local-model generation parameters")
-    name, prompt = value["model"], value["prompt"]
+    name = value["model"]
     if (type(name) is not str or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name)
             or name.lower().endswith(("-cloud", ":cloud")) or not _sha(value["digest"])):
         raise CheckError("invalid explicit local model tag or digest")
-    if type(prompt) is not str or not prompt.strip() or "\x00" in prompt:
+    if value["schema"] == 1:
+        texts = [value["prompt"]]
+    else:
+        messages = value["messages"]
+        if (type(messages) is not list or not 1 <= len(messages) <= 64
+                or any(type(x) is not dict or set(x) != {"role", "content"}
+                       or x["role"] not in ("system", "user", "assistant") for x in messages)
+                or messages[-1]["role"] != "user" or value["response_format"] not in (None, "json")):
+            raise CheckError("invalid model messages or response format")
+        texts = [x["content"] for x in messages]
+    if any(type(text) is not str or not text.strip() or "\x00" in text for text in texts):
         raise CheckError("invalid model prompt")
     try:
-        size = len(prompt.encode("utf-8"))
+        size = sum(len(text.encode("utf-8")) for text in texts)
     except UnicodeError as exc:
         raise CheckError("invalid model prompt encoding") from exc
     if size > 131072:
@@ -137,7 +148,7 @@ def _check_request_bytes(path, d, raw):
                     or type(trusted["parameters"]) is not dict
                     or trusted["parameters"].get("action") != trusted["action"]
                     or type(trusted["parameters"].get("schema")) is not int
-                    or trusted["parameters"]["schema"] != 1 or "stdin_b64" in d):
+                    or trusted["parameters"]["schema"] not in (1, 2) or "stdin_b64" in d):
                 raise CheckError("invalid typed local-model operation")
             _model_parameters(trusted["parameters"])
         elif command is not None or not isinstance(trusted, dict) or set(trusted) != {"name", "action"} or any(not isinstance(v, str) for v in trusted.values()):
@@ -265,6 +276,10 @@ def _check_model_result(d, params):
                 or type(result["metrics"].get("eval_count")) is not int
                 or not 0 <= result["metrics"]["eval_count"] <= params["max_tokens"]):
             raise CheckError("local-model result differs from requested model or bounds")
+        if params["schema"] == 2 and (type(result.get("request_schema")) is not int
+                or result["request_schema"] != 2 or "response_format" not in result
+                or result["response_format"] != params["response_format"]):
+            raise CheckError("local-model result differs from requested format")
     return {"model_receipt_verified": True, "model_request_sha256": identity}
 
 

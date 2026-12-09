@@ -853,9 +853,9 @@ def model_profile_preview(home, cfg_path, cfg, action):
         need(bridge.local_model_service_identity(cfg) == service,
              "local model service changed during enrolment review")
         policy = local_model.ModelPolicy.parse({
-            "schema": 1, "models": models, "max_context": 16384,
+            "schema": 2, "models": models, "max_context": 16384,
             "max_output_tokens": 2048, "max_prompt_bytes": 65536, "max_seconds": 240,
-            "allow_explicit_thinking": True, "preapproved": True,
+            "allow_explicit_thinking": True, "preapproved": True, "allow_chat_messages": True,
         }).as_dict()
     record = {"schema": 1, "mailbox": local_model.mailbox_identity(cfg),
               "enabled": action == "enable",

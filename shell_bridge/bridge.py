@@ -1064,7 +1064,22 @@ def _verified_model_stdout(result, exit_code):
 
 def local_model_worker_result(result, plan, request):
     from local_model import parse_worker_stream
-    return parse_worker_stream(_verified_model_stdout(result, 0), _model_stream_expected(plan, request))
+    payload = parse_worker_stream(_verified_model_stdout(result, 0), _model_stream_expected(plan, request))
+    params = request["trusted_operation"]["parameters"]
+    if params["action"] == "generate":
+        if (type(payload.get("context")) is not int or payload["context"] != params["context"]
+                or type(payload.get("max_tokens")) is not int or payload["max_tokens"] != params["max_tokens"]
+                or type(payload.get("thinking_setting")) is not type(params["thinking"])
+                or payload["thinking_setting"] != params["thinking"]
+                or type(payload.get("metrics")) is not dict
+                or type(payload["metrics"].get("eval_count")) is not int
+                or not 0 <= payload["metrics"]["eval_count"] <= params["max_tokens"]):
+            raise ValueError("local model result differs from request bounds")
+        if params["schema"] == 2 and (type(payload.get("request_schema")) is not int
+                or payload["request_schema"] != 2 or "response_format" not in payload
+                or payload["response_format"] != params["response_format"]):
+            raise ValueError("local model result differs from requested format")
+    return payload
 
 
 def local_model_preflight_result(result, plan, request):
@@ -3383,6 +3398,9 @@ def conversation_capabilities(cfg: dict) -> dict:
                 except (OSError, ValueError, TypeError, KeyError):
                     continue
                 entry["parameter_schema"] = 1
+                if policy.schema == 2 and policy.allow_chat_messages:
+                    entry["generation_parameter_schemas"] = [1, 2]
+                    entry["response_formats"] = ["text", "json"]
                 entry["service_checks"] = "verify_at_execution"
                 try:
                     directory = _model_gate_directory(cfg, create=False)

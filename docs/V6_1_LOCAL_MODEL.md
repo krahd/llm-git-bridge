@@ -36,7 +36,7 @@ the private mailbox/journal; do not submit secrets.
 
 ## Transport and limits of evidence
 
-The adapter uses fixed numeric loopback and three HTTP routes (tags/version/chat).
+The adapter uses fixed numeric loopback and a closed set of routes (tags, version, status, show, ps and chat).
 No redirects or proxies. It verifies the enrolled digest before and after
 inference, rejects remote markers, tool calls, incomplete output and changed
 model identity, and returns separate content/thinking and bounded metrics.
@@ -48,10 +48,9 @@ and tag stability must be established independently before enrolment, not
 inferred from the owner attestation or passing fixture tests. The worker lock
 bounds concurrently active bridge workers, not residual server work after a
 timeout; service cancellation/reconciliation remains an explicit release gate.
-This initial adapter is non-streaming: first-token latency, durable partial
-output and independently verified cancellation remain outstanding. Project
-evaluation profiles and the independent update proposal controller also remain
-separate v6.1 gates. No claim of actual Qwen4 inference or production deployment
+The adapter streams first-delta latency and durable partial output. Server-side
+cancellation certainty, project evaluation profiles and physical acceptance
+remain separate v6.1 gates. No claim of actual Qwen4 inference or production deployment
 is justified by source or hosted tests alone.
 
 ## Test and deployment boundary
@@ -128,3 +127,18 @@ the existing model admission gate. A verified worker refusal before the begin
 event is separately journalled as rejected (no inference submitted); only exact
 complete stream evidence, bound request/policy and unchanged service identity
 permit the gate to be released without a server restart.
+
+## Versioned multi-role generation
+
+Schema 1 remains unchanged, including its policy digest. Native enrolment now
+explicitly reviews a schema-2 model policy allowing text-only chat messages and
+an optional JSON response format; existing schema-1 profiles do not acquire that
+authority. Schema-2 generate replaces prompt with messages and response_format
+(null or "json"). At most 64 exact role/content objects, only system/user/assistant,
+last role user, aggregate UTF-8 content bounded by the same prompt budget. No
+images, tools, URLs, arbitrary options or JSON schema execution. Message ordering
+and role boundaries are preserved verbatim in the fixed Ollama request; receipts
+bind the exact request, model and requested format. JSON-mode output remains
+untrusted text, not a guarantee of parseability. This is a prerequisite for
+project-scoped evaluation, not authorization to execute arbitrary repository code
+with model network access.
