@@ -101,7 +101,7 @@ precondition(ApprovalWindowPlacement.origin(for: CGSize(width: 2200, height: 120
 '''
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
             path = Path(tmp) / "placement.swift"
-            path.write_text("import Foundation\nstruct ApprovalWindowPlacement {" + geometry + driver)
+            path.write_text("import Foundation\n#if canImport(CoreGraphics)\nimport CoreGraphics\n#endif\nstruct ApprovalWindowPlacement {" + geometry + driver)
             subprocess.run([shutil.which("swift"), str(path)], check=True, timeout=90)
 
     def test_build_metadata_has_validated_timestamp_and_commit(self):
