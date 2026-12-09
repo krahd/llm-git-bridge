@@ -1189,7 +1189,8 @@ def main(argv: list[str] | None = None) -> int:
                                             "prepare-preview", "prepare-reviewed",
                                             "local-model-profile-preview", "local-model-profile-apply",
                                             "local-model-reconcile-preview", "local-model-reconcile-apply",
-                                            "preview-update-proposal", "activation-preview", "activation-reviewed"])
+                                            "preview-update-proposal", "activation-preview", "activation-reviewed",
+                                            "upgrade-reconcile-preview", "upgrade-reconcile-reviewed"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
@@ -1203,6 +1204,15 @@ def main(argv: list[str] | None = None) -> int:
         "_LOCAL_EXECUTOR_NESTED_VALIDATION")), "mailbox or nested validation context refused")
     v6.verify_operator_context(v6.Host())
     home = Path.home().resolve()
+    if args.command in ("upgrade-reconcile-preview", "upgrade-reconcile-reviewed"):
+        import operator_quiescence as q
+        need(isinstance(args.expected, str) and HASH.fullmatch(args.expected), "exact target required")
+        if args.command == "upgrade-reconcile-reviewed":
+            need(bool(args.fingerprint), "exact native reconciliation review required")
+        else:
+            need(args.fingerprint is None, "unexpected preview fingerprint")
+        print(json.dumps(q.reconcile_upgrade(home, args.expected, v6.Host(), args.fingerprint), sort_keys=True))
+        return 0
     cfg_path, cfg = read_current_config(home)
     if args.command == "preview-update-proposal":
         print(json.dumps(preview_update_proposal(home, cfg_path, cfg, args.expected), sort_keys=True))

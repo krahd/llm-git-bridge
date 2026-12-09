@@ -245,7 +245,8 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Local model policy", #selector(localModelPolicy)),
             ("Review maintenance pause", #selector(pauseMaintenance)),
             ("Cancel hold / restore service", #selector(resumeMaintenance)),
-            ("Review proposed update", #selector(reviewLatestProposal))
+            ("Review proposed update", #selector(reviewLatestProposal)),
+            ("Reconcile interrupted upgrade", #selector(reconcileUpgrade))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
@@ -257,7 +258,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             content.addSubview(button)
         }
 
-        let scroll = NSScrollView(frame: NSRect(x: 22, y: 22, width: 805, height: 330))
+        let scroll = NSScrollView(frame: NSRect(x: 22, y: 22, width: 805, height: 285))
         scroll.autoresizingMask = [.width, .height]
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
@@ -315,6 +316,22 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
 
     @objc private func census() {
         process(controller, ["census"])
+    }
+
+    @objc private func reconcileUpgrade() {
+        let args = ["--expected", release.commit]
+        process(stageScript, ["upgrade-reconcile-preview"] + args) { code, report in
+            guard code == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "upgrade_reconciliation",
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no independently provable upgrade reconciliation; preserve evidence.")
+                return
+            }
+            guard self.review("Reconcile this exact interrupted upgrade?", report) else { return }
+            self.process(self.stageScript, ["upgrade-reconcile-reviewed"] + args + ["--fingerprint", fingerprint])
+        }
     }
 
     @objc private func reviewLatestProposal() { reviewProposedUpdate(expectedCommit: nil) }

@@ -848,6 +848,8 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
     if held_upgrade is not None:
         result.update(held_upgrade.finish(result))
     log.event("complete", **result)
+    if held_upgrade is not None:
+        held_upgrade.archive()
     return {"run_dir": str(run_dir), **result}
 
 

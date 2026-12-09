@@ -74,6 +74,8 @@ class UpgradeTests(unittest.TestCase):
         result = {"keeper_pid": 124, "release_commit": self.target.plan["release_commit"],
                   "manifest_sha256": self.new_release["manifest_sha256"]}
         self.assertTrue(self.hold.finish(result)["admission_reopened"])
+        self.assertTrue(self.hold.active.exists())
+        self.hold.archive()
         self.assertFalse(self.old.marker.exists())
         self.assertFalse(self.hold.active.exists())
         archive = self.hold.vault / ("completed-" + self.hold.intent["nonce"])
@@ -119,6 +121,25 @@ class UpgradeTests(unittest.TestCase):
         self.assertTrue((self.hold.active / "release-intent.json").exists())
         with self.assertRaises(v6.Hold):
             v6.require_no_quiescence(self.home)
+
+    def test_reconciliation_before_service_mutation_is_cancellation_only(self):
+        self.hold.begin()
+        with patch.object(v6, "require_reconciled_runs"):
+            report, ctl, run = q.upgrade_reconciliation_preview(self.hold)
+        self.assertEqual(report["step"], "cancel_before_mutation")
+        self.assertIs(ctl, self.old)
+        self.assertIsNone(run)
+        self.assertTrue(self.old.marker.exists())
+        self.host.launchctl.assert_not_called()
+
+    def test_reconciliation_refuses_uncertain_intermediate_service_mutation(self):
+        self.hold.begin()
+        with patch.object(q, "upgrade_run", return_value=(self.home / "run",
+                          [{"event": "service_mutation_intent"}], "f"*64)):
+            with self.assertRaises(v6.Hold):
+                q.upgrade_reconciliation_preview(self.hold)
+        self.assertTrue(self.old.marker.exists())
+        self.host.launchctl.assert_not_called()
 
     def test_config_delta_is_type_exact_and_rejects_unknown_or_identity_changes(self):
         new = dict(self.cfg, max_active_requests=2)

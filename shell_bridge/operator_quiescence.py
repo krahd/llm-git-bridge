@@ -474,16 +474,12 @@ class UpgradeHold:
         v6._fsync_dir(self.vault)
         create_private(self.old.marker, marker)
 
-    def validate_marker(self, *, verify_target=True):
+    def validate_intent(self, *, verify_target=True):
         need(self.intent is not None and self.raw is not None, "upgrade has no approved intent")
         stage._operator_owned_directory(self.home, self.active, self.old.root, private_leaf=True)
         need(private_read(self.active / "intent.json") == self.raw,
              "approved upgrade intent changed")
         need(not os.path.lexists(self.old.active), "unrelated quiescence operation exists")
-        marker = private_read(self.old.marker, 4096)
-        need(marker == marker_bytes(self.old.cfg, self.intent["nonce"]) and
-             v6.sha256(marker) == self.intent["marker_sha256"],
-             "approved upgrade admission marker changed")
         # The ordinary migration/rollback guard still rejects all markers;
         # this private path may recognize only its own exact marker.
         entries = list(self.old.marker.parent.iterdir())
@@ -495,6 +491,13 @@ class UpgradeHold:
             release = v6.verify_release(self.target.plan)
             need(release["manifest_sha256"] == self.target.release["manifest_sha256"] and
                  release["config"] == self.target.cfg, "qualified target changed during upgrade")
+
+    def validate_marker(self, *, verify_target=True):
+        self.validate_intent(verify_target=verify_target)
+        marker = private_read(self.old.marker, 4096)
+        need(marker == marker_bytes(self.old.cfg, self.intent["nonce"]) and
+             v6.sha256(marker) == self.intent["marker_sha256"],
+             "approved upgrade admission marker changed")
 
     def drain(self, seconds=900):
         def drained():
@@ -576,11 +579,199 @@ class UpgradeHold:
         need(not os.path.lexists(self.target.marker), "upgrade marker reappeared")
         create_private(self.active / "released.json",
                        canonical({"keeper_pid": pid, "intent_sha256": v6.sha256(self.raw)}))
+        return {"upgrade_nonce": self.intent["nonce"], "admission_reopened": True}
+
+    def archive(self):
+        self.validate_intent()
+        need(not os.path.lexists(self.old.marker) and (self.active / "released.json").is_file(),
+             "cannot archive before verified admission release")
         archived = self.vault / ("completed-" + self.intent["nonce"])
         need(not os.path.lexists(archived), "upgrade archive already exists")
         self.active.rename(archived)
         v6._fsync_dir(self.vault)
-        return {"upgrade_nonce": self.intent["nonce"], "admission_reopened": True}
+
+
+
+def load_upgrade_hold(home, expected, host):
+    """Reconstruct only the exact durable native intent; never adopt a marker."""
+    active = upgrade_vault(home) / "active"
+    v6._private_recovery_dir(home, active)
+    raw = private_read(active / "intent.json")
+    intent = v6._decode_recovery(raw)
+    need(set(intent) == {"schema", "kind", "nonce", "marker_sha256", "initial_pid", "review"} and
+         type(intent["schema"]) is int and intent["schema"] == 1 and
+         intent["kind"] == "operator_upgrade" and isinstance(intent["nonce"], str) and
+         HEX.fullmatch(intent["nonce"]) and type(intent["initial_pid"]) is int and intent["initial_pid"] > 0 and
+         isinstance(intent["review"], dict), "invalid active upgrade intent")
+    review = intent["review"]
+    fingerprint = review.get("fingerprint")
+    need(review.get("kind") == "maintenance_activation" and review.get("commit") == expected and
+         review.get("keeper_pid") == intent["initial_pid"] and review.get("drain_supported") is True and
+         isinstance(fingerprint, str) and HEX.fullmatch(fingerprint) and
+         v6.sha256(canonical({k: val for k, val in review.items() if k != "fingerprint"})) == fingerprint,
+         "active upgrade review identity mismatch")
+    commits = (review.get("source_commit"), review.get("commit"))
+    need(all(isinstance(c, str) and stage.HASH.fullmatch(c) for c in commits) and
+         commits[0] != commits[1], "invalid reviewed upgrade commits")
+    controllers = []
+    for prefix, commit in zip(("source", "target"), commits):
+        path = home / ".config/local-executor-bridge-releases" / commit / "config.json"
+        need(stage._config_path_is_private(home, path), "reviewed upgrade config is not private")
+        cfg = v6._decode_recovery(private_read(path))
+        plan = stage.plan_for(home, cfg, commit)
+        release = v6.verify_release(plan)
+        need(release["config_path"] == path and release["config"] == cfg and
+             release["manifest_sha256"] == review[prefix + "_manifest_sha256"] and
+             v6.sha256(private_read(path)) == review[prefix + "_config_sha256"] and
+             v6.sha256(release["plist_raw"]) == review[prefix + "_registration_sha256"],
+             "reviewed release or configuration changed during recovery")
+        controllers.append(Controller(home, plan, cfg, release, host))
+    old, target = controllers
+    need(stage.activation_config_delta(old.cfg, target.cfg) == review["config_delta"] and
+         v6.sha256(marker_bytes(old.cfg, intent["nonce"])) == intent["marker_sha256"],
+         "upgrade policy or marker identity changed")
+    hold = UpgradeHold(old, target, review)
+    hold.intent, hold.raw = intent, raw
+    hold.validate_intent()
+    if os.path.lexists(hold.old.marker):
+        hold.validate_marker()
+    return hold
+
+
+def upgrade_run(hold):
+    path = hold.active / "migration.json"
+    if not os.path.lexists(path):
+        return None, [], None
+    value = v6._decode_recovery(private_read(path))
+    need(set(value) == {"run_dir", "intent_sha256"} and
+         value["intent_sha256"] == v6.sha256(hold.raw), "upgrade run binding changed")
+    run = Path(value["run_dir"])
+    need(run.parent == v6.recovery_vault(hold.home) and re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", run.name),
+         "upgrade run is outside the managed recovery vault")
+    v6._private_recovery_dir(hold.home, run)
+    need(v6._decode_recovery(v6._recovery_bytes(run / "plan.json")) == hold.target.plan,
+         "upgrade run plan changed")
+    raw = v6._recovery_bytes(run / "events.jsonl")
+    events = v6._action_lines(raw)
+    need(events and events[0].get("event") == "begin" and
+         events[0].get("run_dir") == str(run) and
+         events[0].get("release_commit") == hold.target.plan["release_commit"],
+         "upgrade run evidence differs from the reviewed target")
+    return run, events, v6.sha256(raw)
+
+
+def upgrade_release_record(hold, ctl, pid):
+    return {"keeper_pid": pid, "target": ctl.plan["release_commit"],
+            "manifest_sha256": ctl.release["manifest_sha256"],
+            "intent_sha256": v6.sha256(hold.raw)}
+
+
+def upgrade_reconciliation_preview(hold):
+    """Only prove cancellation before mutation or completion of an exact owner.
+
+    No automatic service replay or rollback. An intermediate stopped owner,
+    changed artifacts, or an uncertain filesystem transition remains held.
+    """
+    hold.validate_intent()
+    present = os.path.lexists(hold.old.marker)
+    if present:
+        hold.validate_marker()
+    run, events, events_digest = upgrade_run(hold)
+    names = [e.get("event") for e in events]
+    release_file = hold.active / "release-intent.json"
+    prior_release = (v6._decode_recovery(private_read(release_file))
+                     if os.path.lexists(release_file) else None)
+    if "service_mutation_intent" not in names:
+        v6.require_reconciled_runs(hold.home)
+        ctl = hold.old
+        ctl.validate_paths()
+        pid, admission = ctl.owner(hold.intent, present)
+        need(pid == hold.intent["initial_pid"], "original owner changed before recovery")
+        step = "cancel_before_mutation"
+    else:
+        need(run is not None and "point_of_no_automatic_return" in names and
+             "rollback_prepared" in names and not any(n in names for n in
+                 ("rollback_begin", "rollback_step", "rollback_filesystem_restored")) and
+             not os.path.lexists(run / "rollback-started.json"),
+             "upgrade stopped at an uncertain pre-bootstrap boundary; preserve hold for sealed recovery")
+        # Verify the original preservation seal even after bootstrap; the log
+        # may grow but its sealed evidence must never have changed.
+        seal = v6._decode_recovery(v6._recovery_bytes(run / "rollback-prepared.json"))
+        evidence = {name: v6.sha256(v6._recovery_bytes(run / name)) for name in v6.RECOVERY_FILES}
+        need(seal == {"schema": 1, "run_id": run.name,
+                      "manifest_sha256": hold.target.release["manifest_sha256"],
+                      "evidence": evidence}, "upgrade preservation seal changed")
+        ctl = hold.target
+        ctl.validate_paths()
+        pid, admission = ctl.owner(hold.intent, present)
+        need(pid != hold.intent["initial_pid"], "target owner was not independently established")
+        if present:
+            need(admission == "drained", "target has not acknowledged the inherited hold")
+            report, _ = ctl.strict_census()
+            ctl.clean_work(report)
+        else:
+            need(prior_release is not None, "missing marker without reviewed release intent")
+        step = "finish_verified_target"
+    if prior_release is not None:
+        need(prior_release == upgrade_release_record(hold, ctl, pid),
+             "prior admission release intent differs from verified owner")
+    released_path = hold.active / "released.json"
+    if os.path.lexists(released_path):
+        need(not present and prior_release is not None and
+             v6._decode_recovery(private_read(released_path)) ==
+             {"keeper_pid": pid, "intent_sha256": v6.sha256(hold.raw)},
+             "prior release evidence is inconsistent")
+    result = {"kind": "upgrade_reconciliation", "step": step, "keeper_pid": pid,
+              "commit": ctl.plan["release_commit"], "manifest_sha256": ctl.release["manifest_sha256"],
+              "intent_sha256": v6.sha256(hold.raw), "marker_present": present,
+              "migration_run": str(run) if run else None, "events_sha256": events_digest,
+              "effect": "Verify the exact existing owner, release only this admission hold, preserve every journal; no service replay."}
+    result["fingerprint"] = v6.sha256(canonical(result))
+    return result, ctl, run
+
+
+def reconcile_upgrade(home, expected, host, fingerprint=None):
+    with v6.operator_mutation_guard(home):
+        hold = load_upgrade_hold(home, expected, host)
+        native_parent(hold.target)
+        review, ctl, run = upgrade_reconciliation_preview(hold)
+        if fingerprint is None:
+            return review
+        need(review["fingerprint"] == fingerprint, "exact upgrade reconciliation review changed")
+        pid = review["keeper_pid"]
+        record = upgrade_release_record(hold, ctl, pid)
+        path = hold.active / "release-intent.json"
+        if not os.path.lexists(path):
+            create_private(path, canonical(record))
+        else:
+            need(private_read(path) == canonical(record), "release intent changed before reconciliation")
+        if review["marker_present"]:
+            hold.validate_marker()
+            need(ctl.owner(hold.intent, True)[0] == pid, "reviewed owner changed")
+            ctl.remove_marker(hold.intent)
+        def opened():
+            try:
+                return ctl.owner(hold.intent, False) == (pid, "open")
+            except (OSError, ValueError, KeyError, v6.Hold):
+                return False
+        v6.wait_until(host, opened, v6.HEALTH_WAIT_SECONDS, "verified owner with open admission")
+        need(not os.path.lexists(hold.old.marker), "admission marker reappeared")
+        released = hold.active / "released.json"
+        payload = canonical({"keeper_pid": pid, "intent_sha256": v6.sha256(hold.raw)})
+        if not os.path.lexists(released):
+            create_private(released, payload)
+        else:
+            need(private_read(released) == payload, "release receipt changed")
+        if review["step"] == "finish_verified_target" and run is not None:
+            events = v6._action_lines(v6._recovery_bytes(run / "events.jsonl"))
+            if events[-1].get("event") != "complete":
+                log = v6.RunLog(run)
+                log.event("independent_upgrade_reconciliation", fingerprint=fingerprint, keeper_pid=pid)
+                log.event("complete", keeper_pid=pid, release_commit=ctl.plan["release_commit"],
+                          manifest_sha256=ctl.release["manifest_sha256"], admission_reopened=True)
+        hold.archive()
+        return {"status": "upgrade_reconciled", "step": review["step"],
+                "keeper_pid": pid, "admission_reopened": True}
 
 
 def installed_controller(home, commit, plan_path, plan_digest, host):
