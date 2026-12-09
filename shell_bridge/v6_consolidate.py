@@ -413,6 +413,7 @@ def verify_release(plan: dict) -> dict:
         "conversation_workflows_sha256": "conversation_workflows.py",
         "v6_consolidate_sha256": "v6_consolidate.py",
         "operator_stage_sha256": "operator_stage.py",
+        "operator_quiescence_sha256": "operator_quiescence.py",
         "maintenance_app_info_sha256": "Local Executor Maintenance.app/Contents/Info.plist",
         "maintenance_app_executable_sha256":
             "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance",
@@ -654,8 +655,27 @@ def require_reconciled_runs(home: Path) -> None:
                        record["run"] + " (" + record["reason"] + ")")
 
 
+def require_no_quiescence(home: Path) -> None:
+    """Do not invalidate a paused keeper's independent restoration evidence."""
+    active = home / "Library/Application Support/llm-git-bridge/operator-quiescence/active"
+    if os.path.lexists(active):
+        raise Hold("independent quiescence operation is active; restore it before migration or rollback")
+    locks = home / ".local/state/local-executor-bridge-locks"
+    if not os.path.lexists(locks):
+        return
+    if locks.is_symlink() or not locks.is_dir():
+        raise Hold("mailbox lock directory cannot be verified")
+    with os.scandir(locks) as entries:
+        for count, entry in enumerate(entries):
+            if count >= 4096:
+                raise Hold("mailbox lock inventory exceeds safe bound")
+            if entry.name.startswith("maintenance-") and entry.name.endswith(".json"):
+                raise Hold("admission hold exists; reconcile independently before migration or rollback")
+
+
 def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
                     qualified_identity: dict | None = None) -> dict:
+    require_no_quiescence(home)
     keeper = plan["keeper_label"]
     if not LABEL_RE.fullmatch(keeper):
         raise Hold("keeper label is not a bridge label")
@@ -1271,6 +1291,7 @@ def rollback(run_dir: Path, home: Path, host: Host, fingerprint: str | None = No
 
 
 def _rollback_locked(run_dir: Path, home: Path, host: Host, fingerprint: str | None) -> None:
+    require_no_quiescence(home)
     review, actions = recovery_snapshot(run_dir, home, host)
     if fingerprint != review["fingerprint"]:
         raise Hold("recovery review fingerprint is missing or stale")
