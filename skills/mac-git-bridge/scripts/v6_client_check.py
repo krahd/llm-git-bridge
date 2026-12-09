@@ -347,7 +347,7 @@ def check_result(path, request_path):
         if (any(d.get(key) != evaluation[key] for key in ("project_id", "job_id", "profile_sha256"))
                 or type(d.get("receipt_count")) is not int or not 0 <= d["receipt_count"] <= 128
                 or d.get("disposition") not in ("ready", "awaiting_exact_receipt", "verified",
-                    "blocked_indeterminate", "blocked_terminal_failure", "complete", "failed")):
+                    "awaiting_admitted_receipt", "blocked_indeterminate", "blocked_terminal_failure", "complete", "failed")):
             raise CheckError("project evaluation receipt identity mismatch")
         if d["disposition"] == "awaiting_exact_receipt":
             try:

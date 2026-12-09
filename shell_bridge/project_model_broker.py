@@ -149,7 +149,7 @@ def job_directory(cfg, value, home, agent_root, *, create=False):
                              home, agent_root, create=create)
 
 
-def ledger(folder, policy, model):
+def ledger(folder, policy, model, cfg, value):
     max_calls = policy.as_dict()["max_calls"]
     receipts = []
     for number in range(1, max_calls + 1):
@@ -169,8 +169,9 @@ def ledger(folder, policy, model):
         require(len(entries) <= 2 * max_calls + 3, "unexpected job journal size")
     require(entries <= permitted, "unexpected or noncontiguous project journal")
     for number in range(1, len(receipts) + 1):
-        require(os.path.lexists(folder / f"pending-{number:03d}.json"),
-                "receipt has no durable pending request")
+        expected = pending_request(cfg, value, policy, {"call": number, "request": receipts[number-1]["request"]})
+        require(read_exact(folder / f"pending-{number:03d}.json", MAX_ENVELOPE, private=True) ==
+                canonical(expected), "receipt differs from durable pending request")
     return receipts
 
 
@@ -207,13 +208,17 @@ def verified_receipt(bridge, cfg, raw, request, record, policy, model, call):
     home = Path.home().resolve()
     folder = Path(cfg["state_dir"]).resolve() / "requests" / request["id"]
     if not os.path.lexists(folder / "finished.json"):
-        return None, "awaiting_exact_receipt"
-    require(not os.path.lexists(folder / "active.json"), "model request is still active")
+        return None, ("awaiting_admitted_receipt" if os.path.lexists(folder / "request.json")
+                      or os.path.lexists(folder / "started.json") else "awaiting_exact_receipt")
+    if os.path.lexists(folder / "active.json"):
+        return None, "awaiting_admitted_receipt"
     require(bridge._private_release_bytes(folder / "request.json", home, MAX_ENVELOPE + 1) == raw,
             "model request journal differs from project intent")
     finished = decode(bridge._private_release_bytes(folder / "finished.json", home))
-    result = decode(bridge._private_release_bytes(folder / "result.json", home, MAX_RESULT + 1), MAX_RESULT)
-    require(finished == {"status": result.get("status"), "request_sha256": sha(raw)} and
+    result_raw = bridge._private_release_bytes(folder / "result.json", home, MAX_RESULT + 1)
+    result = decode(result_raw, MAX_RESULT)
+    require(type(result.get("protocol")) is int and result["protocol"] == 1 and
+            result.get("kind") == "result" and finished == {"status": result.get("status"), "request_sha256": sha(raw)} and
             result.get("id") == request["id"] and result.get("request_sha256") == sha(raw),
             "model terminal marker differs from exact request")
     if finished["status"] != "completed" or result.get("exit_code") != 0:
@@ -236,6 +241,34 @@ def verified_receipt(bridge, cfg, raw, request, record, policy, model, call):
             "durable worker stream differs from result")
     payload = bridge.local_model_worker_result(result, plan, request)
     require(payload == result.get("local_model_result"), "worker payload differs from published receipt")
+    directory = bridge._model_gate_directory(cfg, create=False)
+    rid = request["id"]
+    active, _ = bridge.local_model_active(directory, cfg)
+    if active is not None and active["request_id"] == rid:
+        return None, "awaiting_admitted_receipt"
+    intent_raw = bridge._private_release_bytes(directory / ("intent-" + rid + ".json"), home)
+    intent = decode(intent_raw)
+    require(intent.get("request_id") == rid and intent.get("operation_id") == request["operation_id"] and
+            intent.get("request_sha256") == sha(raw) and intent.get("mailbox") == mailbox_identity(cfg) and
+            intent.get("profile_sha256") == record["model_profile_sha256"] and
+            intent.get("model_request_sha256") == payload["request_sha256"] and
+            intent.get("model_policy_sha256") == model.identity,
+            "model attempt does not bind the exact project receipt")
+    completed = directory / ("completed-" + rid + ".json")
+    reconciled = directory / ("reconciled-" + rid + ".json")
+    if os.path.lexists(completed):
+        evidence = decode(bridge._private_release_bytes(completed, home))
+        require(evidence == {"schema": 1, "kind": "local_model_attempt_completed",
+                            "intent_sha256": sha(intent_raw), "result_sha256": sha(result_raw)},
+                "model completion evidence changed")
+    elif os.path.lexists(reconciled):
+        evidence = decode(bridge._private_release_bytes(reconciled, home))
+        require(evidence.get("kind") == "local_model_reconciliation_review" and
+                evidence.get("request_id") == rid and evidence.get("intent_sha256") == sha(intent_raw) and
+                evidence.get("result_sha256") == sha(result_raw) and evidence.get("terminal_result_verified") is True,
+                "independent reconciliation does not prove this terminal result")
+    else:
+        return None, "awaiting_admitted_receipt"
     return make_receipt(policy, model, call,
                         request["trusted_operation"]["parameters"], payload), "verified"
 
@@ -249,11 +282,27 @@ def driver_argv(bridge, home, agent_root, bundle, record):
     # project code to bundle reads, no subprocesses/addons/workers; Seatbelt
     # independently denies every network and filesystem write.
     parts = ["(version 1)", "(allow default)", "(deny network*)",
-             "(deny file-write*)", '(allow file-write* (literal "/dev/null"))',
+             "(deny file-read-data)", "(deny file-write*)", '(allow file-write* (literal "/dev/null"))',
              "(deny process-fork)",
              f'(deny file-read* (subpath "{esc(str(home))}"))',
              f'(deny file-read* (subpath "{esc(str(agent_root))}"))',
              f'(allow file-read* (subpath "{esc(str(bundle))}"))']
+    # Allow read data only for the sealed bundle, the reviewed runtime and
+    # ordinary OS/runtime libraries. The Node permission model further
+    # limits JavaScript filesystem access to the sealed bundle.
+    roots = [Path("/System"), Path("/usr/lib"), Path("/usr/share"),
+             Path("/private/var/db/dyld"), Path("/private/var/db/timezone"), runtime.parent.parent]
+    if runtime.is_relative_to(Path("/opt/homebrew/Cellar")):
+        roots.append(Path("/opt/homebrew/Cellar"))
+    if runtime.is_relative_to(Path("/usr/local/Cellar")):
+        roots.append(Path("/usr/local/Cellar"))
+    for root in roots:
+        parts.append(f'(allow file-read-data (subpath "{esc(str(root))}"))')
+    for node in ("/dev/null", "/dev/urandom", "/dev/random", "/private/etc/localtime", "/usr/bin/env"):
+        parts.append(f'(allow file-read-data (literal "{node}"))')
+    parts.extend(["(deny process-exec)",
+                  '(allow process-exec (literal "/usr/bin/env"))',
+                  f'(allow process-exec (literal "{esc(str(runtime))}"))'])
     for parent in bundle.parents:
         parts.append(f'(allow file-read-metadata (literal "{esc(str(parent))}"))')
         if parent == home.parent:
@@ -297,7 +346,7 @@ def advance(bridge, cfg, value, expected_plan, timeout, on_spawn, *, runner=run_
                 bridge.atomic_create(job, identity)
             require(read_exact(job, MAX_SPEC, private=True) == identity,
                     "job ID already belongs to another review")
-            receipts = ledger(folder, policy, model)
+            receipts = ledger(folder, policy, model, cfg, value)
             require(value["expected_receipts"] == len(receipts) or value["action"] == "status",
                     "receipt count changed; inspect status")
             summary = {"exit_code": 0, "project_id": value["project_id"], "job_id": value["job_id"],
@@ -321,7 +370,8 @@ def advance(bridge, cfg, value, expected_plan, timeout, on_spawn, *, runner=run_
                     return {**summary, "receipt_count": len(receipts),
                             "disposition": disposition,
                             "pending_request_id": request["id"], "pending_request_sha256": sha(raw),
-                            **({"pending_request_b64": base64.b64encode(raw).decode("ascii")}
+                            **({"pending_request_b64": base64.b64encode(raw).decode("ascii"),
+                                "submission_advice": "Reconcile exact mailbox identity before submitting; never replay an ambiguous upload."}
                                if disposition == "awaiting_exact_receipt" else {})}
                 updated = [*receipts, receipt]
                 validate_ledger(policy, model, updated)
@@ -342,7 +392,8 @@ def advance(bridge, cfg, value, expected_plan, timeout, on_spawn, *, runner=run_
             bridge.atomic_create(pending, raw)
             return {**summary, "receipt_count": len(receipts), "disposition": "awaiting_exact_receipt",
                     "pending_request_id": decode(raw)["id"], "pending_request_sha256": sha(raw),
-                    "pending_request_b64": base64.b64encode(raw).decode("ascii")}
+                    "pending_request_b64": base64.b64encode(raw).decode("ascii"),
+                    "submission_advice": "Submit these exact bytes only after confirming no prior upload or journal."}
 
 
 @contextmanager
@@ -358,7 +409,7 @@ def admit_inference(bridge, cfg, binding, raw):
         with bridge._open_model_lock(folder / "gate.lock"):
             require(read_exact(folder / "job.json", MAX_SPEC, private=True) ==
                     canonical(job_identity(cfg, binding, policy, model, record)), "project job changed")
-            receipts = ledger(folder, policy, model)
+            receipts = ledger(folder, policy, model, cfg, binding)
             require(binding["call"] == len(receipts) + 1 and
                     not os.path.lexists(folder / "report.json"), "project call no longer pending")
             expected = read_exact(folder / f"pending-{binding['call']:03d}.json",
