@@ -8,6 +8,7 @@ and bootstrap. An uncertain launchctl action is never repeated automatically.
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import contextmanager
 import ctypes
 import datetime as dt
@@ -610,6 +611,142 @@ class UpgradeHold:
 
 
 
+
+def canary_request(hold):
+    ctl = hold.target
+    manifest = ctl.release["manifest"]
+    descriptor = ctl.cfg.get("trusted_operations", {}).get("conversation-workflows")
+    helper = Path(ctl.plan["release_dir"]) / "conversation_workflows.py"
+    need(ctl.cfg.get("preapproved_conversation_inspection") is True and
+         isinstance(descriptor, dict) and descriptor.get("executable") == str(helper) and
+         descriptor.get("executable_sha256") == manifest.get("conversation_workflows_sha256") and
+         isinstance(descriptor.get("permitted_actions"), list) and
+         "bridge-health" in descriptor["permitted_actions"] and
+         descriptor.get("permitted_roots") == [ctl.cfg["allowed_root"]] and
+         isinstance(manifest.get("conversation_workflows_sha256"), str) and
+         HEX.fullmatch(manifest["conversation_workflows_sha256"]),
+         "target lacks an exact preapproved health canary")
+    rid = "upgrade-canary-" + hold.intent["nonce"]
+    return {"protocol": 1, "id": rid, "operation_id": rid,
+            "cwd": ctl.cfg["allowed_root"], "timeout_seconds": 30, "write_scope": "auto",
+            "trusted_operation": {"name": "conversation-workflows", "action": "bridge-health"},
+            "explanation": "Verify the exact new bridge release through its pinned mailbox after the reviewed upgrade."}
+
+
+def verify_canary_receipt(hold, request, raw_request, raw_result):
+    ctl = hold.target
+    rid = request["id"]
+    folder = ctl.state / "requests" / rid
+    stage._operator_owned_directory(hold.home, folder, ctl.root)
+    request_sha = v6.sha256(raw_request)
+    need(private_read(folder / "request.json") == raw_request,
+         "canary journal request differs from approved bytes")
+    started = v6._decode_recovery(private_read(folder / "started.json"))
+    finished = v6._decode_recovery(private_read(folder / "finished.json"))
+    result = v6._decode_recovery(raw_result)
+    need(started.get("request_sha256") == request_sha and
+         finished == {"status": "completed", "request_sha256": request_sha} and
+         not os.path.lexists(folder / "active.json") and
+         type(result.get("protocol")) is int and result["protocol"] == 1 and
+         result.get("kind") == "result" and result.get("id") == rid and
+         result.get("request_sha256") == request_sha and result.get("status") == "completed" and
+         type(result.get("exit_code")) is int and result["exit_code"] == 0 and
+         all(result.get(k) is False for k in
+             ("timed_out", "aborted_by_daemon_shutdown", "streams_incomplete", "output_limited")),
+         "canary terminal receipt is not exact and complete")
+    plan = result.get("write_scope")
+    need(isinstance(plan, dict) and plan.get("effective") == "trusted_operation" and
+         plan.get("trusted_operation_name") == "conversation-workflows" and
+         plan.get("trusted_operation_action") == "bridge-health" and
+         plan.get("trusted_operation_release_bound") is True and
+         plan.get("trusted_operation_sha256") ==
+             ctl.release["manifest"]["conversation_workflows_sha256"],
+         "canary did not execute the exact release-bound health operation")
+    try:
+        stdout = base64.b64decode(result["stdout_b64"], validate=True)
+    except (KeyError, ValueError, TypeError) as exc:
+        raise v6.Hold("invalid canary stdout encoding") from exc
+    need(len(stdout) == result.get("stdout_bytes") and v6.sha256(stdout) == result.get("stdout_sha256"),
+         "canary stdout identity mismatch")
+    health = v6._decode_recovery(stdout)
+    owner = health.get("owner_census")
+    need(health.get("bridge_version") == "6" and
+         health.get("build_source_commit") == ctl.plan["release_commit"] and
+         health.get("build_code_integrity") == "matches_manifest" and
+         isinstance(owner, dict) and owner.get("status") == "observed" and
+         owner.get("single_expected_owner_observed") is True,
+         "canary did not observe the exact new keeper")
+    return {"schema": 1, "kind": "verified_upgrade_canary", "request_id": rid,
+            "request_sha256": request_sha, "result_sha256": v6.sha256(raw_result),
+            "intent_sha256": v6.sha256(hold.raw),
+            "commit": ctl.plan["release_commit"], "manifest_sha256": ctl.release["manifest_sha256"]}
+
+
+def verify_upgrade_canary(hold, pid):
+    """Submit at most once; recover only from the exact observed receipt.
+
+    Called after verified admission opening, as part of the approved upgrade.
+    A failed or uncertain canary does not stop the now-running keeper, but
+    leaves the durable upgrade intent active and blocks further maintenance.
+    """
+    hold.validate_intent()
+    ctl = hold.target
+    need(not os.path.lexists(ctl.marker) and ctl.owner(hold.intent, False) == (pid, "open"),
+         "canary requires the exact open target owner")
+    request = canary_request(hold)
+    raw = canonical(request)
+    name = request["id"] + ".json"
+    remote = ctl.cfg["remote"]
+    requests = ctl.cfg["requests_folder_id"]
+    results = ctl.cfg["results_folder_id"]
+    host = ctl.host
+    source = hold.active / "canary-request.json"
+    folder = ctl.state / "requests" / request["id"]
+    if not os.path.lexists(source):
+        need(not os.path.lexists(folder) and
+             host.canary_matches(remote, requests, name) == 0 and
+             host.canary_matches(remote, results, name) == 0,
+             "canary request identity already exists")
+        create_private(source, raw)
+        # Any exception here is ambiguous; a later reviewed reconciliation
+        # may only observe the receipt, never resubmit the request.
+        host.canary_submit(remote, requests, name, source)
+    else:
+        need(private_read(source) == raw, "canary request identity changed")
+    def finished():
+        need(host.launchctl_list().get(KEEPER) == pid,
+             "keeper changed during canary")
+        return (os.path.lexists(folder / "finished.json") and
+                os.path.lexists(folder / "result.json") and not os.path.lexists(folder / "active.json"))
+    v6.wait_until(host, finished, 120, "exact canary terminal journal")
+    result_raw = private_read(folder / "result.json", (1 << 20) + 1)
+    receipt = verify_canary_receipt(hold, request, raw, result_raw)
+    # Local FINISHED precedes remote publication. Check only this exact name,
+    # with a bounded polling interval and no request replay.
+    deadline = host.now() + 90
+    while True:
+        need(host.launchctl_list().get(KEEPER) == pid, "keeper changed during canary publication")
+        if (host.canary_matches(remote, results, name) == 1 and
+                host.canary_matches(remote, requests, name) == 0):
+            break
+        need(host.now() < deadline, "canary result not yet published; preserve exact request")
+        host.sleep(5)
+    need(host.canary_read(remote, results, name) == result_raw and
+         host.canary_matches(remote, results, name) == 1 and
+         host.canary_matches(remote, requests, name) == 0,
+         "canary remote and local result bytes differ")
+    hold.validate_intent()
+    need(ctl.owner(hold.intent, False) == (pid, "open"), "keeper changed after canary")
+    receipt["keeper_pid"] = pid
+    path = hold.active / "canary-verified.json"
+    if os.path.lexists(path):
+        need(private_read(path) == canonical(receipt), "canary verification receipt changed")
+    else:
+        create_private(path, canonical(receipt))
+    return {"mailbox_canary_verified": True, "canary_request_id": request["id"],
+            "canary_result_sha256": receipt["result_sha256"]}
+
+
 def load_upgrade_hold(home, expected, host):
     """Reconstruct only the exact durable native intent; never adopt a marker."""
     active = upgrade_vault(home) / "active"
@@ -881,16 +1018,18 @@ def reconcile_upgrade(home, expected, host, fingerprint=None):
             create_private(released, payload)
         else:
             need(private_read(released) == payload, "release receipt changed")
+        canary = {}
         if review["step"] == "finish_verified_target" and run is not None:
+            canary = verify_upgrade_canary(hold, pid)
             events = v6._action_lines(v6._recovery_bytes(run / "events.jsonl"))
             if events[-1].get("event") != "complete":
                 log = v6.RunLog(run)
                 log.event("independent_upgrade_reconciliation", fingerprint=fingerprint, keeper_pid=pid)
                 log.event("complete", keeper_pid=pid, release_commit=ctl.plan["release_commit"],
-                          manifest_sha256=ctl.release["manifest_sha256"], admission_reopened=True)
+                          manifest_sha256=ctl.release["manifest_sha256"], admission_reopened=True, **canary)
         hold.archive()
         return {"status": "upgrade_reconciled", "step": review["step"],
-                "keeper_pid": pid, "admission_reopened": True}
+                "keeper_pid": pid, "admission_reopened": True, **canary}
 
 
 def installed_controller(home, commit, plan_path, plan_digest, host):

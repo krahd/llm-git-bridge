@@ -1,5 +1,6 @@
 """Adversarial tests of the native exact-release upgrade admission hold."""
 import json
+import base64
 from pathlib import Path
 import tempfile
 import unittest
@@ -173,6 +174,72 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(step, "verify_restored_source")
         self.assertIsNone(evidence)
         self.host.launchctl.assert_not_called()
+
+
+    def prepare_canary_fixture(self):
+        self.hold.begin()
+        self.old.marker.unlink()
+        self.host.launchctl_list.return_value = {q.KEEPER: 124}
+        sha = "9"*64
+        self.target.release["manifest"] = {"conversation_workflows_sha256": sha}
+        self.target.cfg["preapproved_conversation_inspection"] = True
+        self.target.cfg["trusted_operations"] = {"conversation-workflows": {
+            "executable": str(Path(self.target.plan["release_dir"]) / "conversation_workflows.py"),
+            "executable_sha256": sha, "permitted_actions": ["bridge-health"],
+            "permitted_roots": [self.target.cfg["allowed_root"]]}}
+        request = q.canary_request(self.hold)
+        raw = q.canonical(request)
+        folder = self.target.state / "requests" / request["id"]
+        request_sha = v6.sha256(raw)
+        stdout = q.canonical({"bridge_version": "6", "build_source_commit": self.target.plan["release_commit"],
+                              "build_code_integrity": "matches_manifest",
+                              "owner_census": {"status": "observed", "single_expected_owner_observed": True}})
+        result = q.canonical({"protocol": 1, "kind": "result", "id": request["id"],
+            "request_sha256": request_sha, "status": "completed", "exit_code": 0,
+            "timed_out": False, "aborted_by_daemon_shutdown": False,
+            "streams_incomplete": False, "output_limited": False,
+            "write_scope": {"effective": "trusted_operation", "trusted_operation_name": "conversation-workflows",
+                            "trusted_operation_action": "bridge-health", "trusted_operation_release_bound": True,
+                            "trusted_operation_sha256": sha},
+            "stdout_b64": base64.b64encode(stdout).decode(), "stdout_bytes": len(stdout),
+            "stdout_sha256": v6.sha256(stdout)})
+        def submit(*args):
+            folder.mkdir(parents=True)
+            for filename, data in (("request.json", raw),
+                ("started.json", q.canonical({"request_sha256": request_sha})),
+                ("finished.json", q.canonical({"status": "completed", "request_sha256": request_sha})),
+                ("result.json", result)):
+                q.create_private(folder / filename, data)
+        self.host.canary_submit.side_effect = submit
+        self.host.canary_matches.side_effect = lambda remote, folder_id, name: (
+            int(folder.exists()) if folder_id == self.target.cfg["results_folder_id"] else 0)
+        self.host.canary_read.return_value = result
+        return request, result
+
+    def test_canary_requires_actual_exact_journal_and_remote_bytes_and_no_replay(self):
+        request, result = self.prepare_canary_fixture()
+        receipt = q.verify_upgrade_canary(self.hold, 124)
+        self.assertTrue(receipt["mailbox_canary_verified"])
+        self.assertEqual(receipt["canary_request_id"], request["id"])
+        self.host.canary_submit.assert_called_once()
+        self.assertEqual(q.verify_upgrade_canary(self.hold, 124), receipt)
+        self.host.canary_submit.assert_called_once()
+        self.host.canary_read.return_value = result + b" "
+        with self.assertRaisesRegex(v6.Hold, "remote and local"):
+            q.verify_upgrade_canary(self.hold, 124)
+        self.host.canary_submit.assert_called_once()
+
+    def test_canary_ambiguous_submit_preserves_intent_without_replay(self):
+        self.prepare_canary_fixture()
+        self.host.canary_submit.side_effect = OSError("transport lost")
+        with self.assertRaises(OSError):
+            q.verify_upgrade_canary(self.hold, 124)
+        self.assertTrue((self.hold.active / "canary-request.json").exists())
+        with patch.object(v6, "wait_until", side_effect=v6.Hold("no terminal receipt")):
+            with self.assertRaises(v6.Hold):
+                q.verify_upgrade_canary(self.hold, 124)
+        self.host.canary_submit.assert_called_once()
+        self.assertFalse((self.hold.active / "canary-verified.json").exists())
 
     def test_config_delta_is_type_exact_and_rejects_unknown_or_identity_changes(self):
         new = dict(self.cfg, max_active_requests=2)

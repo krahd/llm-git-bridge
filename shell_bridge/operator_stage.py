@@ -1156,6 +1156,7 @@ def activation_review(home, cfg_path, cfg, plan, host):
                           "Initial legacy cutover requires separate fresh census review",
                           "Install only the exact qualified target",
                           "Verify sole target owner before opening admission",
+                          "After opening, submit one exact read-only mailbox health canary; verify its local and remote receipt",
                           "Retain durable evidence and hold on an uncertain transition"],
               "automatic_rollback": False}
     report["fingerprint"] = v6.sha256(_canonical_json(report))

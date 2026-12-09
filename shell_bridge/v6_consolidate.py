@@ -134,6 +134,37 @@ class Host:
             raise Hold("remote request listing is malformed or unbounded")
         return sorted(n for n in names if n.endswith(".json"))
 
+    @staticmethod
+    def _canary_remote_args(remote, folder, name):
+        if (not isinstance(remote, str) or not re.fullmatch(r"[A-Za-z0-9_-]+:", remote)
+                or not isinstance(folder, str) or not ID_RE.fullmatch(folder)
+                or not isinstance(name, str) or not re.fullmatch(r"upgrade-canary-[0-9a-f]{64}\.json", name)):
+            raise Hold("invalid pinned upgrade canary location")
+        return ["rclone", "--drive-root-folder-id", folder, "--timeout", "20s",
+                "--retries", "1", "--low-level-retries", "1"]
+
+    def canary_matches(self, remote, folder, name):
+        args = self._canary_remote_args(remote, folder, name)
+        rows = self.run([*args, "lsf", remote, "--files-only", "--max-depth", "1",
+                         "--include", "/" + name], timeout=60).splitlines()
+        if len(rows) > 1 or any(row != name for row in rows):
+            raise Hold("upgrade canary mailbox identity is ambiguous")
+        return len(rows)
+
+    def canary_submit(self, remote, folder, name, path):
+        args = self._canary_remote_args(remote, folder, name)
+        # No retry after a possibly delivered upload. The caller persists
+        # the exact immutable request before invoking this method.
+        self.run([*args, "copyto", "--immutable", str(path), remote + name], timeout=60)
+
+    def canary_read(self, remote, folder, name):
+        args = self._canary_remote_args(remote, folder, name)
+        cp = subprocess.run([*args, "cat", "--count", str((1 << 20) + 1), remote + name],
+                            capture_output=True, timeout=60)
+        if cp.returncode != 0 or not 0 < len(cp.stdout) <= 1 << 20:
+            raise Hold("upgrade canary result is unavailable or oversized")
+        return cp.stdout
+
     def user_temp_dir(self) -> Path:
         # launchd agents inherit the per-user Darwin TMPDIR, which may differ
         # from this operator shell's TMPDIR.
@@ -848,7 +879,9 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
     log.event("bootstrapped", label=keeper)
     result = verify_single_owner(plan, home, host, log, run_dir)
     if held_upgrade is not None:
+        from operator_quiescence import verify_upgrade_canary
         result.update(held_upgrade.finish(result))
+        result.update(verify_upgrade_canary(held_upgrade, result["keeper_pid"]))
     log.event("complete", **result)
     if held_upgrade is not None:
         held_upgrade.archive()

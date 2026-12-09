@@ -25,3 +25,19 @@ still requires the independently controlled draining, one meaningful activation
 approval, verified recovery and physical acceptance. Existing apps may need
 reopening if macOS does not deliver arguments to a running app; this remains a
 physical UX acceptance item. No second mailbox consumer is introduced.
+
+## End-to-end activation canary
+
+For a reviewed drained activation, after the exact target acknowledges open
+admission, the native controller submits one fixed preapproved bridge-health
+request into the pinned requests folder, with its immutable ID and request
+bytes bound to the upgrade nonce. It verifies the exact local STARTED and
+FINISHED journal, zero exit, release-bound helper, returned target and sole
+owner observation, and byte-identical result in the pinned results folder
+with no pending or duplicate name. It records a private verification receipt
+before marking the migration complete. A lost upload or missing result is not
+retried; recovery can only observe the same exact request. Failure retains the
+upgrade intent, leaves the new owner running rather than blindly rolling it
+back, and requires independent reconciliation. Legacy first cutover still
+requires an independently verified physical mailbox canary. Hosted tests use
+substituted mailbox transport; physical acceptance remains mandatory.
