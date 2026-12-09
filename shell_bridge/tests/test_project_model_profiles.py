@@ -8,7 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from local_model import ModelPolicy
-from project_model_profiles import review_spec, relative_name, private_directory, read_exact, storage, publish_review, read_record, verify_bundle
+from project_model_profiles import review_spec, relative_name, private_directory, read_exact, storage, publish_review, read_record, verify_bundle, pointer_digest, revoke_profile
 from project_model_protocol import sha, canonical
 
 
@@ -107,3 +107,27 @@ class ProfileTests(unittest.TestCase):
         report["record"]["policy"]["max_calls"] = 1
         with self.assertRaises(ValueError):
             publish_review(root, report, data, fingerprint, self.home, self.root)
+
+    def test_revocation_and_reenrolment_never_revive_previous_jobs(self):
+        runtime = lambda: {"path": "/opt/homebrew/bin/node", "sha256": "d"*64}
+        report, data = self.review()
+        root = storage(self.home, self.root, create=True)
+        first = publish_review(root, report, data, sha(canonical(report)), self.home,
+                               self.root, runtime_lookup=runtime)
+        revoke_profile(root, "fixture", pointer_digest(root, "fixture", self.home, self.root),
+                       self.home, self.root)
+        with self.assertRaises(ValueError):
+            read_record(root, "fixture", first, self.home, self.root)
+        with self.assertRaises(ValueError):
+            publish_review(root, report, data, sha(canonical(report)), self.home,
+                           self.root, runtime_lookup=runtime)
+        previous = pointer_digest(root, "fixture", self.home, self.root)
+        report["previous_pointer_sha256"] = previous
+        report["record"]["previous_pointer_sha256"] = previous
+        second = publish_review(root, report, data, sha(canonical(report)), self.home,
+                                self.root, runtime_lookup=runtime)
+        self.assertNotEqual(first, second)
+        self.assertTrue((root / "records" / (first + ".json")).is_file())
+        with self.assertRaises(ValueError):
+            read_record(root, "fixture", first, self.home, self.root)
+        read_record(root, "fixture", second, self.home, self.root)

@@ -1212,6 +1212,8 @@ def project_model_native_review(home, cfg_path, cfg, action, spec, project_id, f
         report.update({"kind": "project_model_native_review", "release_commit": commit,
                        "action": action, "project_id": project_id,
                        "previous_pointer_sha256": pointer_digest(root, project_id, home, agent_root)})
+        if action == "enable":
+            report["record"]["previous_pointer_sha256"] = report["previous_pointer_sha256"]
         if action == "disable":
             need(report["previous_pointer_sha256"] is not None, "project profile does not exist")
         digest = sha(canonical(report))

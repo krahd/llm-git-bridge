@@ -181,7 +181,7 @@ def review_spec(spec, agent_root, model_policy, model_profile_sha256, mailbox,
     record = {"schema": 1, "mailbox": mailbox, "policy": policy.as_dict(),
               "model_profile_sha256": model_profile_sha256,
               "model_policy_sha256": model_policy.identity, "runtime": runtime,
-              "driver": driver, "inventory": inventory}
+              "driver": driver, "inventory": inventory, "previous_pointer_sha256": None}
     report = {"kind": "project_model_profile_review", "spec_sha256": sha(raw), "record": record,
               "network": "denied", "writes": "denied", "inference": "typed broker only"}
     return report, data
@@ -206,7 +206,10 @@ def read_record(root, project_id, expected_sha, home, agent_root):
     require(sha(raw) == expected_sha, "project profile history changed")
     record = decode(raw, MAX_SPEC)
     exact_keys(record, ("schema", "mailbox", "policy", "model_profile_sha256",
-                        "model_policy_sha256", "runtime", "driver", "inventory"))
+                        "model_policy_sha256", "runtime", "driver", "inventory",
+                        "previous_pointer_sha256"))
+    if record["previous_pointer_sha256"] is not None:
+        model_digest(record["previous_pointer_sha256"])
     require(type(record["schema"]) is int and record["schema"] == 1,
             "unsupported project profile record")
     policy = ProjectPolicy.parse(record["policy"])
@@ -256,6 +259,8 @@ def publish_review(root, report, data, fingerprint, home, agent_root, *, runtime
     from bridge import atomic_create, atomic_write
     require(sha(canonical(report)) == fingerprint, "project review fingerprint changed")
     record = report["record"]
+    require(record["previous_pointer_sha256"] == report.get("previous_pointer_sha256"),
+            "profile generation differs from reviewed pointer")
     policy = ProjectPolicy.parse(record["policy"])
     p = policy.as_dict()
     require(sorted(data) == sorted(item["name"] for item in record["inventory"]) and
