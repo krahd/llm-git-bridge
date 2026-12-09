@@ -648,7 +648,36 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             append("HOLD: staged migration controller differs from exact release manifest.")
             return
         }
-        runWithFreshCensus(trustedController, trustedStage, commit: commit)
+        guard let plan = currentPlan, let bytes = release.planBytes() else {
+            append("HOLD: exact activation plan unavailable."); return
+        }
+        let digest = ReleaseIdentity.sha(bytes)
+        let args = ["--expected", commit, "--plan", plan.path, "--plan-sha256", digest]
+        process(trustedStage, ["activation-preview"] + args) { code, report in
+            guard code == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "maintenance_activation",
+                  value["commit"] as? String == commit,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64),
+                  let supported = value["drain_supported"] as? Bool else {
+                self.append("HOLD: no exact independently verified activation review.")
+                return
+            }
+            if !supported {
+                guard self.review("Review initial legacy cutover policy?", report) else { return }
+                self.runWithFreshCensus(trustedController, trustedStage, commit: commit)
+                return
+            }
+            guard self.review("Activate this exact qualified release?", report) else { return }
+            self.process(trustedStage, ["activation-reviewed"] + args + ["--fingerprint", fingerprint]) { status, response in
+                guard status == 0 else {
+                    self.append("HOLD: activation incomplete; preserve the intent and admission marker. Do not retry.")
+                    return
+                }
+                self.append("Independent activation controller completed. Verify installed owner and canary.")
+            }
+        }
     }
 
     @objc private func verify() {

@@ -426,6 +426,163 @@ class Controller:
         return self.finish_resume(intent, fingerprint, pid, review["marker_present"])
 
 
+
+def upgrade_vault(home: Path) -> Path:
+    return home / "Library/Application Support/llm-git-bridge/operator-upgrade"
+
+
+class UpgradeHold:
+    """Native-only, exact-release handoff; never a general hold bypass.
+
+    The operator mutation guard is held throughout begin, drain, cutover and
+    verification. Failures retain the exact intent and admission marker; a
+    second activation cannot adopt or replay a partially executed handoff.
+    """
+    def __init__(self, old: Controller, target: Controller, review: dict):
+        self.old, self.target, self.review = old, target, review
+        self.home = old.home
+        self.vault = upgrade_vault(self.home)
+        self.active = self.vault / "active"
+        self.intent = None
+        self.raw = None
+
+    def begin(self):
+        v6.require_no_quiescence(self.home)
+        self.old.validate_paths()
+        pid, admission = self.old.owner(None, False)
+        need(pid == self.review["keeper_pid"] and admission == "open",
+             "installed owner changed before approved drain")
+        need(marker_for(self.home, self.old.cfg) == marker_for(self.home, self.target.cfg),
+             "target does not inherit the exact admission marker")
+        for key in stage.IDENTITY:
+            need(self.old.cfg[key] == self.target.cfg[key], "upgrade changes production identity")
+        if not self.vault.exists():
+            self.vault.mkdir(mode=0o700)
+            v6._fsync_dir(self.vault.parent)
+        stage._operator_owned_directory(self.home, self.vault, self.old.root, private_leaf=True)
+        nonce = secrets.token_hex(32)
+        marker = marker_bytes(self.old.cfg, nonce)
+        self.intent = {"schema": 1, "kind": "operator_upgrade", "nonce": nonce,
+                       "marker_sha256": v6.sha256(marker), "initial_pid": pid,
+                       "review": self.review}
+        self.raw = canonical(self.intent)
+        prepared = self.vault / ("prepared-" + nonce)
+        prepared.mkdir(mode=0o700)
+        create_private(prepared / "intent.json", self.raw)
+        need(not os.path.lexists(self.active), "another upgrade intent exists")
+        prepared.rename(self.active)
+        v6._fsync_dir(self.vault)
+        create_private(self.old.marker, marker)
+
+    def validate_marker(self, *, verify_target=True):
+        need(self.intent is not None and self.raw is not None, "upgrade has no approved intent")
+        stage._operator_owned_directory(self.home, self.active, self.old.root, private_leaf=True)
+        need(private_read(self.active / "intent.json") == self.raw,
+             "approved upgrade intent changed")
+        need(not os.path.lexists(self.old.active), "unrelated quiescence operation exists")
+        marker = private_read(self.old.marker, 4096)
+        need(marker == marker_bytes(self.old.cfg, self.intent["nonce"]) and
+             v6.sha256(marker) == self.intent["marker_sha256"],
+             "approved upgrade admission marker changed")
+        # The ordinary migration/rollback guard still rejects all markers;
+        # this private path may recognize only its own exact marker.
+        entries = list(self.old.marker.parent.iterdir())
+        need(len(entries) <= 4096 and
+             all(p == self.old.marker for p in entries
+                 if p.name.startswith("maintenance-") and p.name.endswith(".json")),
+             "other admission hold exists")
+        if verify_target:
+            release = v6.verify_release(self.target.plan)
+            need(release["manifest_sha256"] == self.target.release["manifest_sha256"] and
+                 release["config"] == self.target.cfg, "qualified target changed during upgrade")
+
+    def drain(self, seconds=900):
+        def drained():
+            self.validate_marker(verify_target=False)
+            pid = self.intent["initial_pid"]
+            need(self.old.host.launchctl_list().get(KEEPER) == pid,
+                 "original owner changed during drain")
+            admission = self.old.health(pid)
+            return (admission.get("state") == "drained" and
+                    admission.get("nonce") == self.intent["nonce"] and
+                    admission.get("hold_sha256") == self.intent["marker_sha256"])
+        v6.wait_until(self.old.host, drained, seconds, "exact approved upgrade drain")
+        self.pre_stop()
+
+    def pre_stop(self, report=None):
+        self.validate_marker()
+        self.old.validate_paths()
+        need(self.old.owner(self.intent, True) == (self.intent["initial_pid"], "drained"),
+             "original owner no longer acknowledges exact drained upgrade")
+        if report is None:
+            report, service = self.old.strict_census()
+        else:
+            service = report["services"].get(KEEPER, {})
+        need(service.get("loaded") is True and service.get("pid") == self.intent["initial_pid"] and
+             set(report["daemon_processes"]) == {self.intent["initial_pid"]} and
+             len(report["registrations"]) == 1 and
+             report["registrations"][0].get("file") == str(self.old.registration) and
+             report["registrations"][0].get("plist_sha256") == v6.sha256(self.old.release["plist_raw"]),
+             "original owner or registration differs from approved handoff")
+        self.old.clean_work(report)
+        return report
+
+    def bind_run(self, run_dir):
+        self.validate_marker()
+        create_private(self.active / "migration.json",
+                       canonical({"run_dir": str(run_dir), "intent_sha256": v6.sha256(self.raw)}))
+
+    def post_stop(self):
+        self.validate_marker()
+        # Positive kernel lock acquisition supplements the existing stopped census.
+        with self.old.unowned_locks():
+            need(KEEPER not in self.old.host.launchctl_list() and
+                 self.intent["initial_pid"] not in self.old.host.processes(),
+                 "old owner still exists after stop")
+
+    def finish(self, result):
+        self.validate_marker()
+        pid = result["keeper_pid"]
+        need(result["release_commit"] == self.target.plan["release_commit"] and
+             result["manifest_sha256"] == self.target.release["manifest_sha256"] and
+             pid != self.intent["initial_pid"], "new owner differs from approved target")
+        def target_drained():
+            self.validate_marker(verify_target=False)
+            if self.target.host.launchctl_list().get(KEEPER) != pid:
+                raise v6.Hold("target owner changed before opening admission")
+            admission = self.target.health(pid)
+            return (admission.get("state") == "drained" and
+                    admission.get("nonce") == self.intent["nonce"] and
+                    admission.get("hold_sha256") == self.intent["marker_sha256"])
+        v6.wait_until(self.target.host, target_drained, v6.HEALTH_WAIT_SECONDS,
+                      "target acknowledgement of inherited hold")
+        self.target.validate_paths()
+        need(self.target.owner(self.intent, True) == (pid, "drained"),
+             "target lacks positive held-owner evidence")
+        report, _ = self.target.strict_census()
+        self.target.clean_work(report)
+        create_private(self.active / "release-intent.json",
+                       canonical({"keeper_pid": pid, "target": self.target.plan["release_commit"],
+                                  "manifest_sha256": self.target.release["manifest_sha256"],
+                                  "intent_sha256": v6.sha256(self.raw)}))
+        self.validate_marker()
+        self.target.remove_marker(self.intent)
+        def opened():
+            try:
+                return self.target.owner(self.intent, False) == (pid, "open")
+            except (OSError, ValueError, KeyError, v6.Hold):
+                return False
+        v6.wait_until(self.target.host, opened, v6.HEALTH_WAIT_SECONDS, "exact target with open admission")
+        need(not os.path.lexists(self.target.marker), "upgrade marker reappeared")
+        create_private(self.active / "released.json",
+                       canonical({"keeper_pid": pid, "intent_sha256": v6.sha256(self.raw)}))
+        archived = self.vault / ("completed-" + self.intent["nonce"])
+        need(not os.path.lexists(archived), "upgrade archive already exists")
+        self.active.rename(archived)
+        v6._fsync_dir(self.vault)
+        return {"upgrade_nonce": self.intent["nonce"], "admission_reopened": True}
+
+
 def installed_controller(home, commit, plan_path, plan_digest, host):
     need(stage.HASH.fullmatch(commit) is not None, "invalid reviewed release")
     cfg_path = home / ".config/local-executor-bridge-releases" / commit / "config.json"

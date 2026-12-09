@@ -672,6 +672,9 @@ def require_no_quiescence(home: Path) -> None:
     active = home / "Library/Application Support/llm-git-bridge/operator-quiescence/active"
     if os.path.lexists(active):
         raise Hold("independent quiescence operation is active; restore it before migration or rollback")
+    upgrade = home / "Library/Application Support/llm-git-bridge/operator-upgrade/active"
+    if os.path.lexists(upgrade):
+        raise Hold("independent upgrade intent is active; reconcile it before another mutation")
     locks = home / ".local/state/local-executor-bridge-locks"
     if not os.path.lexists(locks):
         return
@@ -686,8 +689,15 @@ def require_no_quiescence(home: Path) -> None:
 
 
 def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
-                    qualified_identity: dict | None = None) -> dict:
-    require_no_quiescence(home)
+                    qualified_identity: dict | None = None, held_upgrade=None) -> dict:
+    if held_upgrade is None:
+        require_no_quiescence(home)
+    else:
+        from operator_quiescence import UpgradeHold
+        if (type(held_upgrade) is not UpgradeHold or held_upgrade.home != home or
+                held_upgrade.target.plan != plan or qualified_identity is None):
+            raise Hold("invalid exact-release upgrade hold")
+        held_upgrade.pre_stop()
     keeper = plan["keeper_label"]
     if not LABEL_RE.fullmatch(keeper):
         raise Hold("keeper label is not a bridge label")
@@ -735,6 +745,9 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
             (copies / f"{i:02d}-config.json").write_bytes(Path(reg["config_path"]).read_bytes())
     _fsync_dir(copies)
     _gate_live_work(report, log, "pre-stop", plan["state_dir"])
+    if held_upgrade is not None:
+        held_upgrade.bind_run(run_dir)
+        held_upgrade.pre_stop(report)
     # Fsync the intent before even the first disable call. A crash between
     # a launchctl side effect and its acknowledgement cannot become a fresh
     # migration merely because the operator reviews a new census.
@@ -769,6 +782,8 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
         if host.lock_holders(directory):
             raise Hold(f"a process still holds a bridge lock in {directory}")
     _gate_live_work(after, log, "post-stop", plan["state_dir"])
+    if held_upgrade is not None:
+        held_upgrade.post_stop()
     if after["registrations"] != report["registrations"]:
         raise Hold("registrations changed while owners were stopping")
     ledger = journal_activity(Path(plan["state_dir"]), ledger=True)
@@ -823,11 +838,15 @@ def _migrate_locked(plan: dict, fingerprint: str, home: Path, host: Host, *,
     seal_prebootstrap_recovery(run_dir, home, plan, release, log)
 
     # 4) Record the irreversible boundary BEFORE enabling any owner.
+    if held_upgrade is not None:
+        held_upgrade.validate_marker()
     log.event("point_of_no_automatic_return")
     host.launchctl("enable", f"gui/{host.uid}/{keeper}")
     host.launchctl("bootstrap", f"gui/{host.uid}", str(live_plist))
     log.event("bootstrapped", label=keeper)
     result = verify_single_owner(plan, home, host, log, run_dir)
+    if held_upgrade is not None:
+        result.update(held_upgrade.finish(result))
     log.event("complete", **result)
     return {"run_dir": str(run_dir), **result}
 
