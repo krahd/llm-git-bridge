@@ -1,0 +1,125 @@
+"""Contract tests for typed local-model execution; no live model required."""
+import sys
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import local_model as lm
+
+
+NAME = "qwen4:35b-a3b-q4_K_M"
+DIGEST = "a" * 64
+
+
+class LocalModelTests(unittest.TestCase):
+    def setUp(self):
+        self.raw_policy = {"schema": 1, "models": {NAME: DIGEST}, "max_context": 16384,
+                           "max_output_tokens": 512, "max_prompt_bytes": 1024,
+                           "max_seconds": 30, "allow_explicit_thinking": True,
+                           "preapproved": False}
+        self.policy = lm.ModelPolicy.parse(self.raw_policy)
+        self.request = {"schema": 1, "action": "generate", "model": NAME, "digest": DIGEST,
+                        "prompt": "hello", "context": 8192, "max_tokens": 128, "thinking": None}
+        self.entry = {"name": NAME, "digest": DIGEST, "size": 123}
+        self.calls = []
+
+    def transport(self, route, body, deadline):
+        self.calls.append((route, body))
+        if route == "tags":
+            return {"models": [self.entry]}
+        if route == "version":
+            return {"version": "fixture"}
+        if route == "chat":
+            return {"model": NAME, "done": True, "message": {"role": "assistant",
+                    "content": "untrusted text", "thinking": "reasoning"}, "eval_count": 12}
+        self.fail("unexpected route")
+
+    def test_generation_is_data_and_fixed_options(self):
+        result = lm.execute(self.request, self.policy, transport=self.transport)
+        self.assertEqual([x[0] for x in self.calls], ["tags", "version", "chat", "tags"])
+        payload = self.calls[2][1]
+        self.assertEqual(payload, {"model": NAME, "messages": [{"role": "user", "content": "hello"}],
+                                  "stream": False, "options": {"num_ctx": 8192, "num_predict": 128},
+                                  "keep_alive": 0})
+        self.assertEqual(result["digest"], DIGEST)
+        self.assertEqual(result["content"], "untrusted text")
+        self.assertEqual(result["thinking"], "reasoning")
+        self.assertEqual(result["metrics"]["eval_count"], 12)
+        self.assertEqual(result["request_sha256"], lm.request_identity(self.request, self.policy))
+
+    def test_status_only_lists_enrolled_models(self):
+        self.assertEqual(lm.execute({"schema": 1, "action": "status"}, self.policy,
+                         transport=self.transport)["models"], [
+                             {"model": NAME, "digest": DIGEST, "size": 123}])
+        self.assertEqual(self.calls, [("tags", None)])
+
+    def test_rejects_untyped_or_overbroad_requests_before_transport(self):
+        for change in ({"schema": True}, {"action": "pull"}, {"url": "http://example.org"},
+                       {"tools": []}, {"options": {}}, {"model": "qwen4"}, {"digest": "b"*64},
+                       {"context": True}, {"context": 32768}, {"max_tokens": 513},
+                       {"prompt": "x"*1025}, {"thinking": "high"}, {"prompt": "\ud800"}):
+            with self.subTest(change=change), self.assertRaises(lm.ModelPolicyError):
+                lm.execute(dict(self.request, **change), self.policy, transport=self.transport)
+        self.assertEqual(self.calls, [])
+
+    def test_explicit_thinking_and_policy_identity(self):
+        request = dict(self.request, thinking=False)
+        lm.execute(request, self.policy, transport=self.transport)
+        self.assertIs(self.calls[2][1]["think"], False)
+        other = lm.ModelPolicy.parse(dict(self.raw_policy, allow_explicit_thinking=False))
+        with self.assertRaises(lm.ModelPolicyError):
+            lm.validate_request(request, other)
+        self.assertNotEqual(other.identity, self.policy.identity)
+        self.assertNotEqual(lm.request_identity(self.request, other),
+                            lm.request_identity(self.request, self.policy))
+
+    def test_missing_changed_remote_or_ambiguous_model(self):
+        for entry in (dict(self.entry, digest="b"*64), dict(self.entry, remote_host="example.org"),
+                      dict(self.entry, remote_model="cloud"), dict(self.entry, size=0)):
+            self.entry = entry
+            with self.assertRaises(lm.ModelPolicyError):
+                lm.execute(self.request, self.policy, transport=self.transport)
+            self.assertEqual(self.calls[-1], ("tags", None))
+        duplicate = {"models": [self.entry, self.entry]}
+        self.assertEqual(lm.enrolled_inventory(duplicate, self.policy), [])
+
+    def test_postflight_changed_digest_refuses_result(self):
+        def transport(route, body, deadline):
+            result = self.transport(route, body, deadline)
+            if route == "chat":
+                self.entry = dict(self.entry, digest="b"*64)
+            return result
+        with self.assertRaisesRegex(lm.ModelPolicyError, "changed during inference"):
+            lm.execute(self.request, self.policy, transport=transport)
+
+    def test_incomplete_or_tool_response_refused(self):
+        for delta in ({"done": False}, {"model": "different:tag"},
+                      {"message": {"role": "assistant", "content": "x", "tool_calls": [{}]}},
+                      {"eval_count": 129}):
+            def transport(route, body, deadline):
+                result = self.transport(route, body, deadline)
+                return dict(result, **delta) if route == "chat" else result
+            with self.assertRaises(lm.ModelPolicyError):
+                lm.execute(self.request, self.policy, transport=transport)
+
+    def test_transport_pinned_and_does_not_follow_redirect(self):
+        with patch.object(lm.http.client, "HTTPConnection") as constructor:
+            conn = constructor.return_value
+            conn.getresponse.return_value.status = 302
+            with self.assertRaises(lm.ModelPolicyError):
+                lm._ollama_json("tags", None, lm.time.monotonic() + 10)
+            constructor.assert_called_once_with("127.0.0.1", 11434, timeout=unittest.mock.ANY)
+            self.assertEqual(conn.request.call_args.args[:2], ("GET", "/api/tags"))
+            conn.close.assert_called_once()
+
+    def test_policy_rejects_unknown_fields_and_bool_limits(self):
+        for delta in ({"schema": True}, {"endpoint": "https://example.org"}, {"max_seconds": True},
+                      {"max_output_tokens": 4097}, {"models": {"qwen4:cloud": DIGEST}},
+                      {"preapproved": 1}):
+            with self.assertRaises(lm.ModelPolicyError):
+                lm.ModelPolicy.parse(dict(self.raw_policy, **delta))
+
+
+if __name__ == "__main__":
+    unittest.main()
