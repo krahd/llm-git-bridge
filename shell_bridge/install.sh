@@ -339,6 +339,8 @@ cp "$SCRIPT_DIR/trusted_operations.py" "$INSTALL_DIR/trusted_operations.py"
 cp "$SCRIPT_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/bridge_mailbox_inspector.py"
 cp "$SCRIPT_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/ssh_pinned_helper.py"
 cp "$SCRIPT_DIR/conversation_workflows.py" "$INSTALL_DIR/conversation_workflows.py"
+cp "$SCRIPT_DIR/local_model.py" "$INSTALL_DIR/local_model.py"
+chmod 700 "$INSTALL_DIR/local_model.py"
 cp "$SCRIPT_DIR/v6_consolidate.py" "$INSTALL_DIR/v6_consolidate.py"
 cp "$SCRIPT_DIR/operator_stage.py" "$INSTALL_DIR/operator_stage.py"
 chmod 700 "$INSTALL_DIR/bridge.py" "$INSTALL_DIR/workspace.py" "$INSTALL_DIR/workspace_retirement.py" "$INSTALL_DIR/approval_helper.py" "$INSTALL_DIR/trusted_operations.py" "$INSTALL_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/conversation_workflows.py" "$INSTALL_DIR/v6_consolidate.py" "$INSTALL_DIR/operator_stage.py"
@@ -621,6 +623,7 @@ install_dir=os.path.dirname(manifest_path)
 manifest.update({
     'workspace_retirement_sha256':sha256(os.path.join(install_dir,'workspace_retirement.py')),
     'conversation_workflows_sha256':sha256(os.path.join(install_dir,'conversation_workflows.py')),
+    'local_model_sha256':sha256(os.path.join(install_dir,'local_model.py')),
     'v6_consolidate_sha256':sha256(os.path.join(install_dir,'v6_consolidate.py')),
     'operator_stage_sha256':sha256(os.path.join(install_dir,'operator_stage.py')),
     'maintenance_python_path':os.path.realpath(python),

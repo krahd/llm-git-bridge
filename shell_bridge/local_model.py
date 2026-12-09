@@ -244,3 +244,25 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json):
             "max_tokens": request["max_tokens"], "thinking_setting": request["thinking"],
             "content": content, "thinking": thinking, "metrics": metrics,
             "elapsed_seconds": time.monotonic() - start}
+
+
+def main():
+    import sys
+    try:
+        raw = sys.stdin.buffer.read(1024 * 1024 + 1)
+        require(len(raw) <= 1024 * 1024, "worker request exceeds limit")
+        envelope = json.loads(raw)
+        exact_keys(envelope, ("policy", "request"))
+        result = execute(envelope["request"], ModelPolicy.parse(envelope["policy"]))
+        print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+        return 0
+    except ModelPolicyError as exc:
+        print("local-model refused: " + str(exc), file=sys.stderr)
+    except (OSError, ValueError, http.client.HTTPException):
+        # Do not echo server content, prompts or credential-like diagnostics.
+        print("local-model transport or response failed", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

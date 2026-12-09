@@ -128,6 +128,7 @@ _TRANSPORT_LOCK = threading.RLock()
 _ACTIVE_LOCK = threading.RLock()
 _ACTIVE: dict[str, dict] = {}
 _SHUTDOWN = threading.Event()
+_LOCAL_MODEL_LOCK = threading.Lock()
 _WAKE_LEASE = None
 
 
@@ -266,8 +267,15 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
     if trusted is not None:
         if command is not None:
             raise ValueError("cannot combine trusted_operation with shell command")
-        if (not isinstance(trusted, dict) or set(trusted) != {"name", "action"} or
-            any(not isinstance(value, str) for value in trusted.values())):
+        if isinstance(trusted, dict) and trusted.get("name") == "local-model":
+            if (set(trusted) != {"name", "action", "parameters"}
+                    or trusted.get("action") not in ("status", "generate")
+                    or type(trusted["parameters"]) is not dict
+                    or trusted["parameters"].get("action") != trusted["action"]
+                    or "stdin_b64" in req):
+                raise ValueError("local-model requires typed parameters and no raw stdin")
+        elif (not isinstance(trusted, dict) or set(trusted) != {"name", "action"} or
+                any(not isinstance(value, str) for value in trusted.values())):
             raise ValueError("trusted_operation must specify only name and action")
         # This is a human-readable descriptor, never interpreted as shell text.
         command = f"trusted-operation {trusted['name']} action {trusted['action']}"
@@ -524,6 +532,87 @@ def conversation_inspection_preapproved(request: dict, cfg: dict, plan: dict) ->
     )
 
 
+def _private_release_bytes(path: Path, home: Path, limit: int = 65536) -> bytes:
+    # Fixed operator-managed path, never a request-supplied path. Refuse
+    # symlinks, foreign ownership, writable ancestors and special files.
+    if not path.is_absolute() or home not in path.parents or path.resolve() != path:
+        raise TrustedOperationPolicyError("noncanonical local-model release path")
+    for parent in path.parents:
+        st = parent.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise TrustedOperationPolicyError("unsafe local-model release ancestor")
+        if parent == home:
+            break
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or st.st_mode & 0o077 or st.st_nlink != 1 or st.st_size >= limit):
+            raise TrustedOperationPolicyError("unsafe local-model release evidence")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(limit)
+        if len(raw) != st.st_size or len(raw) >= limit:
+            raise TrustedOperationPolicyError("local-model release evidence changed")
+        return raw
+    finally:
+        os.close(fd)
+
+
+def local_model_policy_for_release(operation, cfg):
+    from local_model import ModelPolicy
+    install = Path(__file__).resolve().parent
+    home = Path.home().resolve()
+    if (sys.platform != "darwin" or not SANDBOX_EXEC.is_file()
+            or install.parent != home / ".local/share/local-executor-bridge-releases"
+            or re.fullmatch(r"[0-9a-f]{40}", install.name) is None
+            or operation.executable != install / "local_model.py"
+            or operation.permitted_roots != (Path(cfg["allowed_root"]).resolve(),)
+            or operation.permitted_actions != ("status", "generate")):
+        raise TrustedOperationPolicyError("local-model helper is not an exact installed release capability")
+    manifest = json.loads(_private_release_bytes(install / "install-manifest.json", home))
+    cfg_path = home / ".config/local-executor-bridge-releases" / install.name / "config.json"
+    raw_cfg = _private_release_bytes(cfg_path, home)
+    if (manifest.get("source_commit") != install.name
+            or manifest.get("local_model_sha256") != operation.executable_sha256
+            or manifest.get("config_sha256") != sha256_bytes(raw_cfg)
+            or json.loads(raw_cfg) != cfg
+            or installed_build_identity()["build_code_integrity"] != "matches_manifest"
+            or cfg.get("local_model_service_policy") != "owner-reviewed-local-only"):
+        raise TrustedOperationPolicyError("local-model manifest or owner policy is not verified")
+    # Enrolment must establish the daemon's local-only behaviour independently.
+    # A marker is an owner policy decision, not an API proof of Ollama isolation.
+    return ModelPolicy.parse(cfg.get("local_model_policy"))
+
+
+def local_model_invocation(operation, cfg, request, plan):
+    from local_model import canonical, request_identity
+    policy = local_model_policy_for_release(operation, cfg)
+    parameters = request["trusted_operation"]["parameters"]
+    if (policy.identity != plan.get("local_model_policy_sha256")
+            or request_identity(parameters, policy) != plan.get("local_model_request_sha256")):
+        raise TrustedOperationPolicyError("local-model policy or request changed after admission")
+    python = Path(sys.executable).resolve()
+    home = Path.home().resolve()
+    if python.is_relative_to(home):
+        raise TrustedOperationPolicyError("local-model worker requires an independently installed system interpreter")
+    helper = operation.executable
+    profile = [
+        "(version 1)", "(allow default)", "(deny network*)",
+        '(allow network-outbound (remote ip "localhost:11434"))',
+        "(deny file-write*)", '(allow file-write* (literal "/dev/null"))',
+        f'(deny file-read* (subpath "{_sbpl_string(str(home))}"))',
+        f'(allow file-read* (literal "{_sbpl_string(str(helper))}"))',
+    ]
+    for ancestor in helper.parents:
+        profile.append(f'(allow file-read-metadata (literal "{_sbpl_string(str(ancestor))}"))')
+        if ancestor == home.parent:
+            break
+    argv = [str(SANDBOX_EXEC), "-p", "".join(profile), "/usr/bin/env", "-i",
+            "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", str(python), "-I", "-S", "-B",
+            str(helper)]
+    return argv, canonical({"policy": cfg["local_model_policy"], "request": parameters})
+
+
 def resolve_write_plan(request: dict, cfg: dict) -> dict:
     allowed_root = Path(cfg["allowed_root"]).expanduser().resolve()
     state_dir = Path(cfg["state_dir"]).expanduser().resolve()
@@ -533,6 +622,25 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
         operation = registered_operation_from_config(
             cfg, requested_op["name"], requested_op["action"], allowed_root
         )
+        if operation.name == "local-model":
+            from local_model import request_identity
+            policy = local_model_policy_for_release(operation, cfg)
+            if request["timeout"] > policy.max_seconds:
+                raise TrustedOperationPolicyError("local-model request timeout exceeds enrolled ceiling")
+            return {
+                "requested": requested, "effective": "trusted_operation",
+                "trusted_operation_release_bound": True,
+                "write_roots": None, "read_roots": None, "deny_home_reads": True,
+                "allow_network": False, "network_scope": "ollama_loopback_only",
+                "confirmation_category": None if policy.preapproved else "trusted_operation",
+                "trusted_operation_name": operation.name,
+                "trusted_operation_action": requested_op["action"],
+                "trusted_operation_sha256": operation.executable_sha256,
+                "trusted_operation_roots": [str(root) for root in operation.permitted_roots],
+                "local_model_policy_sha256": policy.identity,
+                "local_model_request_sha256": request_identity(requested_op["parameters"], policy),
+                "local_model_preapproved": policy.preapproved,
+            }
         release_bound = operation.name == "conversation-workflows"
         if release_bound and not conversation_helper_matches_release(operation, cfg):
             raise TrustedOperationPolicyError("conversation workflow is not bound to installed release")
@@ -1517,6 +1625,24 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
             f"SHA-256: {approved_op.executable_sha256}\\n"
             f"Permitted roots: {', '.join(str(root) for root in approved_op.permitted_roots)}"
         )
+        if approved_op.name == "local-model":
+            approval_command += (
+                f"\nEnrolled model policy: {write_plan['local_model_policy_sha256']}"
+                f"\nExact typed request: {write_plan['local_model_request_sha256']}"
+                "\nNetwork: local Ollama only; no model management or tool execution."
+            )
+            if v["trusted_operation"]["action"] == "generate":
+                params = v["trusted_operation"]["parameters"]
+                approval_command += (
+                    f"\nModel: {params['model']}\nModel digest: {params['digest']}"
+                    f"\nContext: {params['context']}; max output tokens: {params['max_tokens']}"
+                    f"\nThinking: {params['thinking']}; timeout: {v['timeout']}s"
+                    f"\nPrompt bytes: {len(params['prompt'].encode('utf-8'))}"
+                )
+            if write_plan["local_model_preapproved"]:
+                confirmation = {"required": False, "category": "local_model",
+                                "mode": "operator_installed_capability", "approved": True,
+                                "message": "bounded local-model operation preapproved by owner policy"}
         if approved_op.name == "ssh-pinned-readonly":
             try:
                 ssh_argv, _ = load_pinned_ssh_policy(
@@ -1585,6 +1711,7 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
 
     trusted_argv = None
     execution_cwd = v["cwd"]
+    execution_stdin = v["stdin"]
     if v.get("trusted_operation") is not None:
         try:
             installed_op = registered_operation_from_config(
@@ -1597,6 +1724,9 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 str(installed_op.executable), v["trusted_operation"]["action"],
                 *(str(root) for root in installed_op.permitted_roots),
             ]
+            if installed_op.name == "local-model":
+                trusted_argv, execution_stdin = local_model_invocation(installed_op, cfg, v, write_plan)
+                execution_cwd = installed_op.executable.parent
             if installed_op.name == "conversation-workflows":
                 if not conversation_helper_matches_release(installed_op, cfg):
                     raise TrustedOperationPolicyError("conversation workflow release changed after approval")
@@ -1610,68 +1740,83 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
             _persist_then_publish(result, local_result, finished_marker, name, cfg)
             return
 
+    model_locked = False
+    if write_plan.get("trusted_operation_name") == "local-model":
+        model_locked = _LOCAL_MODEL_LOCK.acquire(blocking=False)
+        if not model_locked:
+            result = result_envelope(v["id"], request_sha, "rejected", {
+                "message": "another bridge local-model operation is active",
+                "policy_reason": "local_model_busy",
+            })
+            _persist_then_publish(result, local_result, finished_marker, name, cfg)
+            return
     try:
-        atomic_create(started_marker, json.dumps({
-            "request_sha256": request_sha,
-            "started_at": time.time(),
-        }, sort_keys=True).encode("utf-8"))
-    except FileExistsError:
-        # STARTED appeared after the earlier check: some other executor
-        # admitted this request. Never run it a second time here.
-        print(f"request {name}: STARTED already exists; refusing duplicate execution", flush=True)
-        return
+        try:
+            atomic_create(started_marker, json.dumps({
+                "request_sha256": request_sha,
+                "started_at": time.time(),
+            }, sort_keys=True).encode("utf-8"))
+        except FileExistsError:
+            # STARTED appeared after the earlier check: some other executor
+            # admitted this request. Never run it a second time here.
+            print(f"request {name}: STARTED already exists; refusing duplicate execution", flush=True)
+            return
 
-    def on_spawn(pgid: int, spawned_at: float) -> None:
-        atomic_write(active_marker, json.dumps({
-            "request_id": v["id"],
-            "request_sha256": request_sha,
-            "pgid": pgid,
-            "spawned_at": spawned_at,
-        }, sort_keys=True).encode("utf-8"))
-        with _ACTIVE_LOCK:
-            _ACTIVE[v["id"]] = {"pgid": pgid, "started_at": spawned_at, "name": name}
+        def on_spawn(pgid: int, spawned_at: float) -> None:
+            atomic_write(active_marker, json.dumps({
+                "request_id": v["id"],
+                "request_sha256": request_sha,
+                "pgid": pgid,
+                "spawned_at": spawned_at,
+            }, sort_keys=True).encode("utf-8"))
+            with _ACTIVE_LOCK:
+                _ACTIVE[v["id"]] = {"pgid": pgid, "started_at": spawned_at, "name": name}
 
-    try:
-        exec_result = run_shell(
-            execution_cwd, v["command"], v["stdin"], v["timeout"],
-            cfg.get("shell", DEFAULT_SHELL), max_output_bytes,
-            request_id=v["id"],
-            caller_bridge_instance_id=cfg.get("bridge_instance_id"),
-            caller_drive_root_folder_id=cfg.get("drive_root_folder_id"),
-            caller_state_dir=cfg.get("state_dir"),
-            on_spawn=on_spawn,
-            sandbox_write_roots=write_plan["write_roots"],
-            sandbox_allow_network=write_plan.get("allow_network", True),
-            sandbox_read_roots=write_plan.get("read_roots"),
-            sandbox_deny_home_reads=bool(write_plan.get("deny_home_reads", False)),
-            argv_override=trusted_argv,
-        )
-        if exec_result.get("aborted_by_daemon_shutdown") or exec_result.get("streams_incomplete"):
-            reason = ("daemon shutdown aborted a STARTED request; request was not replayed"
-                      if exec_result.get("aborted_by_daemon_shutdown") else
-                      "stdout/stderr/stdin drain incomplete after child exit; effect is indeterminate")
+        try:
+            exec_result = run_shell(
+                execution_cwd, v["command"], execution_stdin, v["timeout"],
+                cfg.get("shell", DEFAULT_SHELL), max_output_bytes,
+                request_id=v["id"],
+                caller_bridge_instance_id=cfg.get("bridge_instance_id"),
+                caller_drive_root_folder_id=cfg.get("drive_root_folder_id"),
+                caller_state_dir=cfg.get("state_dir"),
+                on_spawn=on_spawn,
+                sandbox_write_roots=write_plan["write_roots"],
+                sandbox_allow_network=write_plan.get("allow_network", True),
+                sandbox_read_roots=write_plan.get("read_roots"),
+                sandbox_deny_home_reads=bool(write_plan.get("deny_home_reads", False)),
+                argv_override=trusted_argv,
+            )
+            if exec_result.get("aborted_by_daemon_shutdown") or exec_result.get("streams_incomplete"):
+                reason = ("daemon shutdown aborted a STARTED request; request was not replayed"
+                          if exec_result.get("aborted_by_daemon_shutdown") else
+                          "stdout/stderr/stdin drain incomplete after child exit; effect is indeterminate")
+                result = result_envelope(v["id"], request_sha, "indeterminate", {
+                    "cwd": str(v["cwd"]),
+                    "message": reason,
+                    **exec_result,
+                })
+            else:
+                result = result_envelope(v["id"], request_sha, "completed", {
+                    "cwd": str(v["cwd"]),
+                    "write_scope": public_write_plan(write_plan),
+                    **({"operator_confirmation": confirmation} if confirmation is not None else {}),
+                    **exec_result,
+                })
+        except Exception as exc:
             result = result_envelope(v["id"], request_sha, "indeterminate", {
-                "cwd": str(v["cwd"]),
-                "message": reason,
-                **exec_result,
-            })
-        else:
-            result = result_envelope(v["id"], request_sha, "completed", {
-                "cwd": str(v["cwd"]),
+                "message": f"execution raised after STARTED: {type(exc).__name__}: {exc}",
                 "write_scope": public_write_plan(write_plan),
-                **({"operator_confirmation": confirmation} if confirmation is not None else {}),
-                **exec_result,
             })
-    except Exception as exc:
-        result = result_envelope(v["id"], request_sha, "indeterminate", {
-            "message": f"execution raised after STARTED: {type(exc).__name__}: {exc}",
-            "write_scope": public_write_plan(write_plan),
-        })
+        finally:
+            active_marker.unlink(missing_ok=True)
+            with _ACTIVE_LOCK:
+                _ACTIVE.pop(v["id"], None)
+        _persist_then_publish(result, local_result, finished_marker, name, cfg)
     finally:
-        active_marker.unlink(missing_ok=True)
-        with _ACTIVE_LOCK:
-            _ACTIVE.pop(v["id"], None)
-    _persist_then_publish(result, local_result, finished_marker, name, cfg)
+        if model_locked:
+            _LOCAL_MODEL_LOCK.release()
+
 
 
 def canonical_operation_payload(v: dict, cfg: dict) -> str:
@@ -2466,6 +2611,7 @@ def installed_build_identity() -> dict:
         # manifests remain readable; newly declared entries must match.
         optional = {
             "conversation_workflows_sha256": install / "conversation_workflows.py",
+            "local_model_sha256": install / "local_model.py",
             "v6_consolidate_sha256": install / "v6_consolidate.py",
             "operator_stage_sha256": install / "operator_stage.py",
             "maintenance_app_info_sha256":
@@ -2527,6 +2673,14 @@ def conversation_capabilities(cfg: dict) -> dict:
                 entry["preapproved_actions"] = sorted(
                     CONVERSATION_PREAPPROVED_ACTIONS.intersection(operation.permitted_actions)
                 )
+            if operation.name == "local-model":
+                try:
+                    policy = local_model_policy_for_release(operation, cfg)
+                except (OSError, ValueError, TypeError, KeyError):
+                    continue
+                entry["parameter_schema"] = 1
+                if policy.preapproved:
+                    entry["preapproved_actions"] = list(operation.permitted_actions)
             advertised.append(entry)
     return {
         "schema": 1,

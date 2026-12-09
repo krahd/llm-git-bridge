@@ -55,7 +55,15 @@ def check_request(path):
     trusted = d.get("trusted_operation")
     command = d.get("command")
     if trusted is not None:
-        if command is not None or not isinstance(trusted, dict) or set(trusted) != {"name", "action"} or any(not isinstance(v, str) for v in trusted.values()):
+        if isinstance(trusted, dict) and trusted.get("name") == "local-model":
+            if (command is not None or set(trusted) != {"name", "action", "parameters"}
+                    or trusted.get("action") not in ("status", "generate")
+                    or type(trusted["parameters"]) is not dict
+                    or trusted["parameters"].get("action") != trusted["action"]
+                    or type(trusted["parameters"].get("schema")) is not int
+                    or trusted["parameters"]["schema"] != 1):
+                raise CheckError("invalid typed local-model operation")
+        elif command is not None or not isinstance(trusted, dict) or set(trusted) != {"name", "action"} or any(not isinstance(v, str) for v in trusted.values()):
             raise CheckError("invalid trusted_operation (or combined shell command)")
         opid = d.get("operation_id")
         if not isinstance(opid, str) or not ID_RE.fullmatch(opid):

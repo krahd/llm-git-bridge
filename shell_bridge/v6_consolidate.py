@@ -411,6 +411,7 @@ def verify_release(plan: dict) -> dict:
     # artifacts, their bytes must nevertheless be intact before cutover.
     optional = {
         "conversation_workflows_sha256": "conversation_workflows.py",
+        "local_model_sha256": "local_model.py",
         "v6_consolidate_sha256": "v6_consolidate.py",
         "operator_stage_sha256": "operator_stage.py",
         "maintenance_app_info_sha256": "Local Executor Maintenance.app/Contents/Info.plist",

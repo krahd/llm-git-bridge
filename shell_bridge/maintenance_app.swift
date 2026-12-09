@@ -130,6 +130,11 @@ private struct ReleaseIdentity {
                   sha(data) == expected else { report("Artifact verification failed: " + relative); return nil }
             if relative.hasSuffix(".plist") { plists[relative] = data }
         }
+        if manifest["local_model_sha256"] != nil || cfg["local_model_policy"] != nil {
+            guard let expected = manifest["local_model_sha256"] as? String, hex(expected, 64),
+                  let data = read(base.appendingPathComponent("local_model.py"), anchor: home, limit: 1024 * 1024, report: report),
+                  sha(data) == expected else { report("Local model artifact verification failed"); return nil }
+        }
         guard let infoBytes = plists["Local Executor Maintenance.app/Contents/Info.plist"],
               let info = plist(infoBytes), let launchBytes = plists["launchagent.plist"], let launch = plist(launchBytes),
               let python = manifest["maintenance_python_path"] as? String, python.hasPrefix("/"),

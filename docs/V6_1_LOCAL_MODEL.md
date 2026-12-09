@@ -30,3 +30,18 @@ native enrolment, installed manifest binding or maintenance update proposals.
 Those remain release gates. Hosted tests use fake transport and actual fixed
 HTTP client calls against mocks, not real inference. Do not report live Qwen
 acceptance or feature installation from the tests.
+
+## Dispatcher candidate
+
+The subsequent integration binds a typed trusted_operation named local-model with
+status/generate action and parameters containing the schema-1 request to the
+existing bridge journal. Request identity includes the enrolled policy digest and
+all typed fields. It accepts no raw stdin or arbitrary command. The worker is
+manifest-pinned in a versioned release and the private config bytes must match
+the manifest; only a separately reviewed local-model policy and owner-reviewed
+local-only service policy permit use. A fixed Seatbelt profile restricts worker
+network to Ollama loopback and prohibits writes; the worker has a clean environment
+and no access to agent repository code. The existing outer process timeout and
+single-daemon model lock apply. No automatic registration is added here, so a
+normal installation still does not advertise the capability. The native owner
+profile enrolment and actual local-service qualification are still required.
