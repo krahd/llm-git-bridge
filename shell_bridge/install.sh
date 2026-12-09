@@ -339,6 +339,8 @@ cp "$SCRIPT_DIR/trusted_operations.py" "$INSTALL_DIR/trusted_operations.py"
 cp "$SCRIPT_DIR/bridge_mailbox_inspector.py" "$INSTALL_DIR/bridge_mailbox_inspector.py"
 cp "$SCRIPT_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/ssh_pinned_helper.py"
 cp "$SCRIPT_DIR/conversation_workflows.py" "$INSTALL_DIR/conversation_workflows.py"
+cp "$SCRIPT_DIR/local_model.py" "$INSTALL_DIR/local_model.py"
+chmod 700 "$INSTALL_DIR/local_model.py"
 cp "$SCRIPT_DIR/v6_consolidate.py" "$INSTALL_DIR/v6_consolidate.py"
 cp "$SCRIPT_DIR/operator_stage.py" "$INSTALL_DIR/operator_stage.py"
 cp "$SCRIPT_DIR/operator_quiescence.py" "$INSTALL_DIR/operator_quiescence.py"
@@ -471,6 +473,44 @@ if os.environ.get("REGISTER_CONVERSATION_WORKFLOWS") == "1":
     # Only filesystem capacity and fixed local health reads are preapproved.
     # Git-derived inspections and source execution retain native approval.
     cfg["preapproved_conversation_inspection"]=True
+    # The model descriptor is inert until a separate private native-reviewed
+    # profile exists. Upgrade only the previously pinned helper identity;
+    # the operator profile remains outside the immutable release config.
+    model=Path(install_dir)/"local_model.py"
+    if model.is_symlink() or not model.is_file() or model.resolve().is_relative_to(root):
+        raise SystemExit("invalid installed local-model helper")
+    old_model=ops.get("local-model")
+    if old_model is not None:
+        if (not isinstance(old_model,dict) or
+                old_model.get("permitted_roots")!=[str(root)] or
+                old_model.get("permitted_actions")!=["status","generate"] or
+                type(cfg.get("local_model_profile_schema")) is not int or
+                cfg["local_model_profile_schema"]!=1):
+            raise SystemExit("conflicting local-model descriptor; reconcile independently")
+        old_exec=Path(old_model.get("executable",""))
+        old_release=old_exec.parent
+        release_parent=Path.home()/".local/share/local-executor-bridge-releases"
+        if (old_exec.name!="local_model.py" or old_release.parent!=release_parent or
+                len(old_release.name)!=40 or any(c not in "0123456789abcdef" for c in old_release.name)
+                or old_exec.resolve()!=old_exec or not old_exec.is_file() or
+                old_exec.is_relative_to(root) or old_exec.stat().st_size>1024*1024):
+            raise SystemExit("existing local-model helper is not a pinned release")
+        old_manifest=json.load(open(old_release/"install-manifest.json",encoding="utf-8"))
+        old_digest=hashlib.sha256(old_exec.read_bytes()).hexdigest()
+        if (old_manifest.get("source_commit")!=old_release.name or
+                old_manifest.get("local_model_sha256")!=old_digest or
+                old_model.get("executable_sha256")!=old_digest):
+            raise SystemExit("existing local-model helper identity changed")
+    elif "local_model_profile_schema" in cfg:
+        raise SystemExit("orphaned model profile schema; reconcile independently")
+    ops["local-model"]={
+        "executable":str(model),
+        "executable_sha256":hashlib.sha256(model.read_bytes()).hexdigest(),
+        "permitted_roots":[str(root)],
+        "permitted_actions":["status","generate"],
+    }
+    cfg["trusted_operations"]=ops
+    cfg["local_model_profile_schema"]=1
 # An opt-in operator-owned, host-pinned SSH policy may register a fixed,
 # no-arbitrary-command remote status helper. No host or command is chosen by
 # the agent's request.
@@ -623,6 +663,7 @@ install_dir=os.path.dirname(manifest_path)
 manifest.update({
     'workspace_retirement_sha256':sha256(os.path.join(install_dir,'workspace_retirement.py')),
     'conversation_workflows_sha256':sha256(os.path.join(install_dir,'conversation_workflows.py')),
+    'local_model_sha256':sha256(os.path.join(install_dir,'local_model.py')),
     'v6_consolidate_sha256':sha256(os.path.join(install_dir,'v6_consolidate.py')),
     'operator_stage_sha256':sha256(os.path.join(install_dir,'operator_stage.py')),
     'operator_quiescence_sha256':sha256(os.path.join(install_dir,'operator_quiescence.py')),

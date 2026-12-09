@@ -131,6 +131,11 @@ private struct ReleaseIdentity {
                   sha(data) == expected else { report("Artifact verification failed: " + relative); return nil }
             if relative.hasSuffix(".plist") { plists[relative] = data }
         }
+        if manifest["local_model_sha256"] != nil || cfg["local_model_profile_schema"] != nil {
+            guard let expected = manifest["local_model_sha256"] as? String, hex(expected, 64),
+                  let data = read(base.appendingPathComponent("local_model.py"), anchor: home, limit: 1024 * 1024, report: report),
+                  sha(data) == expected else { report("Local model artifact verification failed"); return nil }
+        }
         guard let infoBytes = plists["Local Executor Maintenance.app/Contents/Info.plist"],
               let info = plist(infoBytes), let launchBytes = plists["launchagent.plist"], let launch = plist(launchBytes),
               let python = manifest["maintenance_python_path"] as? String, python.hasPrefix("/"),
@@ -237,6 +242,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Review worktree candidates", #selector(candidates)),
             ("Review recovery permissions", #selector(recoveryPermissions)),
             ("Keep in Applications", #selector(keepInApplications)),
+            ("Local model policy", #selector(localModelPolicy)),
             ("Review maintenance pause", #selector(pauseMaintenance)),
             ("Cancel hold / restore service", #selector(resumeMaintenance))
         ]
@@ -400,6 +406,73 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         NSApp.runModal(for: panel)
         panel.orderOut(nil)
         return decision.approved
+    }
+
+    @objc private func localModelPolicy() {
+        let choice = NSAlert()
+        choice.messageText = "Local model capability"
+        choice.informativeText = "Review exact installed local models and bounded inference policy, or disable future model requests. No model is downloaded or removed."
+        choice.addButton(withTitle: "Review enrolment")
+        choice.addButton(withTitle: "Review disable")
+        choice.addButton(withTitle: "Reconcile interrupted run")
+        choice.addButton(withTitle: "Cancel")
+        let selection = choice.runModal()
+        if selection == .alertThirdButtonReturn { reconcileLocalModel(); return }
+        guard selection == .alertFirstButtonReturn || selection == .alertSecondButtonReturn else { return }
+        let action = selection == .alertFirstButtonReturn ? "enable" : "disable"
+        let args = ["--profile-action", action]
+        process(stageScript, ["local-model-profile-preview"] + args) { status, report in
+            guard status == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "local_model_profile_review",
+                  value["action"] as? String == action,
+                  value["release_commit"] as? String == self.release.commit,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no verified local-model profile review.")
+                return
+            }
+            let explanation = action == "enable" ?
+                "The exact local Ollama listener and disabled cloud policy were checked. Confirm the reviewed executable and that model tags will not be modified during inference. This authorises bounded requests for the listed models without repeated clicks. Prompts and results use the private bridge journal." :
+                "Disable future admissions. Existing admitted operations may finish; no model is removed."
+            guard self.review("Apply exact local-model policy?", explanation + "\n\n" + report) else { return }
+            self.process(self.stageScript, ["local-model-profile-apply"] + args + ["--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let bytes = response.data(using: .utf8),
+                      let applied = ReleaseIdentity.json(bytes),
+                      applied["status"] as? String == "local_model_profile_verified",
+                      applied["action"] as? String == action else {
+                    self.append("HOLD: profile application requires reconciliation; do not retry blindly.")
+                    return
+                }
+                self.append("Local-model policy verified. The bridge will advertise only the current enrolled policy.")
+            }
+        }
+    }
+
+    private func reconcileLocalModel() {
+        process(stageScript, ["local-model-reconcile-preview"]) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(bytes),
+                  value["kind"] as? String == "local_model_reconciliation_review",
+                  value["release_commit"] as? String == self.release.commit,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no proven terminal completion or independently restarted idle Ollama service. Preserve the attempt.")
+                return
+            }
+            guard self.review("Release the exact model admission hold?", report) else { return }
+            self.process(self.stageScript, ["local-model-reconcile-apply", "--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let data = response.data(using: .utf8),
+                      let applied = ReleaseIdentity.json(data),
+                      applied["status"] as? String == "local_model_reconciled",
+                      applied["history_preserved"] as? Bool == true,
+                      applied["replayed"] as? Bool == false else {
+                    self.append("HOLD: incomplete reconciliation; inspect evidence before retry.")
+                    return
+                }
+                self.append("Model admission hold released. Original inference was not replayed.")
+            }
+        }
     }
 
     @objc private func choosePlan() {
