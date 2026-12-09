@@ -508,13 +508,14 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func openProposedUpdate(_ sender: NSMenuItem) {
-        guard proposedUpdate() != nil else { refresh(); return }
+        guard let target = sender.representedObject as? String,
+              proposedUpdate() == target else { refresh(); return }
         // A deliberate local click opens the fixed sibling app. The proposal
         // cannot supply an app path or invoke a maintenance operation.
         let bundle = Bundle.main.bundleURL.deletingLastPathComponent()
             .appendingPathComponent("Local Executor Maintenance.app")
         let configuration = NSWorkspace.OpenConfiguration()
-        configuration.arguments = ["--review-update-proposal"]
+        configuration.arguments = ["--review-update-proposal", target]
         NSWorkspace.shared.openApplication(at: bundle, configuration: configuration) { _, error in
             if let error = error {
                 DispatchQueue.main.async { self.lastDecisionError = error.localizedDescription; self.refresh() }
@@ -570,6 +571,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let update = NSMenuItem(title: "Review proposed update " + String(target.prefix(12)) + "…",
                                     action: #selector(openProposedUpdate(_:)), keyEquivalent: "")
             update.target = self
+            update.representedObject = target
             menu.addItem(update)
         }
         if activeReview == nil, let req = records.first(where: {

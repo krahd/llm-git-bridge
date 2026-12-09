@@ -92,6 +92,9 @@ class ProposalTests(unittest.TestCase):
             self.assertEqual(preview["target_commit"], "c"*40)
             self.assertFalse(preview["service_changes"])
             ci.assert_called_once_with("c"*40)
+            with self.assertRaisesRegex(operator_stage.v6.Hold, "target changed"):
+                operator_stage.preview_update_proposal(self.home, None, self.cfg, "d"*40)
+            ci.assert_called_once_with("c"*40)
             with patch.object(operator_stage, "canonical_sha", return_value="d"*40):
                 with self.assertRaises(operator_stage.v6.Hold):
                     operator_stage.preview_update_proposal(self.home, None, self.cfg)

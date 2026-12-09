@@ -244,7 +244,8 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Keep in Applications", #selector(keepInApplications)),
             ("Local model policy", #selector(localModelPolicy)),
             ("Review maintenance pause", #selector(pauseMaintenance)),
-            ("Cancel hold / restore service", #selector(resumeMaintenance))
+            ("Cancel hold / restore service", #selector(resumeMaintenance)),
+            ("Review proposed update", #selector(reviewLatestProposal))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
@@ -274,8 +275,11 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         if ReleaseIdentity.canonical(entry.path) != verified.bundle.path {
             append("Prepare and migrate release includes updating the single persistent Applications entry.")
         }
-        if CommandLine.arguments == [CommandLine.arguments[0], "--review-update-proposal"] {
-            DispatchQueue.main.async { self.reviewProposedUpdate() }
+        if CommandLine.arguments.count == 3,
+           CommandLine.arguments[1] == "--review-update-proposal",
+           ReleaseIdentity.hex(CommandLine.arguments[2], 40) {
+            let target = CommandLine.arguments[2]
+            DispatchQueue.main.async { self.reviewProposedUpdate(expectedCommit: target) }
         }
     }
 
@@ -313,15 +317,20 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         process(controller, ["census"])
     }
 
-    private func reviewProposedUpdate() {
-        process(stageScript, ["preview-update-proposal"]) { status, report in
+    @objc private func reviewLatestProposal() { reviewProposedUpdate(expectedCommit: nil) }
+
+    private func reviewProposedUpdate(expectedCommit: String?) {
+        var arguments = ["preview-update-proposal"]
+        if let expectedCommit { arguments += ["--expected", expectedCommit] }
+        process(stageScript, arguments) { status, report in
             guard status == 0, let bytes = report.data(using: .utf8),
                   let value = ReleaseIdentity.json(bytes),
                   value["kind"] as? String == "verified_update_proposal",
                   value["current_commit"] as? String == self.release.commit,
                   value["service_changes"] as? Bool == false,
                   let target = value["target_commit"] as? String,
-                  ReleaseIdentity.hex(target, 40) else {
+                  ReleaseIdentity.hex(target, 40),
+                  expectedCommit == nil || expectedCommit == target else {
                 self.append("HOLD: no currently eligible advisory update proposal.")
                 return
             }

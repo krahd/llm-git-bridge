@@ -1020,7 +1020,7 @@ def model_reconcile(home, cfg_path, cfg, fingerprint=None):
         gate.close()
 
 
-def preview_update_proposal(home, cfg_path, cfg):
+def preview_update_proposal(home, cfg_path, cfg, expected=None):
     import bridge
     import time
     state, identity = bridge.update_proposal_context(cfg)
@@ -1065,6 +1065,7 @@ def preview_update_proposal(home, cfg_path, cfg):
          and result.get("exit_code") == 0 and result.get("service_changes") is False,
          "advisory update proposal has no verified terminal receipt")
     target = record["target_commit"]
+    need(expected is None or expected == target, "proposed target changed since menu selection")
     need(canonical_sha() == target, "proposed release is not exact canonical main")
     require_deployment_ci(target)
     return {"kind": "verified_update_proposal", "proposal_id": rid,
@@ -1097,7 +1098,7 @@ def main(argv: list[str] | None = None) -> int:
     home = Path.home().resolve()
     cfg_path, cfg = read_current_config(home)
     if args.command == "preview-update-proposal":
-        print(json.dumps(preview_update_proposal(home, cfg_path, cfg), sort_keys=True))
+        print(json.dumps(preview_update_proposal(home, cfg_path, cfg, args.expected), sort_keys=True))
         return 0
     if args.command in ("local-model-reconcile-preview", "local-model-reconcile-apply"):
         if args.command == "local-model-reconcile-apply":
