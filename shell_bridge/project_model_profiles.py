@@ -94,7 +94,16 @@ def runtime_identity():
                 st = parent.lstat()
                 require(stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.getuid()) and
                         not st.st_mode & 0o022, "unsafe runtime ancestor")
-            return {"path": str(target), "sha256": sha(read_exact(target, MAX_RUNTIME, runtime=True))}
+            digest = sha(read_exact(target, MAX_RUNTIME, runtime=True))
+            # Query only the independently installed binary, never source code.
+            version = subprocess.run([str(target), "--version"], env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                                     capture_output=True, timeout=10, check=True)
+            match = re.fullmatch(rb"v([0-9]+)\.([0-9]+)\.([0-9]+)\n?", version.stdout)
+            require(match and (int(match[1]), int(match[2])) >= (22, 13),
+                    "Node 22.13+ stable permission mode is required")
+            require(sha(read_exact(target, MAX_RUNTIME, runtime=True)) == digest,
+                    "Node runtime changed during verification")
+            return {"path": str(target), "sha256": digest}
     raise ValueError("independently installed Node runtime unavailable")
 
 

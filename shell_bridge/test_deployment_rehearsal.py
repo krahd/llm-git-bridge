@@ -182,7 +182,9 @@ exit 98
     # Deliberate mutations are confined to the new disposable release.
     candidate_helper = release/"conversation_workflows.py"
     candidate_config = HOME/".config/local-executor-bridge-releases"/HEAD/"config.json"
-    for artifact in (candidate_helper,candidate_config,plan_path,release/"operator_quiescence.py",release/"operator_retirement.py",release/"Retire One Workspace.command"):
+    for artifact in (candidate_helper,candidate_config,plan_path,release/"operator_quiescence.py",release/"operator_retirement.py",release/"Retire One Workspace.command",
+                     release/"project_model_protocol.py",release/"project_model_profiles.py",
+                     release/"project_model_broker.py"):
         data = artifact.read_bytes()
         try:
             artifact.write_bytes(data+b"\n")

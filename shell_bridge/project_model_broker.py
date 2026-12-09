@@ -291,14 +291,19 @@ def driver_argv(bridge, home, agent_root, bundle, record):
     # ordinary OS/runtime libraries. The Node permission model further
     # limits JavaScript filesystem access to the sealed bundle.
     roots = [Path("/System"), Path("/usr/lib"), Path("/usr/share"),
-             Path("/private/var/db/dyld"), Path("/private/var/db/timezone"), runtime.parent.parent]
+             Path("/private/var/db/dyld"), Path("/private/var/db/timezone")]
+    # A standalone /usr/local/bin/node must not grant all of /usr/local.
+    if runtime.parent in (Path("/usr/local/bin"), Path("/opt/homebrew/bin")):
+        roots.append(runtime.parent.parent / "lib")
+    else:
+        roots.append(runtime.parent.parent)
     if runtime.is_relative_to(Path("/opt/homebrew/Cellar")):
         roots.append(Path("/opt/homebrew/Cellar"))
     if runtime.is_relative_to(Path("/usr/local/Cellar")):
         roots.append(Path("/usr/local/Cellar"))
     for root in roots:
         parts.append(f'(allow file-read-data (subpath "{esc(str(root))}"))')
-    for node in ("/dev/null", "/dev/urandom", "/dev/random", "/private/etc/localtime", "/usr/bin/env"):
+    for node in ("/dev/null", "/dev/urandom", "/dev/random", "/private/etc/localtime", "/usr/bin/env", str(runtime)):
         parts.append(f'(allow file-read-data (literal "{node}"))')
     parts.extend(["(deny process-exec)",
                   '(allow process-exec (literal "/usr/bin/env"))',

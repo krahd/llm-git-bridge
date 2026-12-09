@@ -1,5 +1,6 @@
 """Real Seatbelt + Node permission checks for offline project code."""
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -18,12 +19,16 @@ class ProjectSandboxTests(unittest.TestCase):
     def test_actual_driver_cannot_read_unreviewed_data_write_spawn_or_use_loopback(self):
         node = shutil.which("node")
         if node is None:
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                self.fail("direct hosted Mac sandbox test requires Node")
             self.skipTest("optional independently installed Node runtime absent")
         runtime = Path(node).resolve()
         version = subprocess.run([str(runtime), "--version"], capture_output=True, text=True,
                                  timeout=10, check=True).stdout.strip()
-        if int(version.lstrip("v").split(".")[0]) < 22:
-            self.skipTest("Node 22+ required for project capability")
+        if tuple(map(int, version.lstrip("v").split(".")[:2])) < (22, 13):
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                self.fail("direct hosted Mac sandbox test requires Node 22.13+")
+            self.skipTest("Node 22.13+ required for project capability")
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside, socket.socket() as listener:
             home = Path(tmp).resolve()
             root = home / "repo"
