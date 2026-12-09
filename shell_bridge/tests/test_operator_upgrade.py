@@ -141,6 +141,39 @@ class UpgradeTests(unittest.TestCase):
         self.assertTrue(self.old.marker.exists())
         self.host.launchctl.assert_not_called()
 
+    def test_sealed_inverse_requires_positive_kernel_locks_and_original_hold(self):
+        self.hold.begin()
+        run = self.home / "run"
+        self.old.unowned_locks = MagicMock()
+        with patch.object(v6, "recovery_snapshot", return_value=({"fingerprint": "a"*64}, [])) as snapshot:
+            step, evidence = q.sealed_source_recovery(self.hold, run, ["rollback_prepared"], True)
+            self.assertEqual(step, "sealed_rollback")
+            self.assertEqual(evidence["fingerprint"], "a"*64)
+            self.old.unowned_locks.assert_called_once()
+            snapshot.assert_called_once_with(run, self.home, self.host, held_upgrade=self.hold)
+            for names, present in [(["rollback_prepared"], False),
+                                   (["rollback_prepared", "point_of_no_automatic_return"], True),
+                                   (["rollback_prepared", "rollback_begin"], True)]:
+                with self.assertRaises(v6.Hold):
+                    q.sealed_source_recovery(self.hold, run, names, present)
+            snapshot.assert_called_once()
+        self.host.launchctl.assert_not_called()
+        self.assertFalse(self.hold._recovery_locks_held)
+        self.assertTrue(self.old.marker.exists())
+
+    def test_restore_intent_cannot_be_replayed(self):
+        self.hold.begin()
+        run = self.home / "run"
+        run.mkdir()
+        (run / "rollback-started.json").write_text("{}")
+        q.create_private(self.hold.active / "restore-source-intent.json",
+                         q.canonical(q.restore_source_intent(self.hold, run)))
+        step, evidence = q.sealed_source_recovery(
+            self.hold, run, ["rollback_prepared", "rollback_filesystem_restored"], True)
+        self.assertEqual(step, "verify_restored_source")
+        self.assertIsNone(evidence)
+        self.host.launchctl.assert_not_called()
+
     def test_config_delta_is_type_exact_and_rejects_unknown_or_identity_changes(self):
         new = dict(self.cfg, max_active_requests=2)
         delta = stage.activation_config_delta(self.cfg, new)

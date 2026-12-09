@@ -303,6 +303,7 @@ class Controller:
                  "keeper_pid": pid, "intent": intent, "events": events,
                  "marker_present": present}
         if action == "pause" and intent is None:
+            v6.require_no_quiescence(self.home)
             pid, admission = self.owner(None, False)
             facts.update(step="hold", keeper_pid=pid, admission=admission,
                          effect="Stop admitting new requests; let all admitted computations finish.")
@@ -445,6 +446,18 @@ class UpgradeHold:
         self.active = self.vault / "active"
         self.intent = None
         self.raw = None
+        self._recovery_locks_held = False
+
+    @contextmanager
+    def recovery_locks(self):
+        need(not self._recovery_locks_held, "nested inverse lock acquisition")
+        self.validate_marker()
+        with self.old.unowned_locks():
+            self._recovery_locks_held = True
+            try:
+                yield
+            finally:
+                self._recovery_locks_held = False
 
     def begin(self):
         v6.require_no_quiescence(self.home)
@@ -583,8 +596,13 @@ class UpgradeHold:
 
     def archive(self):
         self.validate_intent()
-        need(not os.path.lexists(self.old.marker) and (self.active / "released.json").is_file(),
+        need(not os.path.lexists(self.old.marker) and os.path.lexists(self.active / "released.json"),
              "cannot archive before verified admission release")
+        receipt = v6._decode_recovery(private_read(self.active / "released.json"))
+        need(set(receipt) == {"keeper_pid", "intent_sha256"} and
+             receipt["intent_sha256"] == v6.sha256(self.raw) and
+             type(receipt["keeper_pid"]) is int and receipt["keeper_pid"] > 0,
+             "invalid admission release receipt")
         archived = self.vault / ("completed-" + self.intent["nonce"])
         need(not os.path.lexists(archived), "upgrade archive already exists")
         self.active.rename(archived)
@@ -666,6 +684,58 @@ def upgrade_release_record(hold, ctl, pid):
             "intent_sha256": v6.sha256(hold.raw)}
 
 
+
+def restored_source_stopped(hold):
+    """Positive stopped original registration after a sealed inverse."""
+    hold.validate_marker()
+    hold.old.validate_paths()
+    report = v6.census(hold.home, hold.old.host, queues=True)
+    services = report["services"]
+    registrations = report["registrations"]
+    need(len(registrations) == 1 and registrations[0].get("label") == KEEPER and
+         registrations[0].get("file") == str(hold.old.registration) and
+         registrations[0].get("plist_sha256") == v6.sha256(hold.old.release["plist_raw"]) and
+         not report["unregistered_daemons"] and not report["daemon_processes"] and
+         not report["approval_apps"] and
+         all(not svc["loaded"] for svc in services.values()) and
+         hold.old.host.disabled_labels().get(KEEPER) is True,
+         "original registration is not the sole stopped, disabled owner")
+    hold.old.clean_work(report)
+    return report
+
+
+def restore_source_intent(hold, run):
+    return {"schema": 1, "kind": "restore_original_owner",
+            "intent_sha256": v6.sha256(hold.raw), "migration_run": str(run),
+            "source_commit": hold.old.plan["release_commit"],
+            "source_manifest_sha256": hold.old.release["manifest_sha256"]}
+
+
+def sealed_source_recovery(hold, run, names, present):
+    """Classify only the sealed pre-bootstrap inverse and its exact restoration."""
+    need(run is not None, "sealed recovery requires its exact migration run")
+    need("point_of_no_automatic_return" not in names and "bootstrapped" not in names and
+         "complete" not in names, "target bootstrap may have occurred; no inverse is safe")
+    restore_path = hold.active / "restore-source-intent.json"
+    if names[-1] == "rollback_prepared":
+        need(present, "sealed inverse requires the original admission hold")
+        need(not os.path.lexists(restore_path), "unexpected original-owner restoration intent")
+        with hold.recovery_locks():
+            recovery, _ = v6.recovery_snapshot(run, hold.home, hold.old.host, held_upgrade=hold)
+        return "sealed_rollback", recovery
+    need(names[-1] == "rollback_filesystem_restored" and
+         os.path.lexists(run / "rollback-started.json"),
+         "incomplete inverse; preserve all evidence")
+    if os.path.lexists(restore_path):
+        need(private_read(restore_path) == canonical(restore_source_intent(hold, run)),
+             "original-owner restoration intent changed")
+        return "verify_restored_source", None
+    need(present, "original-owner restoration requires the admission hold")
+    with hold.old.unowned_locks():
+        report = restored_source_stopped(hold)
+    return "restore_original", {"census_fingerprint": report["fingerprint"]}
+
+
 def upgrade_reconciliation_preview(hold):
     """Only prove cancellation before mutation or completion of an exact owner.
 
@@ -681,6 +751,7 @@ def upgrade_reconciliation_preview(hold):
     release_file = hold.active / "release-intent.json"
     prior_release = (v6._decode_recovery(private_read(release_file))
                      if os.path.lexists(release_file) else None)
+    recovery = None
     if "service_mutation_intent" not in names:
         v6.require_reconciled_runs(hold.home)
         ctl = hold.old
@@ -688,6 +759,23 @@ def upgrade_reconciliation_preview(hold):
         pid, admission = ctl.owner(hold.intent, present)
         need(pid == hold.intent["initial_pid"], "original owner changed before recovery")
         step = "cancel_before_mutation"
+    elif "point_of_no_automatic_return" not in names:
+        step, recovery = sealed_source_recovery(hold, run, names, present)
+        ctl = hold.old
+        if step == "verify_restored_source":
+            ctl.validate_paths()
+            pid, admission = ctl.owner(hold.intent, present)
+            need(pid != hold.intent["initial_pid"] and
+                 ((present and admission == "drained") or
+                  (not present and admission == "open" and prior_release is not None)),
+                 "original owner restoration is unproven; never replay bootstrap")
+            if present:
+                report, _ = ctl.strict_census()
+                ctl.clean_work(report)
+            step = "finish_restored_source"
+        else:
+            need(prior_release is None, "unexpected release intent before restoration")
+            pid = None
     else:
         need(run is not None and "point_of_no_automatic_return" in names and
              "rollback_prepared" in names and not any(n in names for n in
@@ -713,7 +801,7 @@ def upgrade_reconciliation_preview(hold):
             need(prior_release is not None, "missing marker without reviewed release intent")
         step = "finish_verified_target"
     if prior_release is not None:
-        need(prior_release == upgrade_release_record(hold, ctl, pid),
+        need(pid is not None and prior_release == upgrade_release_record(hold, ctl, pid),
              "prior admission release intent differs from verified owner")
     released_path = hold.active / "released.json"
     if os.path.lexists(released_path):
@@ -725,7 +813,13 @@ def upgrade_reconciliation_preview(hold):
               "commit": ctl.plan["release_commit"], "manifest_sha256": ctl.release["manifest_sha256"],
               "intent_sha256": v6.sha256(hold.raw), "marker_present": present,
               "migration_run": str(run) if run else None, "events_sha256": events_digest,
-              "effect": "Verify the exact existing owner, release only this admission hold, preserve every journal; no service replay."}
+              "recovery": recovery,
+              "effect": (
+                  "Reverse only the sealed pre-bootstrap filesystem changes; keep all services disabled and the hold intact."
+                  if step == "sealed_rollback" else
+                  "Restore only the exact original disabled keeper under its existing hold; no admission release until independently reviewed."
+                  if step == "restore_original" else
+                  "Verify the exact existing owner, release only this admission hold, preserve every journal; no service replay.")}
     result["fingerprint"] = v6.sha256(canonical(result))
     return result, ctl, run
 
@@ -738,6 +832,31 @@ def reconcile_upgrade(home, expected, host, fingerprint=None):
         if fingerprint is None:
             return review
         need(review["fingerprint"] == fingerprint, "exact upgrade reconciliation review changed")
+        if review["step"] == "sealed_rollback":
+            with hold.recovery_locks():
+                hold.validate_marker()
+                v6._rollback_locked(run, home, host, review["recovery"]["fingerprint"],
+                                    held_upgrade=hold)
+            return {"status": "upgrade_rollback_filesystem_restored", "hold_retained": True,
+                    "next": "review exact original-owner restoration"}
+        if review["step"] == "restore_original":
+            # Record intent before either launchctl action. A failure after
+            # this point is never retried by this controller.
+            with hold.old.unowned_locks():
+                current = restored_source_stopped(hold)
+                need(current["fingerprint"] == review["recovery"]["census_fingerprint"],
+                     "stopped owner changed since restoration review")
+                create_private(hold.active / "restore-source-intent.json",
+                               canonical(restore_source_intent(hold, run)))
+            hold.validate_marker()
+            hold.old.validate_paths()
+            host.launchctl("enable", f"gui/{host.uid}/{KEEPER}")
+            host.launchctl("bootstrap", f"gui/{host.uid}", str(hold.old.registration))
+            pid, admission = hold.old.owner(hold.intent, True)
+            need(pid != hold.intent["initial_pid"] and admission == "drained",
+                 "original owner has not acknowledged the hold")
+            return {"status": "upgrade_original_owner_restored", "keeper_pid": pid,
+                    "hold_retained": True, "next": "review admission release"}
         pid = review["keeper_pid"]
         record = upgrade_release_record(hold, ctl, pid)
         path = hold.active / "release-intent.json"

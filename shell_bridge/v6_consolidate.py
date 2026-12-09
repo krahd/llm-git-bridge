@@ -1246,9 +1246,19 @@ def seal_prebootstrap_recovery(run_dir: Path, home: Path, plan: dict,
     log.event("rollback_prepared")
 
 
-def recovery_snapshot(run_dir: Path, home: Path, host: Host) -> tuple[dict, list[dict]]:
+def recovery_snapshot(run_dir: Path, home: Path, host: Host, *,
+                      held_upgrade=None) -> tuple[dict, list[dict]]:
     verify_operator_context(host)
     home = home.resolve()
+    owned_lock_pid = None
+    if held_upgrade is not None:
+        from operator_quiescence import UpgradeHold, upgrade_run
+        if (type(held_upgrade) is not UpgradeHold or held_upgrade.home != home or
+                held_upgrade.old.host is not host or not held_upgrade._recovery_locks_held or
+                upgrade_run(held_upgrade)[0] != run_dir):
+            raise Hold("sealed inverse lacks exact held upgrade kernel lock proof")
+        held_upgrade.validate_marker()
+        owned_lock_pid = "p" + str(os.getpid())
     vault = recovery_vault(home)
     if run_dir.parent != vault or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", run_dir.name):
         raise Hold("not an exact managed recovery run")
@@ -1304,8 +1314,8 @@ def recovery_snapshot(run_dir: Path, home: Path, host: Host) -> tuple[dict, list
     for directory in (Path("/tmp") / f"chatgpt-shell-bridge-{host.uid}",
                       home / ".local/state/local-executor-bridge-locks",
                       host.user_temp_dir() / f"chatgpt-shell-bridge-{host.uid}"):
-        if host.lock_holders(directory):
-            raise Hold("bridge lock still held")
+        if any(pid != owned_lock_pid for pid in host.lock_holders(directory)):
+            raise Hold("bridge lock still held by another process")
     actions = _validated_inverse_actions(run_dir, home, plan, before, release,
                                         evidence["recovery-actions.jsonl"])
     fingerprint = sha256((sha256(events_raw) + sha256(seal_raw) +
@@ -1323,9 +1333,18 @@ def rollback(run_dir: Path, home: Path, host: Host, fingerprint: str | None = No
         _rollback_locked(run_dir, home, host, fingerprint)
 
 
-def _rollback_locked(run_dir: Path, home: Path, host: Host, fingerprint: str | None) -> None:
-    require_no_quiescence(home)
-    review, actions = recovery_snapshot(run_dir, home, host)
+def _rollback_locked(run_dir: Path, home: Path, host: Host, fingerprint: str | None, *,
+                     held_upgrade=None) -> None:
+    if held_upgrade is None:
+        require_no_quiescence(home)
+    else:
+        from operator_quiescence import UpgradeHold, upgrade_run
+        if (type(held_upgrade) is not UpgradeHold or held_upgrade.home != home or
+                held_upgrade.old.host is not host or upgrade_run(held_upgrade)[0] != run_dir):
+            raise Hold("invalid exact-release upgrade recovery")
+        held_upgrade.validate_marker()
+    review, actions = recovery_snapshot(run_dir, home, host, **(
+        {"held_upgrade": held_upgrade} if held_upgrade is not None else {}))
     if fingerprint != review["fingerprint"]:
         raise Hold("recovery review fingerprint is missing or stale")
     log = RunLog(run_dir)
@@ -1371,7 +1390,17 @@ def _rollback_locked(run_dir: Path, home: Path, host: Host, fingerprint: str | N
             _exact_file(target, action["sha256"])
             if _exists(source):
                 raise Hold("original registration path occupied during recovery")
-            os.link(target, source, follow_symlinks=False)
+            # Restore independent bytes, not a hardlink to the preserved
+            # archive. A live registration must have a single link.
+            raw = _owned_regular(target, 1 << 16)
+            if sha256(raw) != action["sha256"]:
+                raise Hold("archived registration changed during inverse")
+            fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            _exact_file(source, action["sha256"])
             _fsync_dir(source.parent)
         log.event("rollback_step", kind=kind, path=action.get("path") or action.get("source"))
     log.event("rollback_filesystem_restored",
