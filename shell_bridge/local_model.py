@@ -188,6 +188,7 @@ def request_identity(raw, policy):
 # The transport has no destination argument, proxy, redirect, path or
 # arbitrary method. The caller MUST also enforce an outer process deadline.
 _ROUTES = {"tags": ("GET", "/api/tags"), "version": ("GET", "/api/version"),
+           "status": ("GET", "/api/status"), "show": ("POST", "/api/show"),
            "chat": ("POST", "/api/chat")}
 
 
@@ -226,6 +227,30 @@ def _ollama_json(route, body, deadline):
         conn.close()
 
 
+def require_local_service(transport, deadline):
+    # Ollama exposes the effective cloud policy, including both environment
+    # and server config, on /api/status. Missing support is not proof of
+    # local-only operation. Do not probe by submitting an actual cloud request.
+    status = transport("status", None, deadline)
+    cloud = status.get("cloud") if type(status) is dict else None
+    require(type(cloud) is dict and cloud.get("disabled") is True
+            and cloud.get("source") in ("env", "config", "both"),
+            "Ollama must report cloud inference disabled")
+    return cloud["source"]
+
+
+def require_local_model_details(transport, name, deadline):
+    details = transport("show", {"model": name}, deadline)
+    require(type(details) is dict and not details.get("remote_host")
+            and not details.get("remote_model") and not details.get("error")
+            and type(details.get("details")) is dict,
+            "model metadata does not identify an eligible local model")
+    # Reject explicit remote markers even in successful /api/show responses.
+    nested = details["details"]
+    require(not nested.get("remote_host") and not nested.get("remote_model"),
+            "model metadata identifies a remote model")
+
+
 def enrolled_inventory(tags, policy):
     require(type(tags) is dict and type(tags.get("models")) is list, "invalid local model inventory")
     entries = tags["models"]
@@ -250,19 +275,23 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json):
     reject remote markers and changed tags, but cannot prove that another
     process did not change a tag during inference or that Ollama cannot
     proxy upstream. Enrolment/acceptance must establish local-only service
-    policy independently. No automatic retry of a timed-out inference.
+    policy independently. Require the service's effective cloud-disabled
+    report before and after inference. No automatic retry of a timed-out inference.
     """
     request = validate_request(raw, policy)
     start = time.monotonic()
     deadline = start + policy.max_seconds
     before = enrolled_inventory(transport("tags", None, deadline), policy)
     identity = request_identity(request, policy)
+    cloud_source = require_local_service(transport, deadline)
     if request["action"] == "status":
         return {"schema": 1, "action": "status", "policy_sha256": policy.identity,
-                "request_sha256": identity, "models": before}
+                "request_sha256": identity, "models": before,
+                "cloud_disabled": True, "cloud_policy_source": cloud_source}
     name, digest = request["model"], request["digest"]
     require(any(x["model"] == name and x["digest"] == digest for x in before),
             "enrolled model missing, ambiguous, remote or changed")
+    require_local_model_details(transport, name, deadline)
     version = transport("version", None, deadline).get("version")
     require(type(version) is str and 0 < len(version) <= 128, "invalid Ollama version")
     payload = {
@@ -273,6 +302,8 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json):
     if request["thinking"] is not None:
         payload["think"] = request["thinking"]
     response = transport("chat", payload, deadline)
+    require(not response.get("remote_host") and not response.get("remote_model"),
+            "remote inference response refused")
     require(response.get("done") is True and response.get("model") == name,
             "incomplete or mismatched model response")
     message = response.get("message")
@@ -282,6 +313,9 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json):
     require(not message.get("tool_calls"), "tool execution not supported")
     require(len(content.encode("utf-8")) + len(thinking.encode("utf-8")) <= MAX_RESPONSE_BYTES,
             "model text exceeds limit")
+    require(require_local_service(transport, deadline) == cloud_source,
+            "Ollama cloud policy changed during inference")
+    require_local_model_details(transport, name, deadline)
     after = enrolled_inventory(transport("tags", None, deadline), policy)
     require(any(x["model"] == name and x["digest"] == digest for x in after),
             "enrolled model changed during inference; result not accepted")
@@ -296,7 +330,8 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json):
             "model exceeded requested output token budget")
     return {"schema": 1, "action": "generate", "policy_sha256": policy.identity,
             "request_sha256": identity, "model": name, "digest": digest,
-            "ollama_version": version, "context": request["context"],
+            "ollama_version": version, "cloud_disabled": True, "cloud_policy_source": cloud_source,
+            "context": request["context"],
             "max_tokens": request["max_tokens"], "thinking_setting": request["thinking"],
             "content": content, "thinking": thinking, "metrics": metrics,
             "elapsed_seconds": time.monotonic() - start}

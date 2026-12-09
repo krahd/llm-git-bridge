@@ -63,3 +63,17 @@ must pass for the exact revision before integration; actual operator-Mac
 native review, local-only-service proof, real local inference and post-run
 verification remain mandatory. No raw-shell loopback exception or service
 self-upgrade is introduced.
+
+## Effective cloud policy and real sandbox regression
+
+The candidate requires Ollama's effective `/api/status` report (`cloud.disabled`
+true and source env/config/both) at enrolment and before/after inference, plus
+local `/api/show` metadata and digest pre/post checks. Upstream Ollama source
+implements the effective policy from `OLLAMA_NO_CLOUD` and `disable_ollama_cloud`
+in server.json; older versions without the status route fail closed. This is a
+service report, not proof that an arbitrary malicious process at the loopback
+address cannot lie. Trust in the independently installed service and stable
+model store remains explicit. The worker's actual Seatbelt profile is exercised
+with disposable loopback listeners: only the selected port is reachable, and
+home/agent-root reads and writes are refused. The test substitutes an ephemeral
+port to avoid colliding with the user's real Ollama. Production always uses 11434.

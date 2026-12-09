@@ -842,8 +842,10 @@ def model_profile_preview(home, cfg_path, cfg, action):
     policy = None
     if action == "enable":
         import time
+        deadline = time.monotonic() + 10
+        cloud_source = local_model.require_local_service(local_model._ollama_json, deadline)
         models = local_model.local_inventory_for_review(
-            local_model._ollama_json("tags", None, time.monotonic() + 10))
+            local_model._ollama_json("tags", None, deadline))
         policy = local_model.ModelPolicy.parse({
             "schema": 1, "models": models, "max_context": 16384,
             "max_output_tokens": 2048, "max_prompt_bytes": 65536, "max_seconds": 240,
@@ -857,7 +859,8 @@ def model_profile_preview(home, cfg_path, cfg, action):
     report = {"kind": "local_model_profile_review", "action": action,
               "release_commit": commit, "previous": previous, "new": record,
               "existing_jobs_continue": True, "model_installation_changes": False,
-              "operator_attestation_required": action == "enable"}
+              "operator_attestation_required": action == "enable",
+              "cloud_policy_source": cloud_source if action == "enable" else None}
     report["fingerprint"] = hashlib.sha256(_canonical_json(report)).hexdigest()
     return report
 

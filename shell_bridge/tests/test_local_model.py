@@ -28,6 +28,10 @@ class LocalModelTests(unittest.TestCase):
         self.calls.append((route, body))
         if route == "tags":
             return {"models": [self.entry]}
+        if route == "status":
+            return {"cloud": {"disabled": True, "source": "env"}}
+        if route == "show":
+            return {"details": {"format": "gguf"}}
         if route == "version":
             return {"version": "fixture"}
         if route == "chat":
@@ -37,8 +41,8 @@ class LocalModelTests(unittest.TestCase):
 
     def test_generation_is_data_and_fixed_options(self):
         result = lm.execute(self.request, self.policy, transport=self.transport)
-        self.assertEqual([x[0] for x in self.calls], ["tags", "version", "chat", "tags"])
-        payload = self.calls[2][1]
+        self.assertEqual([x[0] for x in self.calls], ["tags", "status", "show", "version", "chat", "status", "show", "tags"])
+        payload = self.calls[4][1]
         self.assertEqual(payload, {"model": NAME, "messages": [{"role": "user", "content": "hello"}],
                                   "stream": False, "options": {"num_ctx": 8192, "num_predict": 128},
                                   "keep_alive": 0})
@@ -52,7 +56,7 @@ class LocalModelTests(unittest.TestCase):
         self.assertEqual(lm.execute({"schema": 1, "action": "status"}, self.policy,
                          transport=self.transport)["models"], [
                              {"model": NAME, "digest": DIGEST, "size": 123}])
-        self.assertEqual(self.calls, [("tags", None)])
+        self.assertEqual(self.calls, [("tags", None), ("status", None)])
 
     def test_rejects_untyped_or_overbroad_requests_before_transport(self):
         for change in ({"schema": True}, {"action": "pull"}, {"url": "http://example.org"},
@@ -66,7 +70,7 @@ class LocalModelTests(unittest.TestCase):
     def test_explicit_thinking_and_policy_identity(self):
         request = dict(self.request, thinking=False)
         lm.execute(request, self.policy, transport=self.transport)
-        self.assertIs(self.calls[2][1]["think"], False)
+        self.assertIs(self.calls[4][1]["think"], False)
         other = lm.ModelPolicy.parse(dict(self.raw_policy, allow_explicit_thinking=False))
         with self.assertRaises(lm.ModelPolicyError):
             lm.validate_request(request, other)
@@ -80,7 +84,7 @@ class LocalModelTests(unittest.TestCase):
             self.entry = entry
             with self.assertRaises(lm.ModelPolicyError):
                 lm.execute(self.request, self.policy, transport=self.transport)
-            self.assertEqual(self.calls[-1], ("tags", None))
+            self.assertEqual(self.calls[-1], ("status", None))
         duplicate = {"models": [self.entry, self.entry]}
         self.assertEqual(lm.enrolled_inventory(duplicate, self.policy), [])
 
@@ -102,6 +106,35 @@ class LocalModelTests(unittest.TestCase):
                 return dict(result, **delta) if route == "chat" else result
             with self.assertRaises(lm.ModelPolicyError):
                 lm.execute(self.request, self.policy, transport=transport)
+
+    def test_cloud_enabled_missing_or_malformed_service_policy_refused_before_chat(self):
+        for response in ({}, {"cloud": {"disabled": False, "source": "none"}},
+                         {"cloud": {"disabled": True, "source": "none"}},
+                         {"cloud": {"disabled": 1, "source": "env"}}):
+            def transport(route, body, deadline):
+                result = self.transport(route, body, deadline)
+                return response if route == "status" else result
+            self.calls.clear()
+            with self.assertRaisesRegex(lm.ModelPolicyError, "cloud inference disabled"):
+                lm.execute(self.request, self.policy, transport=transport)
+            self.assertNotIn("chat", [x[0] for x in self.calls])
+
+    def test_remote_details_and_postflight_policy_change_fail_closed(self):
+        def remote(route, body, deadline):
+            result = self.transport(route, body, deadline)
+            return {"details": {}, "remote_host": "example.invalid"} if route == "show" else result
+        with self.assertRaises(lm.ModelPolicyError):
+            lm.execute(self.request, self.policy, transport=remote)
+        self.assertNotIn("chat", [x[0] for x in self.calls])
+        self.calls.clear()
+        def changed(route, body, deadline):
+            result = self.transport(route, body, deadline)
+            if route == "status" and ("chat", next((x[1] for x in self.calls if x[0] == "chat"), None)) in self.calls:
+                return {"cloud": {"disabled": False, "source": "none"}}
+            return result
+        with self.assertRaises(lm.ModelPolicyError):
+            lm.execute(self.request, self.policy, transport=changed)
+        self.assertIn("chat", [x[0] for x in self.calls])
 
     def test_transport_pinned_and_does_not_follow_redirect(self):
         with patch.object(lm.http.client, "HTTPConnection") as constructor:

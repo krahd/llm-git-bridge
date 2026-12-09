@@ -604,6 +604,26 @@ def local_model_policy_for_release(operation, cfg):
     return policy, profile_digest
 
 
+def _local_model_sandbox_profile(home: Path, helper: Path, agent_root: Path, *, port: int = 11434) -> str:
+    # port is a private test seam for a disposable listener; the dispatcher
+    # never accepts a port from the request, profile or operator config.
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid sandbox test port")
+    profile = [
+        "(version 1)", "(allow default)", "(deny network*)",
+        f'(allow network-outbound (remote ip "localhost:{port}"))',
+        "(deny file-write*)", '(allow file-write* (literal "/dev/null"))',
+        f'(deny file-read* (subpath "{_sbpl_string(str(home))}"))',
+        f'(deny file-read* (subpath "{_sbpl_string(str(agent_root))}"))',
+        f'(allow file-read* (literal "{_sbpl_string(str(helper))}"))',
+    ]
+    for ancestor in helper.parents:
+        profile.append(f'(allow file-read-metadata (literal "{_sbpl_string(str(ancestor))}"))')
+        if ancestor == home.parent:
+            break
+    return "".join(profile)
+
+
 def local_model_invocation(operation, cfg, request, plan):
     policy, profile_digest = local_model_policy_for_release(operation, cfg)
     from local_model import canonical, request_identity
@@ -617,18 +637,8 @@ def local_model_invocation(operation, cfg, request, plan):
     if python.is_relative_to(home):
         raise TrustedOperationPolicyError("local-model worker requires an independently installed system interpreter")
     helper = operation.executable
-    profile = [
-        "(version 1)", "(allow default)", "(deny network*)",
-        '(allow network-outbound (remote ip "localhost:11434"))',
-        "(deny file-write*)", '(allow file-write* (literal "/dev/null"))',
-        f'(deny file-read* (subpath "{_sbpl_string(str(home))}"))',
-        f'(allow file-read* (literal "{_sbpl_string(str(helper))}"))',
-    ]
-    for ancestor in helper.parents:
-        profile.append(f'(allow file-read-metadata (literal "{_sbpl_string(str(ancestor))}"))')
-        if ancestor == home.parent:
-            break
-    argv = [str(SANDBOX_EXEC), "-p", "".join(profile), "/usr/bin/env", "-i",
+    profile = _local_model_sandbox_profile(home, helper, Path(cfg["allowed_root"]).resolve())
+    argv = [str(SANDBOX_EXEC), "-p", profile, "/usr/bin/env", "-i",
             "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", str(python), "-I", "-S", "-B",
             str(helper)]
     return argv, canonical({"policy": policy.as_dict(), "request": parameters})
