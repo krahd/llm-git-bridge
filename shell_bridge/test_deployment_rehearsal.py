@@ -182,7 +182,7 @@ exit 98
     # Deliberate mutations are confined to the new disposable release.
     candidate_helper = release/"conversation_workflows.py"
     candidate_config = HOME/".config/local-executor-bridge-releases"/HEAD/"config.json"
-    for artifact in (candidate_helper,candidate_config,plan_path):
+    for artifact in (candidate_helper,candidate_config,plan_path,release/"operator_quiescence.py"):
         data = artifact.read_bytes()
         try:
             artifact.write_bytes(data+b"\n")
@@ -211,10 +211,12 @@ exit 98
             "prior enrolled capability not preserved and repinned")
     # Reload from actual installed artifacts, not the original source module.
     sys.path.insert(0, str(release))
-    for name in ("operator_stage", "v6_consolidate", "conversation_workflows"):
+    for name in ("operator_stage", "v6_consolidate", "conversation_workflows", "operator_quiescence"):
         sys.modules.pop(name, None)
     installed = importlib.import_module("operator_stage")
     require(Path(installed.__file__).resolve() == release / "operator_stage.py", "wrong qualification controller")
+    quiescence = importlib.import_module("operator_quiescence")
+    require(Path(quiescence.__file__).resolve() == release / "operator_quiescence.py", "wrong quiescence controller")
     reviewed = installed.reviewed_migration_plan(HOME, cfg, HEAD, plan_path, digest)
     require(reviewed == plan, "reviewed plan differs")
     try:
