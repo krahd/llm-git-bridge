@@ -63,7 +63,7 @@ def _model_parameters(value):
             raise CheckError("invalid local-model status parameters")
         return
     keys = {"schema", "action", "model", "digest", "context", "max_tokens", "thinking"}
-    extra = {"prompt"} if value["schema"] == 1 else {"messages", "response_format"}
+    extra = {"prompt"} if value["schema"] == 1 else {"messages", "response_format", "temperature_milli"}
     if value.get("action") != "generate" or set(value) != keys | extra:
         raise CheckError("invalid local-model generation parameters")
     name = value["model"]
@@ -80,6 +80,9 @@ def _model_parameters(value):
                        or x["role"] not in ("system", "user", "assistant") for x in messages)
                 or messages[-1]["role"] != "user" or value["response_format"] not in (None, "json")):
             raise CheckError("invalid model messages or response format")
+        temperature = value["temperature_milli"]
+        if temperature is not None and (type(temperature) is not int or not 0 <= temperature <= 2000):
+            raise CheckError("invalid model temperature")
         texts = [x["content"] for x in messages]
     if any(type(text) is not str or not text.strip() or "\x00" in text for text in texts):
         raise CheckError("invalid model prompt")
@@ -278,7 +281,10 @@ def _check_model_result(d, params):
             raise CheckError("local-model result differs from requested model or bounds")
         if params["schema"] == 2 and (type(result.get("request_schema")) is not int
                 or result["request_schema"] != 2 or "response_format" not in result
-                or result["response_format"] != params["response_format"]):
+                or result["response_format"] != params["response_format"]
+                or "temperature_milli" not in result
+                or type(result["temperature_milli"]) is not type(params["temperature_milli"])
+                or result["temperature_milli"] != params["temperature_milli"]):
             raise CheckError("local-model result differs from requested format")
     return {"model_receipt_verified": True, "model_request_sha256": identity}
 

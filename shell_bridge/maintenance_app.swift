@@ -506,7 +506,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
                 return
             }
             let explanation = action == "enable" ?
-                "The exact local Ollama listener and disabled cloud policy were checked. Confirm the reviewed executable and that model tags will not be modified during inference. This authorises bounded text and multi-role chat messages (including JSON-format requests) for the listed models without repeated clicks. Prompts and results use the private bridge journal." :
+                "The exact local Ollama listener and disabled cloud policy were checked. Confirm the reviewed executable and that model tags will not be modified during inference. This authorises bounded text and multi-role chat messages (including JSON format and explicitly bounded temperature) for the listed models without repeated clicks. Prompts and results use the private bridge journal." :
                 "Disable future admissions. Existing admitted operations may finish; no model is removed."
             guard self.review("Apply exact local-model policy?", explanation + "\n\n" + report) else { return }
             self.process(self.stageScript, ["local-model-profile-apply"] + args + ["--fingerprint", fingerprint]) { code, response in

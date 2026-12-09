@@ -1077,7 +1077,10 @@ def local_model_worker_result(result, plan, request):
             raise ValueError("local model result differs from request bounds")
         if params["schema"] == 2 and (type(payload.get("request_schema")) is not int
                 or payload["request_schema"] != 2 or "response_format" not in payload
-                or payload["response_format"] != params["response_format"]):
+                or payload["response_format"] != params["response_format"]
+                or "temperature_milli" not in payload
+                or type(payload["temperature_milli"]) is not type(params["temperature_milli"])
+                or payload["temperature_milli"] != params["temperature_milli"]):
             raise ValueError("local model result differs from requested format")
     return payload
 
@@ -3401,6 +3404,7 @@ def conversation_capabilities(cfg: dict) -> dict:
                 if policy.schema == 2 and policy.allow_chat_messages:
                     entry["generation_parameter_schemas"] = [1, 2]
                     entry["response_formats"] = ["text", "json"]
+                    entry["temperature_milli_range"] = [0, 2000]
                 entry["service_checks"] = "verify_at_execution"
                 try:
                     directory = _model_gate_directory(cfg, create=False)

@@ -134,7 +134,8 @@ Schema 1 remains unchanged, including its policy digest. Native enrolment now
 explicitly reviews a schema-2 model policy allowing text-only chat messages and
 an optional JSON response format; existing schema-1 profiles do not acquire that
 authority. Schema-2 generate replaces prompt with messages and response_format
-(null or "json"). At most 64 exact role/content objects, only system/user/assistant,
+(null or "json"), plus temperature_milli (null for model default or integer
+0–2000 for a temperature of 0–2). At most 64 exact role/content objects, only system/user/assistant,
 last role user, aggregate UTF-8 content bounded by the same prompt budget. No
 images, tools, URLs, arbitrary options or JSON schema execution. Message ordering
 and role boundaries are preserved verbatim in the fixed Ollama request; receipts

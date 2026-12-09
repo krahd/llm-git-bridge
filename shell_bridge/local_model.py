@@ -201,9 +201,11 @@ def validate_request(raw, policy: ModelPolicy):
         exact_keys(raw, keys + ("prompt",))
     else:
         require(policy.schema == 2 and policy.allow_chat_messages, "chat messages not enrolled")
-        exact_keys(raw, keys + ("messages", "response_format"))
+        exact_keys(raw, keys + ("messages", "response_format", "temperature_milli"))
         validate_messages(raw["messages"], policy.max_prompt_bytes)
         require(raw["response_format"] in (None, "json"), "unsupported response format")
+        if raw["temperature_milli"] is not None:
+            bounded_int(raw["temperature_milli"], 0, 2000)
     name = model_name(raw["model"])
     digest = model_digest(raw["digest"])
     require(dict(policy.models).get(name) == digest, "model or digest not enrolled")
@@ -383,8 +385,11 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json,
         "stream": True, "options": {"num_ctx": request["context"], "num_predict": request["max_tokens"]},
         "keep_alive": 0,
     }
-    if request["schema"] == 2 and request["response_format"] == "json":
-        payload["format"] = "json"
+    if request["schema"] == 2:
+        if request["response_format"] == "json":
+            payload["format"] = "json"
+        if request["temperature_milli"] is not None:
+            payload["options"]["temperature"] = request["temperature_milli"] / 1000
     if request["thinking"] is not None:
         payload["think"] = request["thinking"]
     if emit is not None:
@@ -451,7 +456,8 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json,
             "ollama_version": version, "cloud_disabled": True, "cloud_policy_source": cloud_source,
             "context": request["context"],
             "max_tokens": request["max_tokens"], "thinking_setting": request["thinking"],
-            **({"request_schema": 2, "response_format": request["response_format"]}
+            **({"request_schema": 2, "response_format": request["response_format"],
+                "temperature_milli": request["temperature_milli"]}
                if request["schema"] == 2 else {}),
             "content": content, "thinking": thinking, "metrics": metrics,
             "done_reason": response["done_reason"], "first_delta_seconds": first_delta,

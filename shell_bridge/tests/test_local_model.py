@@ -64,7 +64,7 @@ class LocalModelTests(unittest.TestCase):
                     {"role": "user", "content": "first"},
                     {"role": "assistant", "content": "prior"},
                     {"role": "user", "content": "next"}]
-        request = dict(self.request, schema=2, messages=messages, response_format="json")
+        request = dict(self.request, schema=2, messages=messages, response_format="json", temperature_milli=700)
         del request["prompt"]
         with self.assertRaises(lm.ModelPolicyError):
             self.execute(request)
@@ -75,10 +75,13 @@ class LocalModelTests(unittest.TestCase):
         result = self.execute(request)
         self.assertEqual(self.calls[4][1]["messages"], messages)
         self.assertEqual(self.calls[4][1]["format"], "json")
+        self.assertEqual(self.calls[4][1]["options"]["temperature"], 0.7)
+        self.assertEqual(result["temperature_milli"], 700)
         self.assertEqual(result["request_schema"], 2)
         self.assertEqual(result["response_format"], "json")
         self.assertEqual(result["request_sha256"], lm.request_identity(request, self.policy))
         for bad in (dict(request, response_format={"type": "object"}),
+                    dict(request, temperature_milli=True), dict(request, temperature_milli=2001),
                     dict(request, messages=[{"role": "tool", "content": "bad"}]),
                     dict(request, messages=[{"role": "user", "content": "x"*1025}]),
                     dict(request, messages=[{"role": "user", "content": "x", "images": []}]),
