@@ -130,7 +130,7 @@ private struct ReleaseIdentity {
                   sha(data) == expected else { report("Artifact verification failed: " + relative); return nil }
             if relative.hasSuffix(".plist") { plists[relative] = data }
         }
-        if manifest["local_model_sha256"] != nil || cfg["local_model_policy"] != nil {
+        if manifest["local_model_sha256"] != nil || cfg["local_model_profile_schema"] != nil {
             guard let expected = manifest["local_model_sha256"] as? String, hex(expected, 64),
                   let data = read(base.appendingPathComponent("local_model.py"), anchor: home, limit: 1024 * 1024, report: report),
                   sha(data) == expected else { report("Local model artifact verification failed"); return nil }
@@ -238,7 +238,8 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Review rollback", #selector(rollback)),
             ("Review worktree candidates", #selector(candidates)),
             ("Review recovery permissions", #selector(recoveryPermissions)),
-            ("Keep in Applications", #selector(keepInApplications))
+            ("Keep in Applications", #selector(keepInApplications)),
+            ("Local model policy", #selector(localModelPolicy))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
@@ -400,6 +401,45 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         NSApp.runModal(for: panel)
         panel.orderOut(nil)
         return decision.approved
+    }
+
+    @objc private func localModelPolicy() {
+        let choice = NSAlert()
+        choice.messageText = "Local model capability"
+        choice.informativeText = "Review exact installed local models and bounded inference policy, or disable future model requests. No model is downloaded or removed."
+        choice.addButton(withTitle: "Review enrolment")
+        choice.addButton(withTitle: "Review disable")
+        choice.addButton(withTitle: "Cancel")
+        let selection = choice.runModal()
+        guard selection == .alertFirstButtonReturn || selection == .alertSecondButtonReturn else { return }
+        let action = selection == .alertFirstButtonReturn ? "enable" : "disable"
+        let args = ["--profile-action", action]
+        process(stageScript, ["local-model-profile-preview"] + args) { status, report in
+            guard status == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "local_model_profile_review",
+                  value["action"] as? String == action,
+                  value["release_commit"] as? String == self.release.commit,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no verified local-model profile review.")
+                return
+            }
+            let explanation = action == "enable" ?
+                "Confirm that your local Ollama service cannot send inference to a cloud provider and that model tags will not be modified during inference. This authorises bounded requests for the exact models listed without repeated clicks. Prompts and results use the private bridge journal." :
+                "Disable future admissions. Existing admitted operations may finish; no model is removed."
+            guard self.review("Apply exact local-model policy?", explanation + "\n\n" + report) else { return }
+            self.process(self.stageScript, ["local-model-profile-apply"] + args + ["--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let bytes = response.data(using: .utf8),
+                      let applied = ReleaseIdentity.json(bytes),
+                      applied["status"] as? String == "local_model_profile_verified",
+                      applied["action"] as? String == action else {
+                    self.append("HOLD: profile application requires reconciliation; do not retry blindly.")
+                    return
+                }
+                self.append("Local-model policy verified. The bridge will advertise only the current enrolled policy.")
+            }
+        }
     }
 
     @objc private func choosePlan() {

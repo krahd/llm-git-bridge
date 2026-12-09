@@ -1,47 +1,65 @@
-# v6.1 local-model capability — typed contract foundation
+# v6.1 local-model capability — candidate implementation
 
-This is a **non-installed component**, not an advertised or authorised mailbox
-capability yet. See issue #116 and #90. It replaces the fixed-model assumption of
-#100; it does not register a trusted operation or alter existing sandbox policy.
+See issue #116 and #90. This is a release candidate, not an installed or
+advertised capability yet. It replaces the fixed-model assumption of #100.
 
-The owner-reviewed policy pins explicit model names and digests, resource ceilings
-and whether ordinary inference is preapproved. The caller cannot select an
-endpoint, path, tool, arbitrary options, executable, or filesystem output target.
-A request identity includes the canonical policy and all typed fields. An actual
-bridge integration must bind that identity to the existing operation journal,
-verify owner policy and installed code before admission and again at execution,
-enforce a single model job and an outer child deadline, and never automatically
-retry an interrupted inference. Prompts and responses may enter the existing
-private mailbox/journal; do not submit secrets. No raw-shell network exception.
+## Runtime and operator policy
 
-The transport uses only fixed numeric loopback and three fixed HTTP routes
-(tags/version/chat). No redirects or proxies. It validates the exact enrolled
-digest before and after inference and rejects remote markers, tool calls,
-incomplete results and changed model identity. The checks cannot detect an
-ABA tag change during inference or prove the Ollama daemon itself cannot use an
-upstream provider. Physical enrolment must establish a local-only service policy
-and control model changes during jobs; the next integration must not advertise
-local execution before those conditions are established. No model pull or
-delete, no arbitrary code execution, no model output interpreted as instructions.
+The operator reviews an exact allowlist of installed model names and digests,
+resource ceilings and whether ordinary inference is preapproved. The installed
+descriptor is inert until a valid native-reviewed profile exists in private
+operator data outside the agent root. The current profile binds mailbox identity
+and is independently changeable without rebuilding or reinstalling the bridge.
+The native Maintenance app reviews all eligible installed local-looking tags
+(up to 64), with initial ceilings of 16,384 context, 2,048 generated tokens,
+65,536 prompt bytes and 240 seconds, and an explicit local-only-service
+attestation. The bounded policy preapproves routine inference and can be
+disabled. A stale review fails; each applied profile is content-addressed
+in private history and the current record is atomically published. Disabling
+writes a new disabled record; it does not delete history. Future admissions
+observe the new identity; already admitted jobs may finish. The native parent
+executable and installed release must verify.
 
-This first slice deliberately uses non-streaming inference. It does not establish
-first-token latency, durable partial output, cancellation, project evaluation,
-native enrolment, installed manifest binding or maintenance update proposals.
-Those remain release gates. Hosted tests use fake transport and actual fixed
-HTTP client calls against mocks, not real inference. Do not report live Qwen
-acceptance or feature installation from the tests.
+Typed requests use trusted_operation name local-model, action status or generate,
+and parameters containing a schema-1 object with the matching action. Generate
+requires an exact model tag and digest, prompt text, context, max_tokens and
+thinking (null for model default, or an allowed explicit boolean). No raw stdin,
+arbitrary command, URL, model management, tool, arbitrary options, executable
+or filesystem output target. The request identity binds the profile record,
+policy and all typed fields into the existing durable logical-operation journal.
+Admission and execution reverify the installed manifest, private config and
+owner profile/history. The worker is a fixed isolated Python invocation with
+a clean environment and a dedicated Seatbelt profile allowing only Ollama
+loopback network, no writes and no agent repository code. The outer process
+deadline and single-daemon active-worker lock apply. Prompts and responses use
+the private mailbox/journal; do not submit secrets.
 
-## Dispatcher candidate
+## Transport and limits of evidence
 
-The subsequent integration binds a typed trusted_operation named local-model with
-status/generate action and parameters containing the schema-1 request to the
-existing bridge journal. Request identity includes the enrolled policy digest and
-all typed fields. It accepts no raw stdin or arbitrary command. The worker is
-manifest-pinned in a versioned release and the private config bytes must match
-the manifest; only a separately reviewed local-model policy and owner-reviewed
-local-only service policy permit use. A fixed Seatbelt profile restricts worker
-network to Ollama loopback and prohibits writes; the worker has a clean environment
-and no access to agent repository code. The existing outer process timeout and
-single-daemon model lock apply. No automatic registration is added here, so a
-normal installation still does not advertise the capability. The native owner
-profile enrolment and actual local-service qualification are still required.
+The adapter uses fixed numeric loopback and three HTTP routes (tags/version/chat).
+No redirects or proxies. It verifies the enrolled digest before and after
+inference, rejects remote markers, tool calls, incomplete output and changed
+model identity, and returns separate content/thinking and bounded metrics.
+There is no automatic retry of interrupted requests.
+
+Inventory checks cannot detect an ABA tag change or prove that the separate
+Ollama daemon cannot use an upstream provider. Local-only service configuration
+and tag stability must be established independently before enrolment, not
+inferred from the owner attestation or passing fixture tests. The worker lock
+bounds concurrently active bridge workers, not residual server work after a
+timeout; service cancellation/reconciliation remains an explicit release gate.
+This initial adapter is non-streaming: first-token latency, durable partial
+output and independently verified cancellation remain outstanding. Project
+evaluation profiles and the independent update proposal controller also remain
+separate v6.1 gates. No claim of actual Qwen4 inference or production deployment
+is justified by source or hosted tests alone.
+
+## Test and deployment boundary
+
+Unit tests exercise the real policy, identity, fixed HTTP client wiring,
+native profile state transition logic (with substituted local service and parent
+identity), and negative request cases. Hosted qualification and rehearsal
+must pass for the exact revision before integration; actual operator-Mac
+native review, local-only-service proof, real local inference and post-run
+verification remain mandatory. No raw-shell loopback exception or service
+self-upgrade is introduced.

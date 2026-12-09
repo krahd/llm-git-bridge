@@ -71,7 +71,7 @@ class ModelPolicy:
                          "max_prompt_bytes", "max_seconds", "allow_explicit_thinking", "preapproved"))
         require(type(raw["schema"]) is int and raw["schema"] == 1, "unsupported policy schema")
         models = raw["models"]
-        require(type(models) is dict and 1 <= len(models) <= 16, "invalid model allowlist")
+        require(type(models) is dict and 1 <= len(models) <= 64, "invalid model allowlist")
         for key in ("allow_explicit_thinking", "preapproved"):
             require(type(raw[key]) is bool, "policy consent must be boolean")
         return cls(
@@ -83,14 +83,70 @@ class ModelPolicy:
             raw["allow_explicit_thinking"], raw["preapproved"],
         )
 
-    @property
-    def identity(self):
-        return hashlib.sha256(canonical({
+    def as_dict(self):
+        return {
             "schema": 1, "models": dict(self.models), "max_context": self.max_context,
             "max_output_tokens": self.max_output_tokens, "max_prompt_bytes": self.max_prompt_bytes,
             "max_seconds": self.max_seconds, "allow_explicit_thinking": self.allow_explicit_thinking,
             "preapproved": self.preapproved,
-        })).hexdigest()
+        }
+
+    @property
+    def identity(self):
+        return hashlib.sha256(canonical(self.as_dict())).hexdigest()
+
+
+def mailbox_identity(cfg):
+    keys = ("drive_root_folder_id", "bridge_instance_id", "allowed_root")
+    require(all(type(cfg.get(k)) is str and bool(cfg[k]) for k in keys),
+            "invalid mailbox identity for model profile")
+    return {key: cfg[key] for key in keys}
+
+
+def profile_policy(record, cfg):
+    exact_keys(record, ("schema", "mailbox", "enabled", "service_policy", "policy", "previous_sha256"))
+    require(type(record["schema"]) is int and record["schema"] == 1
+            and record["mailbox"] == mailbox_identity(cfg)
+            and type(record["enabled"]) is bool,
+            "local-model profile identity mismatch")
+    if record["previous_sha256"] is not None:
+        model_digest(record["previous_sha256"])
+    if not record["enabled"]:
+        require(record["policy"] is None and record["service_policy"] == "disabled",
+                "invalid disabled profile")
+        return None
+    require(record["service_policy"] == "owner-reviewed-local-only",
+            "local-only service review missing")
+    return ModelPolicy.parse(record["policy"])
+
+
+def local_inventory_for_review(tags):
+    """Select only exact, uniquely named installed local-looking entries.
+
+    The native owner review must independently establish that the service
+    cannot proxy inference upstream. Model metadata alone cannot prove it.
+    """
+    require(type(tags) is dict and type(tags.get("models")) is list
+            and len(tags["models"]) <= 4096, "invalid local model inventory")
+    entries = tags["models"]
+    result = {}
+    counts = {}
+    for entry in entries:
+        if type(entry) is dict and type(entry.get("name")) is str:
+            counts[entry["name"]] = counts.get(entry["name"], 0) + 1
+    for entry in entries:
+        if type(entry) is not dict:
+            continue
+        try:
+            name = model_name(entry.get("name"))
+            digest = model_digest(entry.get("digest"))
+        except ModelPolicyError:
+            continue
+        if (counts[name] == 1 and type(entry.get("size")) is int and entry["size"] > 0
+                and not entry.get("remote_host") and not entry.get("remote_model")):
+            result[name] = digest
+    require(1 <= len(result) <= 64, "no eligible local models or too many to review together")
+    return dict(sorted(result.items()))
 
 
 def validate_request(raw, policy: ModelPolicy):

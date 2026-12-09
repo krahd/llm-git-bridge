@@ -437,6 +437,17 @@ def verify_release(plan: dict) -> dict:
     if manifest.get("config_sha256") != sha256(raw_cfg):
         raise Hold("release config does not match manifest")
     cfg = json.loads(raw_cfg)
+    if "local_model_profile_schema" in cfg:
+        model = cfg.get("trusted_operations", {}).get("local-model")
+        if (type(cfg["local_model_profile_schema"]) is not int
+                or cfg["local_model_profile_schema"] != 1
+                or not isinstance(model, dict)
+                or model != {"executable": str(release / "local_model.py"),
+                             "executable_sha256": manifest.get("local_model_sha256"),
+                             "permitted_roots": [cfg.get("allowed_root")],
+                             "permitted_actions": ["status", "generate"]}
+                or not isinstance(manifest.get("local_model_sha256"), str)):
+            raise Hold("local-model descriptor differs from exact release policy")
     expected = {"drive_root_folder_id": plan["root_id"],
                 "requests_folder_id": plan["requests_id"],
                 "results_folder_id": plan["results_id"],

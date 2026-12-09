@@ -779,17 +779,157 @@ def prepare_reviewed(home: Path, cfg: dict, plan: dict, live_config: Path,
             "service_changes": False, "qualification": qualified}
 
 
+def verify_local_model_release(home, cfg_path, cfg):
+    # Only the currently installed, manifest-verified native app can
+    # initiate this independent profile mutation. Never a mailbox operation.
+    import ctypes
+    import bridge
+    root = Path(cfg["allowed_root"]).resolve()
+    commit = cfg_path.parent.name
+    plan = plan_for(home, cfg, commit)
+    release = v6.verify_release(plan)
+    verify_python(release, cfg)
+    need(release["config_path"] == cfg_path and release["config"] == cfg,
+         "current installed model capability differs from release")
+    operation = bridge.registered_operation_from_config(cfg, "local-model", "status", root)
+    _, profile, manifest = bridge.local_model_release_evidence(operation, cfg)
+    expected = Path(plan["release_dir"]) / (
+        "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance")
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    getpath = lib.proc_pidpath
+    getpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    getpath.restype = ctypes.c_int
+    buf = ctypes.create_string_buffer(4096)
+    parent = os.getppid()
+    n = getpath(parent, buf, len(buf))
+    need(0 < n < len(buf) and os.getppid() == parent and
+         Path(os.fsdecode(buf.value)) == expected and expected.resolve(strict=True) == expected,
+         "profile changes require the exact installed native maintenance app")
+    _operator_owned_directory(home, expected.parent, root)
+    fd = os.open(expected, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and
+             not st.st_mode & 0o022 and st.st_nlink == 1 and st.st_size < 64 << 20,
+             "native profile reviewer executable is unsafe")
+        raw = handle.read(64 << 20)
+    need(len(raw) == st.st_size and hashlib.sha256(raw).hexdigest() ==
+         manifest.get("maintenance_app_executable_sha256"), "native profile reviewer identity changed")
+    return profile, commit
+
+
+def _current_model_profile(home, cfg, profile):
+    import local_model
+    if not os.path.lexists(profile):
+        return None, None
+    raw = _private_evidence_bytes(profile, 65536)
+    record = json.loads(raw)
+    local_model.profile_policy(record, cfg)
+    digest = hashlib.sha256(raw).hexdigest()
+    history = profile.parent / "local-model-profile-history" / (digest + ".json")
+    _operator_owned_directory(home, history.parent, Path(cfg["allowed_root"]).resolve(), private_leaf=True)
+    need(_private_evidence_bytes(history, 65536) == raw, "local-model profile history differs")
+    return record, digest
+
+
+def model_profile_preview(home, cfg_path, cfg, action):
+    profile, commit = verify_local_model_release(home, cfg_path, cfg)
+    import local_model
+    root = Path(cfg["allowed_root"]).resolve()
+    _operator_owned_directory(home, profile.parent, root)
+    previous, previous_digest = _current_model_profile(home, cfg, profile)
+    need(action in ("enable", "disable"), "unknown model profile action")
+    policy = None
+    if action == "enable":
+        import time
+        models = local_model.local_inventory_for_review(
+            local_model._ollama_json("tags", None, time.monotonic() + 10))
+        policy = local_model.ModelPolicy.parse({
+            "schema": 1, "models": models, "max_context": 16384,
+            "max_output_tokens": 2048, "max_prompt_bytes": 65536, "max_seconds": 240,
+            "allow_explicit_thinking": True, "preapproved": True,
+        }).as_dict()
+    record = {"schema": 1, "mailbox": local_model.mailbox_identity(cfg),
+              "enabled": action == "enable",
+              "service_policy": "owner-reviewed-local-only" if policy else "disabled",
+              "policy": policy, "previous_sha256": previous_digest}
+    local_model.profile_policy(record, cfg)
+    report = {"kind": "local_model_profile_review", "action": action,
+              "release_commit": commit, "previous": previous, "new": record,
+              "existing_jobs_continue": True, "model_installation_changes": False,
+              "operator_attestation_required": action == "enable"}
+    report["fingerprint"] = hashlib.sha256(_canonical_json(report)).hexdigest()
+    return report
+
+
+def model_profile_apply(home, cfg_path, cfg, action, fingerprint):
+    profile, commit = verify_local_model_release(home, cfg_path, cfg)
+    root = Path(cfg["allowed_root"]).resolve()
+    _operator_owned_directory(home, profile.parent, root)
+    fd = os.open(profile.parent / ".local-model-profile.lock",
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        st = os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and
+             not st.st_mode & 0o077 and st.st_nlink == 1, "unsafe model profile lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise v6.Hold("another model profile review is applying") from exc
+        report = model_profile_preview(home, cfg_path, cfg, action)
+        need(report["fingerprint"] == fingerprint, "model profile review changed; no change made")
+        raw = _canonical_json(report["new"])
+        digest = hashlib.sha256(raw).hexdigest()
+        history = private_dir(profile.parent / "local-model-profile-history")
+        _operator_owned_directory(home, history, root, private_leaf=True)
+        evidence = history / (digest + ".json")
+        if os.path.lexists(evidence):
+            need(_private_evidence_bytes(evidence, 65536) == raw, "model profile history differs")
+        else:
+            out = os.open(evidence, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(out, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            v6._fsync_dir(history)
+        # Keep the old authoritative profile in history; never delete it.
+        previous, old_digest = _current_model_profile(home, cfg, profile)
+        need(old_digest == report["new"]["previous_sha256"], "model profile changed after review")
+        if previous is not None:
+            old_evidence = history / (old_digest + ".json")
+            need(_private_evidence_bytes(old_evidence, 65536) ==
+                 _private_evidence_bytes(profile, 65536), "previous profile lacks exact history")
+        temp_fd, temp_name = tempfile.mkstemp(prefix=".local-model-profile-", dir=profile.parent)
+        try:
+            with os.fdopen(temp_fd, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, profile)
+            v6._fsync_dir(profile.parent)
+        finally:
+            if os.path.lexists(temp_name):
+                os.unlink(temp_name)
+        need(_private_evidence_bytes(profile, 65536) == raw, "profile publication did not verify")
+        return {"status": "local_model_profile_verified", "action": action,
+                "release_commit": commit, "profile_sha256": digest, "history_preserved": True}
+    finally:
+        os.close(fd)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed",
                                             "recovery-permissions-preview", "recovery-permissions-repair",
                                             "applications-entry-preview", "applications-entry-install", "open-staged",
-                                            "prepare-preview", "prepare-reviewed"])
+                                            "prepare-preview", "prepare-reviewed",
+                                            "local-model-profile-preview", "local-model-profile-apply"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--plan-sha256")
     parser.add_argument("--fingerprint")
+    parser.add_argument("--profile-action", choices=("enable", "disable"))
     args = parser.parse_args(argv)
     need(sys.platform == "darwin", "operator staging requires macOS")
     need(not any(os.environ.get(k) for k in (
@@ -798,6 +938,15 @@ def main(argv: list[str] | None = None) -> int:
     v6.verify_operator_context(v6.Host())
     home = Path.home().resolve()
     cfg_path, cfg = read_current_config(home)
+    if args.command in ("local-model-profile-preview", "local-model-profile-apply"):
+        need(args.profile_action is not None, "model profile action required")
+        if args.command == "local-model-profile-preview":
+            result = model_profile_preview(home, cfg_path, cfg, args.profile_action)
+        else:
+            need(bool(args.fingerprint), "exact native profile review required")
+            result = model_profile_apply(home, cfg_path, cfg, args.profile_action, args.fingerprint)
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.command in ("applications-entry-preview", "applications-entry-install"):
         need(bool(args.expected) and args.plan is not None and bool(args.plan_sha256),
              "exact verified maintenance release is required")

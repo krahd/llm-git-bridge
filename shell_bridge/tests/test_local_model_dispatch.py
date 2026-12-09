@@ -45,7 +45,7 @@ class ModelDispatchTests(unittest.TestCase):
 
     def test_journal_identity_binds_prompt_and_policy(self):
         with patch.object(bridge, "registered_operation_from_config", return_value=self.operation), \
-             patch.object(bridge, "local_model_policy_for_release", return_value=self.policy):
+             patch.object(bridge, "local_model_policy_for_release", return_value=(self.policy, "c"*64)):
             request = self.validate(self.request)
             plan = bridge.resolve_write_plan(request, self.cfg)
             self.assertFalse(plan["allow_network"])

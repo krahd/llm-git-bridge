@@ -558,8 +558,7 @@ def _private_release_bytes(path: Path, home: Path, limit: int = 65536) -> bytes:
         os.close(fd)
 
 
-def local_model_policy_for_release(operation, cfg):
-    from local_model import ModelPolicy
+def local_model_release_evidence(operation, cfg):
     install = Path(__file__).resolve().parent
     home = Path.home().resolve()
     if (sys.platform != "darwin" or not SANDBOX_EXEC.is_file()
@@ -577,18 +576,40 @@ def local_model_policy_for_release(operation, cfg):
             or manifest.get("config_sha256") != sha256_bytes(raw_cfg)
             or json.loads(raw_cfg) != cfg
             or installed_build_identity()["build_code_integrity"] != "matches_manifest"
-            or cfg.get("local_model_service_policy") != "owner-reviewed-local-only"):
-        raise TrustedOperationPolicyError("local-model manifest or owner policy is not verified")
-    # Enrolment must establish the daemon's local-only behaviour independently.
-    # A marker is an owner policy decision, not an API proof of Ollama isolation.
-    return ModelPolicy.parse(cfg.get("local_model_policy"))
+            or type(cfg.get("local_model_profile_schema")) is not int
+            or cfg["local_model_profile_schema"] != 1):
+        raise TrustedOperationPolicyError("local-model manifest or profile schema is not verified")
+    python = Path(sys.executable).resolve()
+    if (python.is_relative_to(home) or manifest.get("maintenance_python_path") != str(python)
+            or manifest.get("maintenance_python_sha256") != sha256_file(python)):
+        raise TrustedOperationPolicyError("local-model interpreter differs from reviewed runtime")
+    profile = home / "Library/Application Support/llm-git-bridge/local-model-profile.json"
+    root = Path(cfg["allowed_root"]).resolve()
+    if profile.is_relative_to(root) or root.is_relative_to(profile.parent):
+        raise TrustedOperationPolicyError("local-model profile overlaps the agent root")
+    return home, profile, manifest
+
+
+def local_model_policy_for_release(operation, cfg):
+    home, profile, _ = local_model_release_evidence(operation, cfg)
+    from local_model import profile_policy
+    raw = _private_release_bytes(profile, home)
+    profile_digest = sha256_bytes(raw)
+    history = profile.parent / "local-model-profile-history" / (profile_digest + ".json")
+    if _private_release_bytes(history, home) != raw:
+        raise TrustedOperationPolicyError("local-model profile history does not match")
+    policy = profile_policy(json.loads(raw), cfg)
+    if policy is None:
+        raise TrustedOperationPolicyError("owner has disabled local-model access")
+    return policy, profile_digest
 
 
 def local_model_invocation(operation, cfg, request, plan):
+    policy, profile_digest = local_model_policy_for_release(operation, cfg)
     from local_model import canonical, request_identity
-    policy = local_model_policy_for_release(operation, cfg)
     parameters = request["trusted_operation"]["parameters"]
-    if (policy.identity != plan.get("local_model_policy_sha256")
+    if (profile_digest != plan.get("local_model_profile_sha256")
+            or policy.identity != plan.get("local_model_policy_sha256")
             or request_identity(parameters, policy) != plan.get("local_model_request_sha256")):
         raise TrustedOperationPolicyError("local-model policy or request changed after admission")
     python = Path(sys.executable).resolve()
@@ -610,7 +631,7 @@ def local_model_invocation(operation, cfg, request, plan):
     argv = [str(SANDBOX_EXEC), "-p", "".join(profile), "/usr/bin/env", "-i",
             "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", str(python), "-I", "-S", "-B",
             str(helper)]
-    return argv, canonical({"policy": cfg["local_model_policy"], "request": parameters})
+    return argv, canonical({"policy": policy.as_dict(), "request": parameters})
 
 
 def resolve_write_plan(request: dict, cfg: dict) -> dict:
@@ -623,8 +644,8 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
             cfg, requested_op["name"], requested_op["action"], allowed_root
         )
         if operation.name == "local-model":
+            policy, profile_digest = local_model_policy_for_release(operation, cfg)
             from local_model import request_identity
-            policy = local_model_policy_for_release(operation, cfg)
             if request["timeout"] > policy.max_seconds:
                 raise TrustedOperationPolicyError("local-model request timeout exceeds enrolled ceiling")
             return {
@@ -638,6 +659,7 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
                 "trusted_operation_sha256": operation.executable_sha256,
                 "trusted_operation_roots": [str(root) for root in operation.permitted_roots],
                 "local_model_policy_sha256": policy.identity,
+                "local_model_profile_sha256": profile_digest,
                 "local_model_request_sha256": request_identity(requested_op["parameters"], policy),
                 "local_model_preapproved": policy.preapproved,
             }
@@ -1628,6 +1650,7 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
         if approved_op.name == "local-model":
             approval_command += (
                 f"\nEnrolled model policy: {write_plan['local_model_policy_sha256']}"
+                f"\nExact profile record: {write_plan['local_model_profile_sha256']}"
                 f"\nExact typed request: {write_plan['local_model_request_sha256']}"
                 "\nNetwork: local Ollama only; no model management or tool execution."
             )
@@ -2675,7 +2698,7 @@ def conversation_capabilities(cfg: dict) -> dict:
                 )
             if operation.name == "local-model":
                 try:
-                    policy = local_model_policy_for_release(operation, cfg)
+                    policy, _ = local_model_policy_for_release(operation, cfg)
                 except (OSError, ValueError, TypeError, KeyError):
                     continue
                 entry["parameter_schema"] = 1
