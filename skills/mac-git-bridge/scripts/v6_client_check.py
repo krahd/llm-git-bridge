@@ -118,8 +118,33 @@ def _check_request_bytes(path, d, raw):
     trusted = d.get("trusted_operation")
     proposal = d.get("maintenance_proposal")
     model_control = d.get("local_model_control")
+    evaluation = d.get("project_model_evaluation")
+    binding = d.get("project_model_binding")
     command = d.get("command")
-    if model_control is not None:
+    def project_fields(value, fields):
+        if (type(value) is not dict or set(value) != fields or type(value["schema"]) is not int
+                or value["schema"] != 1 or not _sha(value["profile_sha256"])
+                or not all(type(value[k]) is str and ID_RE.fullmatch(value[k])
+                           for k in ("project_id", "job_id"))):
+            raise CheckError("invalid project model identity")
+    if binding is not None:
+        project_fields(binding, {"schema", "project_id", "profile_sha256", "job_id", "call"})
+        if (type(binding["call"]) is not int or not 1 <= binding["call"] <= 128
+                or type(trusted) is not dict or trusted.get("name") != "local-model"
+                or trusted.get("action") != "generate" or evaluation is not None
+                or proposal is not None or model_control is not None):
+            raise CheckError("invalid project model binding")
+    if evaluation is not None:
+        project_fields(evaluation, {"schema", "action", "project_id", "profile_sha256",
+                                    "job_id", "expected_receipts"})
+        if (evaluation["action"] not in ("status", "step") or
+                type(evaluation["expected_receipts"]) is not int or
+                not 0 <= evaluation["expected_receipts"] <= 128 or
+                command is not None or proposal is not None or model_control is not None
+                or trusted is not None or "stdin_b64" in d or
+                type(d.get("operation_id")) is not str or not ID_RE.fullmatch(d["operation_id"])):
+            raise CheckError("invalid project evaluation request")
+    elif model_control is not None:
         if (command is not None or proposal is not None or trusted is not None or "stdin_b64" in d
                 or type(model_control) is not dict
                 or set(model_control) != {"schema", "action", "target_request_id",
@@ -170,7 +195,7 @@ def _check_request_bytes(path, d, raw):
     scope = d.get("write_scope", "auto")
     if not isinstance(scope, str) or scope not in SCOPES:
         raise CheckError("invalid write_scope")
-    if (trusted is not None or proposal is not None or model_control is not None) and (scope != "auto" or d.get("stdin_b64") is not None):
+    if (trusted is not None or proposal is not None or model_control is not None or evaluation is not None) and (scope != "auto" or d.get("stdin_b64") is not None):
         raise CheckError("trusted_operation requires auto scope and no stdin")
     opid = d.get("operation_id")
     if opid is not None and (not isinstance(opid, str) or not ID_RE.fullmatch(opid)):
@@ -314,6 +339,44 @@ def check_result(path, request_path):
     trusted = request.get("trusted_operation")
     if type(trusted) is dict and trusted.get("name") == "local-model":
         details = _check_model_result(d, trusted["parameters"])
+    if request.get("project_model_binding") is not None:
+        if d.get("write_scope", {}).get("project_model_binding") != request["project_model_binding"]:
+            raise CheckError("project inference receipt lost its binding")
+    if request.get("project_model_evaluation") is not None:
+        evaluation = request["project_model_evaluation"]
+        if (any(d.get(key) != evaluation[key] for key in ("project_id", "job_id", "profile_sha256"))
+                or type(d.get("receipt_count")) is not int or not 0 <= d["receipt_count"] <= 128
+                or d.get("disposition") not in ("ready", "awaiting_exact_receipt", "verified",
+                    "blocked_indeterminate", "blocked_terminal_failure", "complete", "failed")):
+            raise CheckError("project evaluation receipt identity mismatch")
+        if d["disposition"] == "awaiting_exact_receipt":
+            try:
+                pending = base64.b64decode(d["pending_request_b64"], validate=True)
+                rid = d["pending_request_id"]
+                if not isinstance(rid, str) or hashlib.sha256(pending).hexdigest() != d["pending_request_sha256"]:
+                    raise ValueError("pending request digest")
+                parsed = json.loads(pending.decode("utf-8"))
+                _check_request_bytes(Path(rid + ".json"), parsed, pending)
+                binding = parsed.get("project_model_binding")
+                if binding != {"schema": 1, "project_id": evaluation["project_id"],
+                               "profile_sha256": evaluation["profile_sha256"],
+                               "job_id": evaluation["job_id"], "call": d["receipt_count"] + 1}:
+                    raise ValueError("pending binding")
+            except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+                raise CheckError("project pending request is not exact") from exc
+        if d["disposition"] in ("complete", "failed"):
+            terminal = d.get("project_report")
+            if (type(terminal) is not dict or terminal.get("kind") != d["disposition"]
+                    or terminal.get("call_count") != d["receipt_count"]
+                    or type(terminal.get("report")) is not dict
+                    or not _sha(terminal.get("report_sha256"))):
+                raise CheckError("project terminal report identity mismatch")
+            raw_report = json.dumps(terminal["report"], ensure_ascii=True, sort_keys=True,
+                                    separators=(",", ":"), allow_nan=False).encode("ascii")
+            if hashlib.sha256(raw_report).hexdigest() != terminal["report_sha256"]:
+                raise CheckError("project terminal report digest mismatch")
+        details = {"project_evaluation_verified": True, "disposition": d["disposition"],
+                   "receipt_count": d["receipt_count"]}
     if request.get("local_model_control") is not None:
         if (d.get("local_model_control") != request["local_model_control"]
                 or type(d.get("cancellation_requested")) is not bool

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import ExitStack
 import fcntl
 import hashlib
 import json
@@ -267,8 +268,24 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
     trusted = req.get("trusted_operation")
     proposal = req.get("maintenance_proposal")
     model_control = req.get("local_model_control")
+    evaluation = req.get("project_model_evaluation")
+    binding = req.get("project_model_binding")
     command = req.get("command")
-    if model_control is not None:
+    if binding is not None:
+        from project_model_broker import validate_binding
+        validate_binding(binding)
+        if (type(trusted) is not dict or trusted.get("name") != "local-model"
+                or trusted.get("action") != "generate" or evaluation is not None
+                or proposal is not None or model_control is not None):
+            raise ValueError("project binding requires one exact local-model generation")
+    if evaluation is not None:
+        from project_model_broker import validate_evaluation
+        if (proposal is not None or trusted is not None or command is not None
+                or model_control is not None or "stdin_b64" in req):
+            raise ValueError("project evaluation cannot contain executable instructions")
+        validate_evaluation(evaluation)
+        command = "advance reviewed offline project evaluation"
+    elif model_control is not None:
         if proposal is not None or trusted is not None or command is not None or "stdin_b64" in req:
             raise ValueError("local-model control cannot contain executable instructions")
         validate_local_model_control(model_control)
@@ -319,14 +336,14 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
     if len(stdin) > max_stdin_bytes:
         raise ValueError("stdin is too large")
     write_scope = req.get("write_scope", "auto")
-    if (trusted is not None or proposal is not None or model_control is not None) and (write_scope != "auto" or stdin):
+    if (trusted is not None or proposal is not None or model_control is not None or evaluation is not None) and (write_scope != "auto" or stdin):
         raise ValueError("trusted operations require auto scope and no arbitrary stdin")
     if write_scope not in WRITE_SCOPES:
         raise ValueError("write_scope must be auto, read_only, repository, or system")
     operation_id = req.get("operation_id")
     if operation_id is not None and (not isinstance(operation_id, str) or not ID_RE.fullmatch(operation_id)):
         raise ValueError("operation_id must be a stable lowercase ASCII identifier")
-    if (trusted is not None or proposal is not None or model_control is not None) and operation_id is None:
+    if (trusted is not None or proposal is not None or model_control is not None or evaluation is not None) and operation_id is None:
         raise ValueError("trusted operations require a durable logical operation_id")
     return {
         "id": rid, "cwd": cwd, "command": command, "timeout": timeout, "stdin": stdin,
@@ -334,6 +351,8 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
         "trusted_operation": trusted,
         **({"maintenance_proposal": proposal} if proposal is not None else {}),
         **({"local_model_control": model_control} if model_control is not None else {}),
+        **({"project_model_evaluation": evaluation} if evaluation is not None else {}),
+        **({"project_model_binding": binding} if binding is not None else {}),
     }
 
 
@@ -1192,6 +1211,12 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
     allowed_root = Path(cfg["allowed_root"]).expanduser().resolve()
     state_dir = Path(cfg["state_dir"]).expanduser().resolve()
     requested = request.get("write_scope", "auto")
+    if request.get("project_model_evaluation") is not None:
+        from project_model_broker import evaluation_plan
+        return {"requested": requested, "effective": "project_model_evaluation",
+                "write_roots": None, "read_roots": None, "allow_network": False,
+                "confirmation_category": None,
+                **evaluation_plan(sys.modules[__name__], cfg, request["project_model_evaluation"])}
     if request.get("local_model_control") is not None:
         control = validate_local_model_control(request["local_model_control"])
         return {"requested": requested, "effective": "local_model_control",
@@ -1218,6 +1243,13 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
             from local_model import canonical, request_identity
             if request["timeout"] > policy.max_seconds:
                 raise TrustedOperationPolicyError("local-model request timeout exceeds enrolled ceiling")
+            binding = request.get("project_model_binding")
+            if binding is not None:
+                from project_model_broker import load_context
+                _, _, _, enrolled, record, _ = load_context(
+                    sys.modules[__name__], cfg, binding["project_id"], binding["profile_sha256"])
+                if enrolled.identity != policy.identity or record["model_profile_sha256"] != profile_digest:
+                    raise ValueError("project binding differs from current model profile")
             return {
                 "requested": requested, "effective": "trusted_operation",
                 "trusted_operation_release_bound": True,
@@ -1233,6 +1265,7 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
                 "local_model_service_pin_sha256": sha256_bytes(canonical(pin)),
                 "local_model_request_sha256": request_identity(requested_op["parameters"], policy),
                 "local_model_preapproved": policy.preapproved,
+                **({"project_model_binding": binding} if binding is not None else {}),
             }
         release_bound = operation.name == "conversation-workflows"
         if release_bound and not conversation_helper_matches_release(operation, cfg):
@@ -2374,6 +2407,7 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
     model_cancel_event = None
     model_verified = False
     model_refused = False
+    project_gate = ExitStack()
     if write_plan.get("trusted_operation_name") == "local-model":
         model_locked = _LOCAL_MODEL_LOCK.acquire(blocking=False)
         if not model_locked:
@@ -2393,6 +2427,12 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 if previous is not None and v["trusted_operation"]["action"] == "generate":
                     raise ValueError("previous local inference requires independent reconciliation")
                 trusted_argv, execution_stdin, model_service = local_model_invocation(installed_op, cfg, v, write_plan)
+                if v.get("project_model_binding") is not None:
+                    from project_model_broker import admit_inference
+                    if write_plan.get("project_model_binding") != v["project_model_binding"]:
+                        raise ValueError("project binding changed after review")
+                    project_gate.enter_context(admit_inference(sys.modules[__name__], cfg,
+                                                               v["project_model_binding"], raw))
             except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
                 result = result_envelope(v["id"], request_sha, "rejected", {
                     "message": f"local model admission refused: {exc}",
@@ -2430,12 +2470,20 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 # The exact policy was verified and STARTED is durable while
                 # holding a shared profile lock. A later disable affects only
                 # new admissions, not this admitted operation.
+                project_gate.close()
                 profile_gate.close()
                 profile_gate = None
                 from local_model import MAX_CAPTURE_BYTES
                 model_capture = LocalModelStreamCapture(
                     request_dir / "model-stream.ndjson", min(max_output_bytes, MAX_CAPTURE_BYTES))
-            if write_plan.get("effective") == "local_model_control":
+            if write_plan.get("effective") == "project_model_evaluation":
+                from project_model_broker import advance
+                project_plan = {key: write_plan[key] for key in
+                                ("project_model_evaluation", "project_policy_sha256",
+                                 "project_model_profile_sha256", "project_model_policy_sha256")}
+                exec_result = advance(sys.modules[__name__], cfg, v["project_model_evaluation"],
+                                      project_plan, v["timeout"], on_spawn)
+            elif write_plan.get("effective") == "local_model_control":
                 exec_result = local_model_cancel(v, request_sha, cfg, write_plan)
             elif write_plan.get("effective") == "maintenance_proposal":
                 exec_result = publish_update_proposal(v, request_sha, cfg, write_plan)
@@ -2534,6 +2582,7 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
         else:
             _persist_then_publish(result, local_result, finished_marker, name, cfg)
     finally:
+        project_gate.close()
         if model_capture is not None:
             model_capture.close()
         if profile_gate is not None:
@@ -3338,6 +3387,9 @@ def installed_build_identity() -> dict:
         optional = {
             "conversation_workflows_sha256": install / "conversation_workflows.py",
             "local_model_sha256": install / "local_model.py",
+            "project_model_protocol_sha256": install / "project_model_protocol.py",
+            "project_model_profiles_sha256": install / "project_model_profiles.py",
+            "project_model_broker_sha256": install / "project_model_broker.py",
             "v6_consolidate_sha256": install / "v6_consolidate.py",
             "operator_stage_sha256": install / "operator_stage.py",
             "operator_quiescence_sha256": install / "operator_quiescence.py",
@@ -3439,9 +3491,15 @@ def conversation_capabilities(cfg: dict) -> dict:
                                "service_changes": False, "operator_review_required": True}
     except (OSError, ValueError, TypeError, KeyError):
         proposal_capability = None
+    try:
+        from project_model_broker import discover_profiles
+        project_capability = discover_profiles(sys.modules[__name__], cfg)
+    except (OSError, ValueError, TypeError, KeyError, ImportError):
+        project_capability = None
     return {
         "schema": 1,
         "advisory_only": True,
+        **({"project_model_evaluations": project_capability} if project_capability else {}),
         **({"maintenance_proposals": proposal_capability} if proposal_capability else {}),
         **({"local_model_controls": model_control_capability} if model_control_capability else {}),
         "raw_shell": ["read_only", "repository"],

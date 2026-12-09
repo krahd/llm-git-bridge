@@ -50,7 +50,7 @@ def validate_binding(value):
     return value
 
 
-def release_context(bridge, cfg):
+def release_context(bridge, cfg, *, require_model=True):
     root = Path(cfg["allowed_root"]).resolve()
     model = bridge.registered_operation_from_config(cfg, "local-model", "generate", root)
     home, _, manifest = bridge.local_model_release_evidence(model, cfg)
@@ -61,10 +61,40 @@ def release_context(bridge, cfg):
             "project broker differs from installed manifest")
     require(Path(__file__).resolve() == model.executable.parent / "project_model_broker.py",
             "project broker is not from the installed release")
+    if not require_model:
+        return home, root, None, None
     policy, profile_digest, _ = bridge.local_model_policy_for_release(model, cfg)
     require(policy.preapproved and policy.schema == 2 and policy.allow_chat_messages,
             "project broker requires enrolled multi-role inference")
     return home, root, policy, profile_digest
+
+
+def discover_profiles(bridge, cfg):
+    home, agent_root, model, model_profile_sha = release_context(bridge, cfg)
+    root = storage(home, agent_root)
+    current = private_directory(root / "current", home, agent_root)
+    profiles = []
+    names = []
+    for path in current.iterdir():
+        names.append(path)
+        if len(names) > 32:
+            raise ValueError("too many project profiles for bounded discovery")
+    for path in sorted(names):
+        try:
+            project_id = identifier(path.stem)
+            require(path.name == project_id + ".json", "unexpected project pointer name")
+            pointer = decode(read_exact(path, MAX_SPEC, private=True))
+            record_sha = pointer["record_sha256"]
+            record, policy = read_record(root, project_id, record_sha, home, agent_root)
+            if (record["mailbox"] == mailbox_identity(cfg) and
+                    record["model_profile_sha256"] == model_profile_sha and
+                    record["model_policy_sha256"] == model.identity):
+                profiles.append({"project_id": project_id, "profile_sha256": record_sha,
+                                 "max_calls": policy.as_dict()["max_calls"]})
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return {"schema": 1, "actions": ["status", "step"], "profiles": profiles,
+            "runtime_checks": "verify_at_execution"} if profiles else None
 
 
 def load_context(bridge, cfg, project_id, record_sha):

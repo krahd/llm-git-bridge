@@ -443,6 +443,9 @@ def verify_release(plan: dict) -> dict:
     optional = {
         "conversation_workflows_sha256": "conversation_workflows.py",
         "local_model_sha256": "local_model.py",
+        "project_model_protocol_sha256": "project_model_protocol.py",
+        "project_model_profiles_sha256": "project_model_profiles.py",
+        "project_model_broker_sha256": "project_model_broker.py",
         "v6_consolidate_sha256": "v6_consolidate.py",
         "operator_stage_sha256": "operator_stage.py",
         "operator_quiescence_sha256": "operator_quiescence.py",

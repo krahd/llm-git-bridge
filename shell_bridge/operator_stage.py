@@ -1186,6 +1186,47 @@ def activate_reviewed(home, cfg_path, cfg, plan, host, fingerprint):
                                   qualified_identity=evidence["identity"], held_upgrade=hold)
 
 
+def project_model_native_review(home, cfg_path, cfg, action, spec, project_id, fingerprint=None):
+    import bridge
+    from local_model import mailbox_identity
+    from project_model_broker import release_context
+    from project_model_profiles import (storage, review_spec, pointer_digest, publish_review,
+                                        revoke_profile)
+    from project_model_protocol import canonical, sha, identifier
+    profile, commit = verify_local_model_release(home, cfg_path, cfg)
+    _, agent_root, _, _ = release_context(bridge, cfg, require_model=False)
+    with bridge._open_model_lock(profile.parent / ".local-model-profile.lock", shared=True):
+        if action == "enable":
+            need(spec is not None and project_id is None, "exact project spec required")
+            _, _, model, model_sha = release_context(bridge, cfg)
+            report, data = review_spec(spec, agent_root, model, model_sha, mailbox_identity(cfg))
+            project_id = report["record"]["policy"]["project_id"]
+            root = home / "Library/Application Support/llm-git-bridge/project-model-profiles"
+        elif action == "disable":
+            need(spec is None and project_id is not None, "exact project identifier required")
+            identifier(project_id)
+            root = storage(home, agent_root)
+            report, data = {}, None
+        else:
+            raise v6.Hold("unknown project profile action")
+        report.update({"kind": "project_model_native_review", "release_commit": commit,
+                       "action": action, "project_id": project_id,
+                       "previous_pointer_sha256": pointer_digest(root, project_id, home, agent_root)})
+        if action == "disable":
+            need(report["previous_pointer_sha256"] is not None, "project profile does not exist")
+        digest = sha(canonical(report))
+        if fingerprint is None:
+            return {**report, "fingerprint": digest}
+        need(fingerprint == digest, "project profile review changed; no change made")
+        if action == "enable":
+            record_sha = publish_review(root, report, data, digest, home, agent_root)
+        else:
+            record_sha = revoke_profile(root, project_id, report["previous_pointer_sha256"], home, agent_root)
+        return {"status": "project_model_profile_verified", "action": action,
+                "project_id": project_id, "profile_sha256": record_sha,
+                "release_commit": commit, "history_preserved": True}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed",
@@ -1193,6 +1234,7 @@ def main(argv: list[str] | None = None) -> int:
                                             "applications-entry-preview", "applications-entry-install", "open-staged",
                                             "prepare-preview", "prepare-reviewed",
                                             "local-model-profile-preview", "local-model-profile-apply",
+                                            "project-model-profile-preview", "project-model-profile-apply",
                                             "local-model-reconcile-preview", "local-model-reconcile-apply",
                                             "preview-update-proposal", "activation-preview", "activation-reviewed",
                                             "upgrade-reconcile-preview", "upgrade-reconcile-reviewed"])
@@ -1202,6 +1244,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--plan-sha256")
     parser.add_argument("--fingerprint")
     parser.add_argument("--profile-action", choices=("enable", "disable"))
+    parser.add_argument("--project-spec", type=Path)
+    parser.add_argument("--project-id")
     args = parser.parse_args(argv)
     need(sys.platform == "darwin", "operator staging requires macOS")
     need(not any(os.environ.get(k) for k in (
@@ -1226,6 +1270,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "local-model-reconcile-apply":
             need(bool(args.fingerprint), "exact native model reconciliation review required")
         print(json.dumps(model_reconcile(home, cfg_path, cfg, args.fingerprint), sort_keys=True))
+        return 0
+    if args.command in ("project-model-profile-preview", "project-model-profile-apply"):
+        need(args.profile_action is not None, "project profile action required")
+        applying = args.command.endswith("-apply")
+        need(bool(args.fingerprint) == applying, "exact native project profile review required")
+        result = project_model_native_review(home, cfg_path, cfg, args.profile_action,
+                                             args.project_spec, args.project_id, args.fingerprint)
+        print(json.dumps(result, sort_keys=True))
         return 0
     if args.command in ("local-model-profile-preview", "local-model-profile-apply"):
         need(args.profile_action is not None, "model profile action required")

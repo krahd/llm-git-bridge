@@ -157,6 +157,8 @@ def review_spec(spec, agent_root, model_policy, model_profile_sha256, mailbox,
     runtime = runtime_lookup()
     exact_keys(runtime, ("path", "sha256"))
     model_digest(runtime["sha256"])
+    require(type(runtime["path"]) is str and Path(runtime["path"]).is_absolute() and
+            not Path(runtime["path"]).is_relative_to(agent_root), "runtime overlaps agent root")
     require(type(value["policy"]) is dict and
             not {"bundle_sha256", "driver_sha256", "runtime_sha256"} & value["policy"].keys(),
             "bundle hashes are calculated independently")
@@ -258,6 +260,8 @@ def publish_review(root, report, data, fingerprint, home, agent_root, *, runtime
         require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and
                 not st.st_mode & 0o077 and st.st_nlink == 1, "unsafe project profile lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(pointer_digest(root, p["project_id"], home, agent_root) ==
+                report.get("previous_pointer_sha256"), "project pointer changed since review")
         bundle = private_directory(root / "bundles" / p["bundle_sha256"], home, agent_root, create=True)
         for name, blob in data.items():
             destination = bundle / relative_name(name)
@@ -282,3 +286,35 @@ def publish_review(root, report, data, fingerprint, home, agent_root, *, runtime
         return digest
     finally:
         os.close(fd)
+
+
+
+def pointer_digest(root, project_id, home, agent_root):
+    identifier(project_id)
+    current = root / "current"
+    if not os.path.lexists(current):
+        return None
+    private_directory(current, home, agent_root)
+    path = current / (project_id + ".json")
+    if not os.path.lexists(path):
+        return None
+    return sha(read_exact(path, MAX_SPEC, private=True))
+
+
+def revoke_profile(root, project_id, expected_pointer, home, agent_root):
+    from bridge import atomic_write, _open_model_lock
+    identifier(project_id)
+    model_digest(expected_pointer)
+    with _open_model_lock(root / ".review.lock"):
+        require(pointer_digest(root, project_id, home, agent_root) == expected_pointer,
+                "project pointer changed since review")
+        path = root / "current" / (project_id + ".json")
+        value = decode(read_exact(path, MAX_SPEC, private=True))
+        exact_keys(value, ("schema", "project_id", "record_sha256", "enabled"))
+        require(value["project_id"] == project_id and value["enabled"] is True,
+                "project already revoked or pointer invalid")
+        read_record(root, project_id, value["record_sha256"], home, agent_root)
+        raw = canonical({**value, "enabled": False})
+        atomic_write(path, raw)
+        require(read_exact(path, MAX_SPEC, private=True) == raw, "revocation not verified")
+        return value["record_sha256"]

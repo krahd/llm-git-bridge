@@ -341,6 +341,12 @@ cp "$SCRIPT_DIR/ssh_pinned_helper.py" "$INSTALL_DIR/ssh_pinned_helper.py"
 cp "$SCRIPT_DIR/conversation_workflows.py" "$INSTALL_DIR/conversation_workflows.py"
 cp "$SCRIPT_DIR/local_model.py" "$INSTALL_DIR/local_model.py"
 chmod 700 "$INSTALL_DIR/local_model.py"
+cp "$SCRIPT_DIR/project_model_protocol.py" "$INSTALL_DIR/project_model_protocol.py"
+chmod 700 "$INSTALL_DIR/project_model_protocol.py"
+cp "$SCRIPT_DIR/project_model_profiles.py" "$INSTALL_DIR/project_model_profiles.py"
+chmod 700 "$INSTALL_DIR/project_model_profiles.py"
+cp "$SCRIPT_DIR/project_model_broker.py" "$INSTALL_DIR/project_model_broker.py"
+chmod 700 "$INSTALL_DIR/project_model_broker.py"
 cp "$SCRIPT_DIR/v6_consolidate.py" "$INSTALL_DIR/v6_consolidate.py"
 cp "$SCRIPT_DIR/operator_stage.py" "$INSTALL_DIR/operator_stage.py"
 cp "$SCRIPT_DIR/operator_quiescence.py" "$INSTALL_DIR/operator_quiescence.py"
@@ -688,6 +694,9 @@ manifest.update({
     'workspace_retirement_sha256':sha256(os.path.join(install_dir,'workspace_retirement.py')),
     'conversation_workflows_sha256':sha256(os.path.join(install_dir,'conversation_workflows.py')),
     'local_model_sha256':sha256(os.path.join(install_dir,'local_model.py')),
+    'project_model_protocol_sha256':sha256(os.path.join(install_dir,'project_model_protocol.py')),
+    'project_model_profiles_sha256':sha256(os.path.join(install_dir,'project_model_profiles.py')),
+    'project_model_broker_sha256':sha256(os.path.join(install_dir,'project_model_broker.py')),
     'v6_consolidate_sha256':sha256(os.path.join(install_dir,'v6_consolidate.py')),
     'operator_stage_sha256':sha256(os.path.join(install_dir,'operator_stage.py')),
     'operator_quiescence_sha256':sha256(os.path.join(install_dir,'operator_quiescence.py')),
