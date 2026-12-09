@@ -1,0 +1,73 @@
+"""Real Seatbelt + Node permission checks for offline project code."""
+import json
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bridge
+import project_model_broker as broker
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt only")
+class ProjectSandboxTests(unittest.TestCase):
+    def test_actual_driver_cannot_read_unreviewed_data_write_spawn_or_use_loopback(self):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("optional independently installed Node runtime absent")
+        runtime = Path(node).resolve()
+        version = subprocess.run([str(runtime), "--version"], capture_output=True, text=True,
+                                 timeout=10, check=True).stdout.strip()
+        if int(version.lstrip("v").split(".")[0]) < 22:
+            self.skipTest("Node 22+ required for project capability")
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside, socket.socket() as listener:
+            home = Path(tmp).resolve()
+            root = home / "repo"
+            root.mkdir()
+            bundle = home / "sealed"
+            bundle.mkdir()
+            private = home / "private.txt"
+            private.write_text("private")
+            external = Path(outside).resolve() / "unreviewed.txt"
+            external.write_text("external")
+            (root / "source.txt").write_text("source")
+            (bundle / "approved.txt").write_text("approved")
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            script = """
+import fs from "node:fs";
+import net from "node:net";
+import { spawnSync } from "node:child_process";
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+function blocked(fn) { try { fn(); return false; } catch { return true; } }
+const checks = {
+    approved: fs.readFileSync(new URL("./approved.txt", import.meta.url), "utf8") === "approved",
+    private: blocked(() => fs.readFileSync(input.private)),
+    source: blocked(() => fs.readFileSync(input.source)),
+    external: blocked(() => fs.readFileSync(input.external)),
+    write: blocked(() => fs.writeFileSync(new URL("./write", import.meta.url), "bad")),
+    spawn: blocked(() => { const r = spawnSync("/usr/bin/true"); if (r.error) throw r.error; })
+};
+checks.loopback = await new Promise(resolve => {
+    const client = net.connect({host:"127.0.0.1",port:input.port});
+    client.once("error", () => { client.destroy(); resolve(true); });
+    client.once("connect", () => { client.destroy(); resolve(false); });
+    client.setTimeout(2000, () => { client.destroy(); resolve(false); });
+});
+console.log(JSON.stringify(checks));
+"""
+            (bundle / "driver.mjs").write_text(script)
+            record = {"runtime": {"path": str(runtime)}, "driver": "driver.mjs"}
+            argv = broker.driver_argv(bridge, home, root, bundle, record)
+            cp = subprocess.run(argv, cwd=bundle, input=json.dumps({
+                "private": str(private), "source": str(root / "source.txt"),
+                "external": str(external), "port": port}), capture_output=True, text=True, timeout=20)
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertEqual(json.loads(cp.stdout), {key: True for key in
+                ("approved", "private", "source", "external", "write", "spawn", "loopback")})
+            self.assertFalse((bundle / "write").exists())

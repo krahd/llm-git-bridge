@@ -22,9 +22,61 @@ exception. The driver must verify the exact ordered replayed requests and
 refuse divergence. The broker must additionally bind its immutable profile
 and receipt ledger to job identity, verify actual bundle and runtime bytes,
 run with bounded stdin/stdout/time and a fixed Seatbelt profile, and preserve
-indeterminate inference holds without replay. The pure protocol module and
-fixture tests do not themselves confer that authority, launch a process, or
-prove an inference was executed. No capability is advertised until the native
-enrolment, supervising broker and exact integration tests are implemented
-and qualified. Project-specific code and reports remain in their owning
+indeterminate inference holds without replay. The native enrolment seals exact file bytes outside the agent root. The
+broker advances a private journal using the fixed offline Node driver, then
+issues one exact project-bound model request. Discovery requires a current
+reviewed profile; runtime/bundle integrity is rechecked at execution. Source
+and hosted tests do not prove physical acceptance. Project-specific code and reports remain in their owning
 private repositories or private local evaluation state.
+
+
+## Native enrolment and exact step protocol
+
+An owner independently reviews a JSON bundle specification from the permitted
+checkout with Maintenance → Project model policy. The specification is data:
+`schema:1`, a relative `driver` ending in .mjs, an explicit `files` list,
+and `policy` containing the ProjectPolicy fields except the three calculated
+bundle/driver/runtime hashes. The source commit must match checkout HEAD;
+generated or dirty file content is identified by the actual sealed byte
+inventory, not represented as necessarily tracked source. A fixed independently
+installed Node runtime is hashed. Node 22+ permission mode and macOS Seatbelt
+deny network, external data reads, writes and subprocess creation; the only
+runtime libraries permitted are ordinary OS and installed runtime libraries.
+The native review shows the complete inventory, settings, budgets, and current
+model enrolment identity. Revocation changes only the current pointer, not
+history, and refuses concurrent profile mutation.
+
+Discover `conversation_capabilities.project_model_evaluations` in verified
+health. Requests use protocol 1, exact id/operation_id, auto scope, no command
+or stdin, and `project_model_evaluation:{schema:1,action:"step"|"status",
+project_id,profile_sha256,job_id,expected_receipts}`. The profile SHA is the
+advertised **record** hash, not the internal ProjectPolicy hash. The first
+step creates the job and one durable pending request; it returns
+`awaiting_exact_receipt`, the exact request ID, SHA and base64 bytes. Verify
+the returned bytes with the client verifier and reconcile the pinned mailbox
+before any upload. Do not add a BOM, newline, substitute another ID, change
+the prompt or remove the project binding. Never resend an ambiguous upload.
+
+The generated request is an ordinary typed local-model generation with an
+extra exact `project_model_binding`. Before STARTED, the dispatcher acquires
+the same profile and job locks, rechecks current enrolment and requires
+byte-for-byte equality with its immutable pending request. Independent
+general model access remains a separate owner grant. A later step consumes
+only the original request, verified worker stream, terminal markers and
+completion or independent reconciliation evidence. The broker never
+submits model requests itself and never repeats a model call.
+
+`status` inspects the ledger without running the driver. When an exact
+receipt is ready, use a new step with the current durable receipt count.
+`awaiting_admitted_receipt` means no submission is appropriate;
+`blocked_indeterminate` and `blocked_terminal_failure` preserve the exact
+job and stop advancement. The ordinary exact local-model cancellation can
+target an admitted generated request, but a cancellation acknowledgement is
+not proof of server termination. A complete/failed project report is
+content-addressed and retains its underlying model receipts; it is not a
+literary-quality verdict. There is no automatic replay or regeneration.
+
+Hosted tests use synthetic model receipts and a real local sandbox probe,
+not a real Ollama service or private project dataset. Actual Node version,
+library layout, native review, pinned model, Qwen4 inference and the complete
+private evaluation remain physical acceptance gates.
