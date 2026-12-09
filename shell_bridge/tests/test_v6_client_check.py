@@ -5,6 +5,7 @@ import importlib.util
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,6 +38,31 @@ class V6ClientCheckTests(unittest.TestCase):
     def test_healthy_request_and_result(self):
         self.assertEqual(checker.check_request(self.req)["id"], "client-check-001")
         self.assertTrue(checker.check_result(self.result(), self.req)["request_hash_verified"])
+
+    def test_exact_request_is_read_once(self):
+        result = self.result()
+        original_load = checker._load
+        calls = []
+        def load(path, *args):
+            if Path(path) == self.req:
+                calls.append(path)
+                if len(calls) > 1:
+                    self.fail("request was read twice")
+            return original_load(path, *args)
+        with patch.object(checker, "_load", side_effect=load):
+            self.assertTrue(checker.check_result(result, self.req)["request_hash_verified"])
+        self.assertEqual(len(calls), 1)
+
+    def test_nonfinite_json_and_nonboolean_flags_refused(self):
+        self.request["unexpected"] = float("nan")
+        self.req.write_text(json.dumps(self.request))
+        with self.assertRaisesRegex(checker.CheckError, "nonfinite"):
+            checker.check_request(self.req)
+        self.request.pop("unexpected")
+        self.req.write_text(json.dumps(self.request))
+        for flag in (None, 0, "", [], True):
+            with self.assertRaisesRegex(checker.CheckError, "incomplete"):
+                checker.check_result(self.result(aborted_by_daemon_shutdown=flag), self.req)
 
     def test_nonzero_exit_is_not_success(self):
         with self.assertRaisesRegex(checker.CheckError, "command failed"):

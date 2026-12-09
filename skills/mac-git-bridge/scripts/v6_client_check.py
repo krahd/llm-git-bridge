@@ -27,13 +27,18 @@ def _unique_pairs(pairs):
     return data
 
 
+def _reject_constant(value):
+    raise CheckError("nonfinite JSON value")
+
+
 def _load(path, limit=2 * 1024 * 1024):
     with Path(path).open("rb") as stream:
         raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise CheckError("file exceeds bounded envelope size")
     try:
-        parsed = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_pairs)
+        parsed = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_pairs,
+                            parse_constant=_reject_constant)
     except (ValueError, UnicodeError) as exc:
         raise CheckError(f"invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -82,6 +87,10 @@ def _model_parameters(value):
 
 def check_request(path):
     d, raw = _load(path)
+    return _check_request_bytes(path, d, raw)
+
+
+def _check_request_bytes(path, d, raw):
     rid = d.get("id")
     if not isinstance(rid, str) or ID_RE.fullmatch(rid) is None:
         raise CheckError("invalid lowercase ASCII request id")
@@ -170,7 +179,7 @@ def _check_model_result(d, params):
             or d.get("local_model_receipt_verified") is not True
             or d.get("local_model_reconciliation_required") is not False
             or d.get("stdout_capture_failed") is not False
-            or d.get("local_model_worker_cancelled") is True
+            or d.get("local_model_worker_cancelled", False) is not False
             or any(d.get(k) is not False for k in ("timed_out", "streams_incomplete",
                                                    "output_limited", "aborted_by_daemon_shutdown"))):
         raise CheckError("local-model receipt is not verified and complete")
@@ -189,7 +198,8 @@ def _check_model_result(d, params):
         raise CheckError("invalid local-model stream encoding") from exc
     digest = hashlib.sha256(raw).hexdigest()
     if (len(raw) > 16 * 1024 * 1024 or not raw.endswith(b"\n") or
-            d.get("stdout_bytes") != len(raw) or d.get("local_model_stream_bytes") != len(raw)
+            type(d.get("stdout_bytes")) is not int or type(d.get("local_model_stream_bytes")) is not int
+            or d["stdout_bytes"] != len(raw) or d["local_model_stream_bytes"] != len(raw)
             or d.get("stdout_sha256") != digest or d.get("local_model_stream_sha256") != digest):
         raise CheckError("local-model stream digest mismatch")
     lines = raw.split(b"\n")[:-1]
@@ -201,7 +211,7 @@ def _check_model_result(d, params):
     size = 0
     for index, line in enumerate(lines):
         try:
-            event = json.loads(line, object_pairs_hook=_unique_pairs)
+            event = json.loads(line, object_pairs_hook=_unique_pairs, parse_constant=_reject_constant)
         except (ValueError, UnicodeError) as exc:
             raise CheckError("invalid local-model stream event") from exc
         if type(event) is not dict or type(event.get("schema")) is not int or event["schema"] != 1 or terminal is not None:
@@ -240,7 +250,11 @@ def _check_model_result(d, params):
                     terminal[k] = content
         else:
             raise CheckError("unexpected local-model stream event")
-    if terminal is None or _canonical(terminal) != _canonical(result):
+    try:
+        matched = terminal is not None and _canonical(terminal) == _canonical(result)
+    except (ValueError, UnicodeError) as exc:
+        raise CheckError("invalid local-model terminal payload") from exc
+    if not matched:
         raise CheckError("local-model terminal payload differs from captured stream")
     if params["action"] == "generate":
         if (any(result.get(k) != params[k] for k in ("model", "digest", "context", "max_tokens"))
@@ -255,8 +269,8 @@ def _check_model_result(d, params):
 
 
 def check_result(path, request_path):
-    expected = check_request(request_path)
-    request, _ = _load(request_path)
+    request, raw_request = _load(request_path)
+    expected = _check_request_bytes(request_path, request, raw_request)
     d, _ = _load(path, 64 * 1024 * 1024)
     if type(d.get("protocol")) is not int or d.get("protocol") != 1 or d.get("kind") != "result":
         raise CheckError("not a protocol-1 result")
@@ -272,7 +286,8 @@ def check_result(path, request_path):
     code = d.get("exit_code")
     if type(code) is not int or code != 0:
         raise CheckError(f"command failed (exit_code={code!r})")
-    if d.get("timed_out") or d.get("output_limited") or d.get("streams_incomplete"):
+    if any(d.get(k, False) is not False for k in ("timed_out", "output_limited",
+             "streams_incomplete", "aborted_by_daemon_shutdown", "stdout_capture_failed")):
         raise CheckError("command timed out or output was incomplete")
     details = {}
     trusted = request.get("trusted_operation")

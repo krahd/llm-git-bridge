@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -126,6 +127,21 @@ class LocalModelGateTests(unittest.TestCase):
             if event is not None:
                 bridge.local_model_unregister_live(event)
             gate.close()
+
+    def test_supervised_cancel_reaps_only_its_own_child(self):
+        cancelled = threading.Event()
+        spawned = []
+        def on_spawn(pid, started):
+            spawned.append(pid)
+            cancelled.set()
+        receipt = bridge.run_shell(self.root, "unused", b"", 15, shell="/bin/sh",
+            argv_override=[sys.executable, "-c", "import time; time.sleep(30)"],
+            cancel_event=cancelled, on_spawn=on_spawn)
+        self.assertEqual(len(spawned), 1)
+        self.assertTrue(receipt["local_model_worker_cancelled"])
+        self.assertFalse(receipt["timed_out"])
+        self.assertFalse(receipt["streams_incomplete"])
+        self.assertNotEqual(receipt["exit_code"], 0)
 
     def test_profile_lock_revocation_serializes_with_admission(self):
         directory, gate = bridge.local_model_operation_gate(self.cfg)

@@ -1045,12 +1045,13 @@ def recovered_model_stream(cfg, rid, request_sha, request_dir, raw_request):
 
 
 def _verified_model_stdout(result, exit_code):
-    if (result.get("exit_code") != exit_code or result.get("timed_out") is not False
+    if (type(result.get("exit_code")) is not int or result["exit_code"] != exit_code
+            or result.get("timed_out") is not False
             or result.get("aborted_by_daemon_shutdown") is not False
             or result.get("streams_incomplete") is not False
             or result.get("output_limited") is not False
             or result.get("stdout_capture_failed") is not False
-            or result.get("local_model_worker_cancelled") is True):
+            or result.get("local_model_worker_cancelled", False) is not False):
         raise ValueError("local model worker has no complete successful response")
     raw = base64.b64decode(result["stdout_b64"], validate=True)
     if len(raw) != result.get("stdout_bytes") or sha256_bytes(raw) != result.get("stdout_sha256"):
