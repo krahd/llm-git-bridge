@@ -2,6 +2,20 @@ import AppKit
 import Foundation
 import Darwin
 
+// Use global AppKit coordinates; displays can be left of or above the primary.
+struct ApprovalWindowPlacement {
+    static func screenIndex(at point: CGPoint, frames: [CGRect]) -> Int? {
+        frames.firstIndex { $0.contains(point) }
+    }
+
+    static func origin(for size: CGSize, in visible: CGRect) -> CGPoint {
+        // Keep the window centred on the selected display, not NSScreen.main.
+        // For an oversized alert keep its lower-left controls reachable.
+        CGPoint(x: visible.minX + max(0, (visible.width - size.width) / 2),
+                y: visible.minY + max(0, (visible.height - size.height) / 2))
+    }
+}
+
 // A heartbeat is advisory evidence, never an approval or service-management gate.
 struct ApprovalBuildReport {
     static func describe(_ data: Data, appCommit: String, now: Date) -> String {
@@ -53,7 +67,7 @@ struct ApprovalRequest: Codable {
     let created_at: Double?
 }
 
-final class ApprovalController: NSObject, NSApplicationDelegate {
+final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let approvalRoot: URL
     private let helperPath: String
     private let pythonPath: String
@@ -66,6 +80,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
     // A summary cannot authorize. Exact payload must be inspected in this app session.
     private var reviewed: [String: String] = [:]
     private let menu = NSMenu(title: "Approvals")
+    private var menuOpeningPoint: NSPoint?
     private var timer: Timer?
     // Bring each new payload to the foreground exactly once; deferral remains fail-closed.
     private var foregrounded: [String: String] = [:]
@@ -100,10 +115,46 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
             statusItem.button?.title = "Bridge"
         }
         statusItem.button?.toolTip = "Bridge approvals: " + instanceLabel
+        menu.delegate = self
         statusItem.menu = menu
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.refresh()
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        // Capture the display of the actual click before submenu tracking or
+        // activation can change the key window or move the pointer.
+        if menu === self.menu { menuOpeningPoint = NSEvent.mouseLocation }
+    }
+
+    private func targetScreen(at point: NSPoint) -> NSScreen? {
+        let screens = NSScreen.screens
+        if let index = ApprovalWindowPlacement.screenIndex(at: point, frames: screens.map({ $0.frame })) {
+            return screens[index]
+        }
+        // The clicked display may have disappeared since menu opening.
+        if let index = ApprovalWindowPlacement.screenIndex(at: NSEvent.mouseLocation, frames: screens.map({ $0.frame })) {
+            return screens[index]
+        }
+        return NSScreen.main ?? screens.first
+    }
+
+    private func positionWindow(_ window: NSWindow, at point: NSPoint) {
+        guard let screen = targetScreen(at: point) else { return }
+        window.setFrameOrigin(ApprovalWindowPlacement.origin(for: window.frame.size, in: screen.visibleFrame))
+    }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        // Don't chase the cursor on ordinary display changes; only rescue a
+        // window whose current screen no longer contains its centre.
+        let windows = [activeReview?.window, aboutAlert?.window].compactMap { $0 }
+        for window in windows where window.isVisible {
+            let centre = NSPoint(x: window.frame.midX, y: window.frame.midY)
+            if !NSScreen.screens.contains(where: { $0.frame.contains(centre) }) {
+                positionWindow(window, at: NSEvent.mouseLocation)
+            }
         }
     }
 
@@ -156,7 +207,8 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
             refresh(); return
         }
         foregrounded[req.request_id] = req.payload_sha256
-        reviewRequest(requestID: req.request_id, payloadHash: req.payload_sha256)
+        reviewRequest(requestID: req.request_id, payloadHash: req.payload_sha256,
+                      targetPoint: menuOpeningPoint ?? NSEvent.mouseLocation)
         // Only an explicit inspection enables approval from the summary menu.
         if activeRequest?.request_id == req.request_id,
            activeRequest?.payload_sha256 == req.payload_sha256 {
@@ -165,12 +217,13 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func reviewRequest(requestID: String, payloadHash: String) {
+    private func reviewRequest(requestID: String, payloadHash: String, targetPoint: NSPoint) {
         guard let req = pendingRequests().first(where: {
             $0.request_id == requestID && $0.payload_sha256 == payloadHash
         }) else { refresh(); return }
         if let current = activeRequest, current.request_id == requestID,
            current.payload_sha256 == payloadHash, let alert = activeReview {
+            positionWindow(alert.window, at: targetPoint)
             NSApp.activate(ignoringOtherApps: true)
             alert.window.makeKeyAndOrderFront(nil)
             return
@@ -227,8 +280,8 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
         }
         activeReview = alert
         activeRequest = req
+        positionWindow(alert.window, at: targetPoint)
         NSApp.activate(ignoringOtherApps: true)
-        alert.window.center()
         alert.window.initialFirstResponder = contents
         alert.window.makeKeyAndOrderFront(nil)
         alert.window.makeFirstResponder(contents)
@@ -372,9 +425,11 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showAbout(_ sender: NSMenuItem) {
+        let targetPoint = menuOpeningPoint ?? NSEvent.mouseLocation
         if let alert = aboutAlert {
             alert.informativeText = aboutDetails()
             alert.layout()
+            positionWindow(alert.window, at: targetPoint)
             NSApp.activate(ignoringOtherApps: true)
             alert.window.makeKeyAndOrderFront(nil)
             return
@@ -395,10 +450,10 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
         email.target = self
         email.action = #selector(openAboutEmail(_:))
         email.keyEquivalent = ""
-        NSApp.activate(ignoringOtherApps: true)
         alert.layout()
         aboutAlert = alert
-        alert.window.center()
+        positionWindow(alert.window, at: targetPoint)
+        NSApp.activate(ignoringOtherApps: true)
         alert.window.makeKeyAndOrderFront(nil)
     }
 
@@ -474,7 +529,8 @@ final class ApprovalController: NSObject, NSApplicationDelegate {
         }) {
             foregrounded[req.request_id] = req.payload_sha256
             DispatchQueue.main.async { [weak self] in
-                self?.reviewRequest(requestID: req.request_id, payloadHash: req.payload_sha256)
+                self?.reviewRequest(requestID: req.request_id, payloadHash: req.payload_sha256,
+                                    targetPoint: NSEvent.mouseLocation)
             }
         }
         menu.addItem(.separator())
