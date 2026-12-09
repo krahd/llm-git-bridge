@@ -8,8 +8,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from local_model import ModelPolicy
-from project_model_profiles import review_spec, relative_name, private_directory, read_exact
-from project_model_protocol import sha
+from project_model_profiles import review_spec, relative_name, private_directory, read_exact, storage, publish_review, read_record, verify_bundle
+from project_model_protocol import sha, canonical
 
 
 class ProfileTests(unittest.TestCase):
@@ -83,3 +83,27 @@ class ProfileTests(unittest.TestCase):
         os.link(file, path / "alias")
         with self.assertRaises(ValueError):
             read_exact(file, 128, private=True)
+
+    def test_publish_and_verify_exact_sealed_bundle(self):
+        runtime = lambda: {"path": "/opt/homebrew/bin/node", "sha256": "d"*64}
+        report, data = self.review()
+        root = storage(self.home, self.root, create=True)
+        digest = publish_review(root, report, data, sha(canonical(report)), self.home,
+                                self.root, runtime_lookup=runtime)
+        record, policy = read_record(root, "fixture", digest, self.home, self.root)
+        bundle = verify_bundle(root, record, policy, self.home, self.root,
+                               runtime_lookup=runtime)
+        self.assertEqual((bundle / "run.mjs").read_bytes(), data["run.mjs"])
+        self.driver.write_text("checkout changed")
+        self.assertEqual((bundle / "run.mjs").read_bytes(), data["run.mjs"])
+        (bundle / "run.mjs").write_text("sealed copy changed")
+        with self.assertRaises(ValueError):
+            verify_bundle(root, record, policy, self.home, self.root, runtime_lookup=runtime)
+
+    def test_review_fingerprint_refuses_changed_report(self):
+        report, data = self.review()
+        root = storage(self.home, self.root, create=True)
+        fingerprint = sha(canonical(report))
+        report["record"]["policy"]["max_calls"] = 1
+        with self.assertRaises(ValueError):
+            publish_review(root, report, data, fingerprint, self.home, self.root)

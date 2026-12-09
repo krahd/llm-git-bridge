@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import stat
 import subprocess
@@ -28,7 +28,7 @@ REL = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\Z", re.ASCII)
 def relative_name(value):
     require(type(value) is str and len(value) <= 256 and REL.fullmatch(value),
             "invalid relative bundle path")
-    require(all(part not in (".", "..") for part in PurePosixPath(value).parts),
+    require(all(part not in (".", "..") for part in value.split("/")),
             "bundle traversal is prohibited")
     return value
 
@@ -64,9 +64,8 @@ def private_directory(path, home, agent_root, *, create=False):
             not path.is_relative_to(agent_root) and not agent_root.is_relative_to(path),
             "private project storage overlaps agent root")
     # Check each ancestor before creating anything; never follow a symlink.
-    chain = list(reversed(path.relative_to(home).parts))
     current = home
-    for part in reversed(chain):
+    for part in path.relative_to(home).parts:
         current = current / part
         if not os.path.lexists(current):
             require(create, "private project directory absent")
@@ -117,8 +116,9 @@ def source_identity(directory, agent_root):
             "source checkout outside permitted root")
     commit = git("rev-parse", "--verify", "HEAD")
     require(re.fullmatch(r"[0-9a-f]{40}", commit), "invalid checkout commit")
-    require(not git("status", "--porcelain=v1", "--untracked-files=no"),
-            "tracked source has uncommitted changes")
+    # Do not run status or diff: repository-configured clean filters could
+    # execute unreviewed code. The independently copied byte inventory is
+    # authoritative even for generated files or a dirty source checkout.
     return commit
 
 
@@ -138,9 +138,10 @@ def review_spec(spec, agent_root, model_policy, model_profile_sha256, mailbox,
     names = [relative_name(name) for name in files]
     require(len(set(names)) == len(names) and driver in names, "duplicate or missing bundle driver")
     # Refuse case-fold collisions on macOS and prefix conflicts on all hosts.
-    folded = sorted(name.casefold() for name in names)
-    require(len(set(folded)) == len(folded) and
-            not any(b.startswith(a + "/") for a, b in zip(folded, folded[1:])),
+    folded = {name.casefold() for name in names}
+    require(len(folded) == len(names) and
+            not any("/".join(name.split("/")[:i]) in folded
+                    for name in folded for i in range(1, len(name.split("/")))),
             "colliding bundle paths")
     data = {}
     total = 0
@@ -160,7 +161,7 @@ def review_spec(spec, agent_root, model_policy, model_profile_sha256, mailbox,
             not {"bundle_sha256", "driver_sha256", "runtime_sha256"} & value["policy"].keys(),
             "bundle hashes are calculated independently")
     require(value["policy"].get("source_commit") == source_lookup(spec.parent, agent_root),
-            "declared source commit differs from clean checkout")
+            "declared source commit differs from checkout HEAD")
     policy = ProjectPolicy.parse({**value["policy"], "bundle_sha256": sha(canonical(inventory)),
                                   "driver_sha256": sha(data[driver]), "runtime_sha256": runtime["sha256"]})
     driver_envelope(policy, model_policy, "review", [])
@@ -235,7 +236,7 @@ def verify_bundle(root, record, policy, home, agent_root, *, runtime_lookup=runt
     return bundle
 
 
-def publish_review(root, report, data, fingerprint, home, agent_root):
+def publish_review(root, report, data, fingerprint, home, agent_root, *, runtime_lookup=runtime_identity):
     """Called only after native parent and exact review have been verified.
 
     Every immutable byte is written before the authoritative current pointer.
@@ -264,7 +265,7 @@ def publish_review(root, report, data, fingerprint, home, agent_root):
             if not os.path.lexists(destination):
                 atomic_create(destination, blob)
             require(read_exact(destination, MAX_FILE, private=True) == blob, "existing bundle differs")
-        verify_bundle(root, record, policy, home, agent_root)
+        verify_bundle(root, record, policy, home, agent_root, runtime_lookup=runtime_lookup)
         records = private_directory(root / "records", home, agent_root, create=True)
         current = private_directory(root / "current", home, agent_root, create=True)
         raw = canonical(record)
