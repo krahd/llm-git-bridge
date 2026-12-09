@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import calendar
 import ctypes
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -85,6 +86,50 @@ def installed_context(home: Path, release: Path) -> tuple[dict, Path]:
             "historical keeper health does not identify this installed release")
     stage.require_qualification(home, cfg, plan)
     return cfg, state
+
+
+@contextmanager
+def retirement_quiescence(home: Path, state: Path):
+    """Called only inside the shared operator mutation guard.
+
+    Retirement requires a positively stopped, exact installed keeper under a
+    completed independent pause, not simply an empty launchctl listing.
+    Hold the complete kernel lock union throughout preservation and removal.
+    """
+    import operator_quiescence as q
+    release_dir = Path(__file__).resolve().parent
+    cfg, actual_state = installed_context(home, release_dir)
+    require(actual_state == state, "retirement journal identity changed")
+    v6.require_reconciled_runs(home)
+    require(not os.path.lexists(q.upgrade_vault(home) / "active"),
+            "interrupted upgrade must be reconciled before retirement")
+    plan = stage.plan_for(home, cfg, release_dir.name)
+    release = v6.verify_release(plan)
+    ctl = q.Controller(home, plan, cfg, release, v6.Host())
+    ctl.validate_paths()
+    intent, events, present = ctl.read_operation()
+    require(intent is not None and present and set(events) == {"stop-intent", "stopped"} and
+            events["stop-intent"]["pid"] == events["stopped"]["pid"] == intent["initial_pid"],
+            "retirement requires a completed exact independent maintenance pause")
+    proof = {"nonce": intent["nonce"], "marker_sha256": intent["marker_sha256"],
+             "source_commit": plan["release_commit"], "manifest_sha256": release["manifest_sha256"],
+             "stop_evidence_sha256": v6.sha256(q.canonical(events))}
+    with ctl.unowned_locks():
+        def recheck():
+            ctl.validate_paths()
+            require(ctl.read_operation() == (intent, events, True),
+                    "stopped maintenance hold changed")
+            report, service = ctl.strict_census()
+            require(not service["loaded"] and service["pid"] is None and
+                    not report["daemon_processes"] and not report["approval_apps"],
+                    "production owner or approval process is still running")
+            work = ctl.clean_work(report)
+            require(not work["queued"], "pending mailbox jobs must be reconciled before retirement")
+            require(not os.path.lexists(q.upgrade_vault(home) / "active"),
+                    "upgrade intent appeared during retirement")
+            return dict(proof)
+        recheck()
+        yield recheck
 
 
 def candidates(home: Path, root: Path, state: Path, *, now: float | None = None) -> dict:
@@ -206,8 +251,8 @@ def native_main(argv: list[str]) -> int:
     if argv == ["native-list"]:
         report = candidates(home, Path(cfg["allowed_root"]), state)
         try:
-            ret._require_operator(w, True)
-            ret._check_quiescent_state(w, state)
+            with ret._operator_mutation(w, state, True) as recheck:
+                report["quiescence_proof"] = recheck()
             report["quiescent"] = True
         except w.WorkspaceError as exc:
             report["quiescent"] = False

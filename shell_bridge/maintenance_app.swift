@@ -22,6 +22,7 @@ private struct ReleaseIdentity {
         "bridge_mailbox_inspector.py": "bridge_mailbox_inspector_sha256", "ssh_pinned_helper.py": "ssh_pinned_helper_sha256",
         "conversation_workflows.py": "conversation_workflows_sha256", "v6_consolidate.py": "v6_consolidate_sha256",
         "operator_stage.py": "operator_stage_sha256",
+        "operator_quiescence.py": "operator_quiescence_sha256",
         "operator_retirement.py": "operator_retirement_sha256",
         "Retire One Workspace.command": "retirement_launcher_sha256",
         "Local Executor Approval.app/Contents/Info.plist": "approval_app_info_sha256",
@@ -132,6 +133,11 @@ private struct ReleaseIdentity {
                   sha(data) == expected else { report("Artifact verification failed: " + relative); return nil }
             if relative.hasSuffix(".plist") { plists[relative] = data }
         }
+        if manifest["local_model_sha256"] != nil || cfg["local_model_profile_schema"] != nil {
+            guard let expected = manifest["local_model_sha256"] as? String, hex(expected, 64),
+                  let data = read(base.appendingPathComponent("local_model.py"), anchor: home, limit: 1024 * 1024, report: report),
+                  sha(data) == expected else { report("Local model artifact verification failed"); return nil }
+        }
         guard let infoBytes = plists["Local Executor Maintenance.app/Contents/Info.plist"],
               let info = plist(infoBytes), let launchBytes = plists["launchagent.plist"], let launch = plist(launchBytes),
               let python = manifest["maintenance_python_path"] as? String, python.hasPrefix("/"),
@@ -147,6 +153,7 @@ private struct ReleaseIdentity {
             "MaintenanceSourceCommit": commit, "MaintenancePythonPath": python,
             "MaintenanceControllerPath": base.appendingPathComponent("v6_consolidate.py").path,
             "MaintenanceStagePath": base.appendingPathComponent("operator_stage.py").path,
+            "MaintenanceQuiescencePath": base.appendingPathComponent("operator_quiescence.py").path,
             "MaintenanceWorkflowPath": base.appendingPathComponent("conversation_workflows.py").path,
             "MaintenanceWorkspacePath": base.appendingPathComponent("workspace.py").path,
             "MaintenanceStateDir": state, "MaintenanceAllowedRoot": root
@@ -192,6 +199,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
     private var python: String { release.python }
     private var controller: String { release.base.appendingPathComponent("v6_consolidate.py").path }
     private var stageScript: String { release.base.appendingPathComponent("operator_stage.py").path }
+    private var quiescenceScript: String { release.base.appendingPathComponent("operator_quiescence.py").path }
     private var workspace: String { release.base.appendingPathComponent("workspace.py").path }
     private var retirement: String { release.base.appendingPathComponent("operator_retirement.py").path }
     private var state: String { release.state }
@@ -238,7 +246,12 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
             ("Review worktree candidates", #selector(candidates)),
             ("Review exact worktree retirement", #selector(retirementReview)),
             ("Review recovery permissions", #selector(recoveryPermissions)),
-            ("Keep in Applications", #selector(keepInApplications))
+            ("Keep in Applications", #selector(keepInApplications)),
+            ("Local model policy", #selector(localModelPolicy)),
+            ("Review maintenance pause", #selector(pauseMaintenance)),
+            ("Cancel hold / restore service", #selector(resumeMaintenance)),
+            ("Review proposed update", #selector(reviewLatestProposal)),
+            ("Reconcile interrupted upgrade", #selector(reconcileUpgrade))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
@@ -250,7 +263,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
             content.addSubview(button)
         }
 
-        let scroll = NSScrollView(frame: NSRect(x: 22, y: 22, width: 805, height: 377))
+        let scroll = NSScrollView(frame: NSRect(x: 22, y: 22, width: 805, height: 285))
         scroll.autoresizingMask = [.width, .height]
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
@@ -267,6 +280,12 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         let entry = verified.home.appendingPathComponent("Applications/Local Executor Maintenance.app")
         if ReleaseIdentity.canonical(entry.path) != verified.bundle.path {
             append("Prepare and migrate release includes updating the single persistent Applications entry.")
+        }
+        if CommandLine.arguments.count == 3,
+           CommandLine.arguments[1] == "--review-update-proposal",
+           ReleaseIdentity.hex(CommandLine.arguments[2], 40) {
+            let target = CommandLine.arguments[2]
+            DispatchQueue.main.async { self.reviewProposedUpdate(expectedCommit: target) }
         }
     }
 
@@ -299,7 +318,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
     private func process(_ script: String, _ arguments: [String],
                          completion: ((Int32, String) -> Void)? = nil) {
         guard !busy else { append("Another operator action is still running."); return }
-        guard release.reverified(), [controller, stageScript, workspace, retirement].contains(script), !arguments.isEmpty else {
+        guard release.reverified(), [controller, stageScript, workspace, quiescenceScript, retirement].contains(script), !arguments.isEmpty else {
             append("HOLD: installed operator paths are invalid.")
             return
         }
@@ -323,13 +342,54 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         process(controller, ["census"])
     }
 
-    @objc private func stageRelease() {
+    @objc private func reconcileUpgrade() {
+        let args = ["--expected", release.commit]
+        process(stageScript, ["upgrade-reconcile-preview"] + args) { code, report in
+            guard code == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "upgrade_reconciliation",
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no independently provable upgrade reconciliation; preserve evidence.")
+                return
+            }
+            guard self.review("Reconcile this exact interrupted upgrade?", report) else { return }
+            self.process(self.stageScript, ["upgrade-reconcile-reviewed"] + args + ["--fingerprint", fingerprint])
+        }
+    }
+
+    @objc private func reviewLatestProposal() { reviewProposedUpdate(expectedCommit: nil) }
+
+    private func reviewProposedUpdate(expectedCommit: String?) {
+        var arguments = ["preview-update-proposal"]
+        if let expectedCommit { arguments += ["--expected", expectedCommit] }
+        process(stageScript, arguments) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(bytes),
+                  value["kind"] as? String == "verified_update_proposal",
+                  value["current_commit"] as? String == self.release.commit,
+                  value["service_changes"] as? Bool == false,
+                  let target = value["target_commit"] as? String,
+                  ReleaseIdentity.hex(target, 40),
+                  expectedCommit == nil || expectedCommit == target else {
+                self.append("HOLD: no currently eligible advisory update proposal.")
+                return
+            }
+            self.append("Verified advisory proposal; no production changes have been authorised.")
+            self.stageExactRelease(expectedCommit: target)
+        }
+    }
+
+    @objc private func stageRelease() { stageExactRelease(expectedCommit: nil) }
+
+    private func stageExactRelease(expectedCommit: String?) {
         process(stageScript, ["preview"]) { code, response in
             guard code == 0,
                   let data = response.data(using: .utf8),
                   let preview = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let commit = preview["source_commit"] as? String,
                   commit.count == 40,
+                  expectedCommit == nil || expectedCommit == commit,
                   let releaseDir = preview["release_dir"] as? String else {
                 self.append("HOLD: no verified source-stage preview.")
                 return
@@ -419,6 +479,73 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         NSApp.runModal(for: panel)
         panel.orderOut(nil)
         return decision.approved
+    }
+
+    @objc private func localModelPolicy() {
+        let choice = NSAlert()
+        choice.messageText = "Local model capability"
+        choice.informativeText = "Review exact installed local models and bounded inference policy, or disable future model requests. No model is downloaded or removed."
+        choice.addButton(withTitle: "Review enrolment")
+        choice.addButton(withTitle: "Review disable")
+        choice.addButton(withTitle: "Reconcile interrupted run")
+        choice.addButton(withTitle: "Cancel")
+        let selection = choice.runModal()
+        if selection == .alertThirdButtonReturn { reconcileLocalModel(); return }
+        guard selection == .alertFirstButtonReturn || selection == .alertSecondButtonReturn else { return }
+        let action = selection == .alertFirstButtonReturn ? "enable" : "disable"
+        let args = ["--profile-action", action]
+        process(stageScript, ["local-model-profile-preview"] + args) { status, report in
+            guard status == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "local_model_profile_review",
+                  value["action"] as? String == action,
+                  value["release_commit"] as? String == self.release.commit,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no verified local-model profile review.")
+                return
+            }
+            let explanation = action == "enable" ?
+                "The exact local Ollama listener and disabled cloud policy were checked. Confirm the reviewed executable and that model tags will not be modified during inference. This authorises bounded requests for the listed models without repeated clicks. Prompts and results use the private bridge journal." :
+                "Disable future admissions. Existing admitted operations may finish; no model is removed."
+            guard self.review("Apply exact local-model policy?", explanation + "\n\n" + report) else { return }
+            self.process(self.stageScript, ["local-model-profile-apply"] + args + ["--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let bytes = response.data(using: .utf8),
+                      let applied = ReleaseIdentity.json(bytes),
+                      applied["status"] as? String == "local_model_profile_verified",
+                      applied["action"] as? String == action else {
+                    self.append("HOLD: profile application requires reconciliation; do not retry blindly.")
+                    return
+                }
+                self.append("Local-model policy verified. The bridge will advertise only the current enrolled policy.")
+            }
+        }
+    }
+
+    private func reconcileLocalModel() {
+        process(stageScript, ["local-model-reconcile-preview"]) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(bytes),
+                  value["kind"] as? String == "local_model_reconciliation_review",
+                  value["release_commit"] as? String == self.release.commit,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no proven terminal completion or independently restarted idle Ollama service. Preserve the attempt.")
+                return
+            }
+            guard self.review("Release the exact model admission hold?", report) else { return }
+            self.process(self.stageScript, ["local-model-reconcile-apply", "--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let data = response.data(using: .utf8),
+                      let applied = ReleaseIdentity.json(data),
+                      applied["status"] as? String == "local_model_reconciled",
+                      applied["history_preserved"] as? Bool == true,
+                      applied["replayed"] as? Bool == false else {
+                    self.append("HOLD: incomplete reconciliation; inspect evidence before retry.")
+                    return
+                }
+                self.append("Model admission hold released. Original inference was not replayed.")
+            }
+        }
     }
 
     @objc private func choosePlan() {
@@ -562,7 +689,36 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
             append("HOLD: staged migration controller differs from exact release manifest.")
             return
         }
-        runWithFreshCensus(trustedController, trustedStage, commit: commit)
+        guard let plan = currentPlan, let bytes = release.planBytes() else {
+            append("HOLD: exact activation plan unavailable."); return
+        }
+        let digest = ReleaseIdentity.sha(bytes)
+        let args = ["--expected", commit, "--plan", plan.path, "--plan-sha256", digest]
+        process(trustedStage, ["activation-preview"] + args) { code, report in
+            guard code == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "maintenance_activation",
+                  value["commit"] as? String == commit,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64),
+                  let supported = value["drain_supported"] as? Bool else {
+                self.append("HOLD: no exact independently verified activation review.")
+                return
+            }
+            if !supported {
+                guard self.review("Review initial legacy cutover policy?", report) else { return }
+                self.runWithFreshCensus(trustedController, trustedStage, commit: commit)
+                return
+            }
+            guard self.review("Activate this exact qualified release?", report) else { return }
+            self.process(trustedStage, ["activation-reviewed"] + args + ["--fingerprint", fingerprint]) { status, response in
+                guard status == 0 else {
+                    self.append("HOLD: activation incomplete; preserve the intent and admission marker. Do not retry.")
+                    return
+                }
+                self.append("Independent activation controller completed. Verify installed owner and canary.")
+            }
+        }
     }
 
     @objc private func verify() {
@@ -571,6 +727,54 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         let digest = ReleaseIdentity.sha(data)
         process(stageScript, ["verify-reviewed", "--expected", commit,
                               "--plan", plan.path, "--plan-sha256", digest])
+    }
+
+    @objc private func pauseMaintenance() { reviewQuiescence("pause") }
+    @objc private func resumeMaintenance() { reviewQuiescence("resume") }
+
+    private func reviewQuiescence(_ action: String) {
+        guard let commit = selectedReleaseCommit(), let data = release.planBytes() else {
+            append("HOLD: select the exact installed, directly qualified release plan first.")
+            return
+        }
+        let args = ["--action", action, "--expected", commit, "--plan", release.plan.path,
+                    "--plan-sha256", ReleaseIdentity.sha(data)]
+        process(quiescenceScript, ["preview"] + args) { status, report in
+            guard status == 0, let bytes = report.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  value["kind"] as? String == "operator_quiescence_review",
+                  value["source_commit"] as? String == commit,
+                  value["action"] as? String == action,
+                  let step = value["step"] as? String,
+                  (action == "pause" ? ["hold", "stop"] : ["bootstrap", "release"]).contains(step),
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("No actionable pause/resume review. Preserve any existing hold; inspect the diagnostic above.")
+                return
+            }
+            let heading = step == "hold" ? "Drain admitted work without interruption?" :
+                step == "stop" ? "Pause the exact drained keeper?" :
+                step == "bootstrap" ? "Restore the exact registered keeper?" :
+                "Release this exact admission hold?"
+            guard self.review(heading, report) else { return }
+            self.process(self.quiescenceScript, ["apply"] + args + ["--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let data = response.data(using: .utf8),
+                      let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let state = result["status"] as? String else {
+                    self.append("HOLD: effect may be incomplete; inspect pause/resume again, never repeat an uncertain launchctl action.")
+                    return
+                }
+                if state == "hold_created" {
+                    self.append("Admission hold recorded. Existing work continues. Review maintenance pause again after drainage.")
+                } else if state == "stopped" {
+                    self.append("Keeper stopped with its hold retained. Restore it using Cancel hold / restore service.")
+                } else if state == "resumed" {
+                    self.append("Exact keeper verified with open admission.")
+                } else {
+                    self.append("HOLD: unexpected controller result; reconcile locally.")
+                }
+            }
+        }
     }
 
     @objc private func keepInApplications() {
@@ -658,7 +862,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
                 return
             }
             guard quiet else {
-                self.append("Retirement is not authorised while the service is loaded or the journal is active. Age candidates are inspection only.")
+                self.append("Retirement requires an independently reviewed stopped hold and an empty pending queue. Age candidates are inspection only.")
                 return
             }
             guard !rows.isEmpty else {

@@ -593,7 +593,7 @@ def qualification_identity(home: Path, cfg: dict, plan: dict) -> dict:
     need(all(
          re.fullmatch(r"[0-9a-f]{64}", str(manifest.get(k, ""))) for k in (
              "conversation_workflows_sha256", "v6_consolidate_sha256",
-             "operator_stage_sha256", "maintenance_app_info_sha256",
+             "operator_stage_sha256", "operator_quiescence_sha256", "maintenance_app_info_sha256",
              "maintenance_app_executable_sha256")),
          "qualification requires all verified native maintenance assets")
     python = Path(sys.executable).resolve(strict=True)
@@ -779,17 +779,424 @@ def prepare_reviewed(home: Path, cfg: dict, plan: dict, live_config: Path,
             "service_changes": False, "qualification": qualified}
 
 
+def verify_local_model_release(home, cfg_path, cfg):
+    # Only the currently installed, manifest-verified native app can
+    # initiate this independent profile mutation. Never a mailbox operation.
+    import ctypes
+    import bridge
+    root = Path(cfg["allowed_root"]).resolve()
+    commit = cfg_path.parent.name
+    plan = plan_for(home, cfg, commit)
+    release = v6.verify_release(plan)
+    verify_python(release, cfg)
+    need(release["config_path"] == cfg_path and release["config"] == cfg,
+         "current installed model capability differs from release")
+    operation = bridge.registered_operation_from_config(cfg, "local-model", "status", root)
+    _, profile, manifest = bridge.local_model_release_evidence(operation, cfg)
+    expected = Path(plan["release_dir"]) / (
+        "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance")
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    getpath = lib.proc_pidpath
+    getpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    getpath.restype = ctypes.c_int
+    buf = ctypes.create_string_buffer(4096)
+    parent = os.getppid()
+    n = getpath(parent, buf, len(buf))
+    need(0 < n < len(buf) and os.getppid() == parent and
+         Path(os.fsdecode(buf.value)) == expected and expected.resolve(strict=True) == expected,
+         "profile changes require the exact installed native maintenance app")
+    _operator_owned_directory(home, expected.parent, root)
+    fd = os.open(expected, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and
+             not st.st_mode & 0o022 and st.st_nlink == 1 and st.st_size < 64 << 20,
+             "native profile reviewer executable is unsafe")
+        raw = handle.read(64 << 20)
+    need(len(raw) == st.st_size and hashlib.sha256(raw).hexdigest() ==
+         manifest.get("maintenance_app_executable_sha256"), "native profile reviewer identity changed")
+    return profile, commit
+
+
+def _current_model_profile(home, cfg, profile):
+    import local_model
+    if not os.path.lexists(profile):
+        return None, None
+    raw = _private_evidence_bytes(profile, 65536)
+    record = json.loads(raw)
+    local_model.profile_policy(record, cfg)
+    digest = hashlib.sha256(raw).hexdigest()
+    history = profile.parent / "local-model-profile-history" / (digest + ".json")
+    _operator_owned_directory(home, history.parent, Path(cfg["allowed_root"]).resolve(), private_leaf=True)
+    need(_private_evidence_bytes(history, 65536) == raw, "local-model profile history differs")
+    return record, digest
+
+
+def model_profile_preview(home, cfg_path, cfg, action):
+    profile, commit = verify_local_model_release(home, cfg_path, cfg)
+    import local_model
+    root = Path(cfg["allowed_root"]).resolve()
+    _operator_owned_directory(home, profile.parent, root)
+    previous, previous_digest = _current_model_profile(home, cfg, profile)
+    need(action in ("enable", "disable"), "unknown model profile action")
+    policy = None
+    pin = None
+    if action == "enable":
+        import time
+        import bridge
+        service = bridge.local_model_service_identity(cfg)
+        pin = service["pin"]
+        deadline = time.monotonic() + 10
+        cloud_source = local_model.require_local_service(local_model._ollama_json, deadline)
+        models = local_model.local_inventory_for_review(
+            local_model._ollama_json("tags", None, deadline))
+        need(bridge.local_model_service_identity(cfg) == service,
+             "local model service changed during enrolment review")
+        policy = local_model.ModelPolicy.parse({
+            "schema": 1, "models": models, "max_context": 16384,
+            "max_output_tokens": 2048, "max_prompt_bytes": 65536, "max_seconds": 240,
+            "allow_explicit_thinking": True, "preapproved": True,
+        }).as_dict()
+    record = {"schema": 1, "mailbox": local_model.mailbox_identity(cfg),
+              "enabled": action == "enable",
+              "service_policy": "owner-reviewed-local-only" if policy else "disabled",
+              "policy": policy, "service_pin": pin, "previous_sha256": previous_digest}
+    local_model.profile_policy(record, cfg)
+    report = {"kind": "local_model_profile_review", "action": action,
+              "release_commit": commit, "previous": previous, "new": record,
+              "existing_jobs_continue": True, "model_installation_changes": False,
+              "operator_attestation_required": action == "enable",
+              "cloud_policy_source": cloud_source if action == "enable" else None}
+    report["fingerprint"] = hashlib.sha256(_canonical_json(report)).hexdigest()
+    return report
+
+
+def model_profile_apply(home, cfg_path, cfg, action, fingerprint):
+    profile, commit = verify_local_model_release(home, cfg_path, cfg)
+    root = Path(cfg["allowed_root"]).resolve()
+    _operator_owned_directory(home, profile.parent, root)
+    fd = os.open(profile.parent / ".local-model-profile.lock",
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        st = os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and
+             not st.st_mode & 0o077 and st.st_nlink == 1, "unsafe model profile lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise v6.Hold("another model profile review is applying") from exc
+        report = model_profile_preview(home, cfg_path, cfg, action)
+        need(report["fingerprint"] == fingerprint, "model profile review changed; no change made")
+        raw = _canonical_json(report["new"])
+        digest = hashlib.sha256(raw).hexdigest()
+        history = private_dir(profile.parent / "local-model-profile-history")
+        _operator_owned_directory(home, history, root, private_leaf=True)
+        evidence = history / (digest + ".json")
+        if os.path.lexists(evidence):
+            need(_private_evidence_bytes(evidence, 65536) == raw, "model profile history differs")
+        else:
+            out = os.open(evidence, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(out, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            v6._fsync_dir(history)
+        # Keep the old authoritative profile in history; never delete it.
+        previous, old_digest = _current_model_profile(home, cfg, profile)
+        need(old_digest == report["new"]["previous_sha256"], "model profile changed after review")
+        if previous is not None:
+            old_evidence = history / (old_digest + ".json")
+            need(_private_evidence_bytes(old_evidence, 65536) ==
+                 _private_evidence_bytes(profile, 65536), "previous profile lacks exact history")
+        temp_fd, temp_name = tempfile.mkstemp(prefix=".local-model-profile-", dir=profile.parent)
+        try:
+            with os.fdopen(temp_fd, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, profile)
+            v6._fsync_dir(profile.parent)
+        finally:
+            if os.path.lexists(temp_name):
+                os.unlink(temp_name)
+        need(_private_evidence_bytes(profile, 65536) == raw, "profile publication did not verify")
+        return {"status": "local_model_profile_verified", "action": action,
+                "release_commit": commit, "profile_sha256": digest, "history_preserved": True}
+    finally:
+        os.close(fd)
+
+
+def _model_reconciliation_report(home, cfg, directory, commit):
+    import bridge
+    import local_model
+    import time
+    record, raw = bridge.local_model_active(directory, cfg)
+    need(record is not None, "no local model attempt needs reconciliation")
+    rid = record["request_id"]
+    folder = Path(cfg["state_dir"]) / "requests" / rid
+    request = bridge._private_release_bytes(folder / "request.json", home, 2 << 20)
+    need(hashlib.sha256(request).hexdigest() == record["request_sha256"],
+         "local model attempt differs from original request")
+    started = json.loads(bridge._private_release_bytes(folder / "started.json", home))
+    need(started.get("request_sha256") == record["request_sha256"],
+         "local model attempt lacks exact STARTED evidence")
+    need(not os.path.lexists(folder / "active.json"),
+         "local model worker activity remains unresolved")
+    terminal = False
+    result_hash = None
+    if os.path.lexists(folder / "finished.json") and os.path.lexists(folder / "result.json"):
+        finished = json.loads(bridge._private_release_bytes(folder / "finished.json", home))
+        result_raw = bridge._private_release_bytes(folder / "result.json", home, 64 << 20)
+        result = json.loads(result_raw)
+        result_hash = hashlib.sha256(result_raw).hexdigest()
+        terminal = (finished.get("status") == "completed"
+                    and finished.get("request_sha256") == record["request_sha256"]
+                    and result.get("status") == "completed" and result.get("exit_code") == 0
+                    and result.get("id") == rid and result.get("request_sha256") == record["request_sha256"]
+                    and result.get("local_model_receipt_verified") is True
+                    and result.get("local_model_reconciliation_required") is False
+                    and isinstance(result.get("local_model_result"), dict)
+                    and result["local_model_result"].get("request_sha256") == record["model_request_sha256"])
+        if terminal:
+            try:
+                plan = result["write_scope"]
+                original = bridge.load_json_bytes(request)
+                stream = bridge.model_stream_evidence(folder / "model-stream.ndjson", plan, original)
+                terminal = (plan["local_model_profile_sha256"] == record["profile_sha256"]
+                            and plan["local_model_request_sha256"] == record["model_request_sha256"]
+                            and plan["local_model_policy_sha256"] == record["model_policy_sha256"]
+                            and all(result.get(key) == value for key, value in stream.items())
+                            and bridge.local_model_worker_result(result, plan, original) == result["local_model_result"])
+            except (OSError, ValueError, KeyError, TypeError):
+                terminal = False
+    service = None
+    if not terminal:
+        old = record["service"]
+        need(bridge._model_process_start(old["pid"]) != old["started"],
+             "previous Ollama process still exists; no proof residual inference ended")
+        service = bridge.local_model_service_identity(cfg)
+        need((service["pid"], service["started"]) != (old["pid"], old["started"]),
+             "Ollama service has not been independently restarted")
+        need(service["pin"] == old["pin"], "replacement Ollama executable requires independent reconciliation")
+        deadline = time.monotonic() + 10
+        local_model.require_local_service(local_model._ollama_json, deadline)
+        running = local_model._ollama_json("ps", None, deadline)
+        need(type(running.get("models")) is list and not running["models"],
+             "replacement Ollama reports active model runners")
+        need(bridge.local_model_service_identity(cfg) == service,
+             "replacement Ollama service changed during reconciliation")
+    report = {"kind": "local_model_reconciliation_review", "release_commit": commit,
+              "request_id": rid, "intent_sha256": hashlib.sha256(raw).hexdigest(),
+              "terminal_result_verified": terminal, "result_sha256": result_hash,
+              "replacement_service": service, "original_service": record["service"],
+              "effect": "release only the model admission pointer; preserve all attempts and results; never replay"}
+    report["fingerprint"] = hashlib.sha256(_canonical_json(report)).hexdigest()
+    return report, raw
+
+
+def model_reconcile(home, cfg_path, cfg, fingerprint=None):
+    import bridge
+    _, commit = verify_local_model_release(home, cfg_path, cfg)
+    directory, gate = bridge.local_model_operation_gate(cfg)
+    try:
+        report, raw = _model_reconciliation_report(home, cfg, directory, commit)
+        if fingerprint is None:
+            return report
+        need(report["fingerprint"] == fingerprint, "model reconciliation review changed")
+        evidence = directory / ("reconciled-" + report["request_id"] + ".json")
+        evidence_raw = _canonical_json(report)
+        if os.path.lexists(evidence):
+            need(bridge._private_release_bytes(evidence, home) == evidence_raw,
+                 "existing model reconciliation evidence differs; hold")
+        else:
+            bridge.atomic_create(evidence, evidence_raw)
+        need(bridge.local_model_active(directory, cfg)[1] == raw,
+             "model attempt pointer changed after reconciliation review")
+        (directory / "active.json").unlink()
+        v6._fsync_dir(directory)
+        return {"status": "local_model_reconciled", "request_id": report["request_id"],
+                "history_preserved": True, "replayed": False}
+    finally:
+        gate.close()
+
+
+def preview_update_proposal(home, cfg_path, cfg, expected=None):
+    import bridge
+    import time
+    state, identity = bridge.update_proposal_context(cfg)
+    root = state / "maintenance-proposals"
+    raw = bridge._private_release_bytes(root / "latest.json", home)
+    record = json.loads(raw)
+    required = {"schema", "kind", "proposal_id", "request_sha256", "current_commit", "target_commit",
+                "current_manifest_sha256", "bridge_instance_id", "drive_root_folder_id",
+                "created_at", "expires_at"}
+    need(type(record) is dict and set(record) == required and type(record["schema"]) is int
+         and record["schema"] == 1 and record["kind"] == "bridge_update_proposal"
+         and isinstance(record["proposal_id"], str) and bridge.ID_RE.fullmatch(record["proposal_id"])
+         and type(record["created_at"]) is int and type(record["expires_at"]) is int
+         and record["expires_at"] == record["created_at"] + 86400
+         and record["created_at"] <= time.time() < record["expires_at"],
+         "invalid or expired advisory update proposal")
+    need(record["current_commit"] == identity["build_source_commit"] and
+         record["current_manifest_sha256"] == identity["build_manifest_sha256"] and
+         record["bridge_instance_id"] == cfg["bridge_instance_id"] and
+         record["drive_root_folder_id"] == cfg["drive_root_folder_id"],
+         "advisory update proposal belongs to another release or mailbox")
+    rid = record["proposal_id"]
+    need(bridge._private_release_bytes(root / ("proposal-" + rid + ".json"), home) == raw,
+         "advisory proposal record differs from pointer")
+    journal = state / "requests" / rid
+    request_raw = bridge._private_release_bytes(journal / "request.json", home, 2 << 20)
+    sha = hashlib.sha256(request_raw).hexdigest()
+    req = bridge.load_json_bytes(request_raw)
+    params = bridge.validate_maintenance_proposal(req.get("maintenance_proposal"))
+    need(sha == record["request_sha256"] and req.get("id") == rid and
+         params["current_commit"] == record["current_commit"] and
+         params["target_commit"] == record["target_commit"],
+         "advisory update proposal does not match the original request")
+    started = json.loads(bridge._private_release_bytes(journal / "started.json", home))
+    finished = json.loads(bridge._private_release_bytes(journal / "finished.json", home))
+    result = json.loads(bridge._private_release_bytes(journal / "result.json", home))
+    need(started.get("request_sha256") == sha and finished.get("request_sha256") == sha
+         and result.get("request_sha256") == sha and finished.get("status") == "completed"
+         and result.get("protocol") == 1 and result.get("kind") == "result"
+         and result.get("status") == "completed" and result.get("id") == rid
+         and result.get("proposal_sha256") == hashlib.sha256(raw).hexdigest()
+         and result.get("exit_code") == 0 and result.get("service_changes") is False,
+         "advisory update proposal has no verified terminal receipt")
+    target = record["target_commit"]
+    need(expected is None or expected == target, "proposed target changed since menu selection")
+    need(canonical_sha() == target, "proposed release is not exact canonical main")
+    require_deployment_ci(target)
+    return {"kind": "verified_update_proposal", "proposal_id": rid,
+            "current_commit": record["current_commit"], "target_commit": target,
+            "proposal_sha256": hashlib.sha256(raw).hexdigest(),
+            "service_changes": False, "operator_review_required": True}
+
+
+
+# Changes to these documented operator settings are displayed in full. Any
+# other changed configuration key requires a separate, explicit policy review.
+ACTIVATION_CONFIG_KEYS = frozenset({
+    "operator_approval_app", "operator_approval_public_key", "operator_approval_public_key_sha256",
+    "operator_confirmation_mode", "operator_confirmation_timeout_seconds",
+    "max_timeout_seconds", "rclone_timeout_seconds", "poll_seconds", "max_active_requests",
+    "health_seconds", "max_request_bytes", "max_command_bytes", "max_stdin_bytes",
+    "max_output_bytes", "wake_lease_enabled", "wake_grace_seconds", "trusted_operations",
+    "local_model_profile_schema",
+})
+
+
+def activation_config_delta(old, new):
+    need(all(old.get(k) == new.get(k) for k in (*IDENTITY, "shell")),
+         "target changes production identity or shell")
+    delta = {}
+    for key in sorted(set(old) | set(new)):
+        before = {"present": key in old, "value": old.get(key)}
+        after = {"present": key in new, "value": new.get(key)}
+        if _canonical_json(before) == _canonical_json(after):
+            continue
+        need(key in ACTIVATION_CONFIG_KEYS, "unknown changed operator setting: " + key)
+        delta[key] = {"before": before, "after": after}
+    return delta
+
+
+def activation_review(home, cfg_path, cfg, plan, host):
+    import operator_quiescence as q
+    commit = plan["release_commit"]
+    need(canonical_sha() == commit, "reviewed target is not canonical main")
+    require_deployment_ci(commit)
+    v6.require_no_quiescence(home)
+    v6.require_reconciled_runs(home)
+    evidence = require_qualification(home, cfg, plan)
+    target = v6.verify_release(plan)
+    before = json.loads(v6._owned_regular(Path(cfg["state_dir"]) / "health.json", 1 << 20))
+    source_commit = before.get("build_source_commit")
+    need(isinstance(source_commit, str) and HASH.fullmatch(source_commit) and source_commit != commit,
+         "upgrade requires a different exact versioned source release")
+    old_plan = plan_for(home, cfg, source_commit)
+    old = v6.verify_release(old_plan)
+    need(old["config_path"] == cfg_path and old["config"] == cfg and
+         before.get("build_manifest_sha256") == old["manifest_sha256"],
+         "installed source differs from activation review")
+    old_owner = v6.verify_single_owner(old_plan, home, host)
+    old_ctl = q.Controller(home, old_plan, cfg, old, host)
+    new_ctl = q.Controller(home, plan, target["config"], target, host)
+    old_ctl.validate_paths()
+    # The first installation of the drain-capable keeper must use the older
+    # independently reviewed migration. Never silently fall back from a
+    # malformed or changed drain-capable installed release.
+    drain_supported = "operator_quiescence_sha256" in old["manifest"]
+    if drain_supported:
+        need("operator_quiescence_sha256" in target["manifest"],
+             "target lacks inherited admission-hold support")
+        need(old_ctl.owner(None, False) == (old_owner["keeper_pid"], "open"),
+             "installed keeper is not open and exact")
+    report = {"kind": "maintenance_activation", "commit": commit,
+              "source_commit": source_commit, "keeper_pid": old_owner["keeper_pid"],
+              "source_manifest_sha256": old["manifest_sha256"],
+              "target_manifest_sha256": target["manifest_sha256"],
+              "target_qualification": evidence["identity"],
+              "config_delta": activation_config_delta(cfg, target["config"]),
+              "source_config_sha256": v6.sha256(v6._owned_regular(cfg_path, 1 << 16)),
+              "target_config_sha256": v6.sha256(v6._owned_regular(target["config_path"], 1 << 16)),
+              "source_registration_sha256": v6.sha256(old["plist_raw"]),
+              "target_registration_sha256": v6.sha256(target["plist_raw"]),
+              "launchd_delta": {key: {"before": a.get(key), "after": b.get(key)}
+                                for a, b in [(plistlib.loads(old["plist_raw"]),
+                                              plistlib.loads(target["plist_raw"]))]
+                                for key in sorted(set(a) | set(b)) if a.get(key) != b.get(key)},
+              "drain_supported": drain_supported,
+              "effects": ["Preserve all existing journals and previous verified release",
+                          "Stop admission and allow accepted work to finish" if drain_supported else
+                          "Initial legacy cutover requires separate fresh census review",
+                          "Install only the exact qualified target",
+                          "Verify sole target owner before opening admission",
+                          "Retain durable evidence and hold on an uncertain transition"],
+              "automatic_rollback": False}
+    report["fingerprint"] = v6.sha256(_canonical_json(report))
+    return report, old_ctl, new_ctl
+
+
+def activate_reviewed(home, cfg_path, cfg, plan, host, fingerprint):
+    import operator_quiescence as q
+    with v6.operator_mutation_guard(home):
+        current_path, current = read_current_config(home, host)
+        need(current_path == cfg_path and current == cfg, "live config changed before activation")
+        report, old, target = activation_review(home, cfg_path, cfg, plan, host)
+        q.native_parent(target)
+        need(report["fingerprint"] == fingerprint, "exact activation review changed")
+        need(report["drain_supported"], "initial legacy upgrade requires existing reviewed migration")
+        hold = q.UpgradeHold(old, target, report)
+        hold.begin()
+        hold.drain()
+        # Reverify qualification and canonical release after drainage. The
+        # activation consent cannot be reused for an updated target.
+        require_deployment_ci(plan["release_commit"])
+        evidence = require_qualification(home, cfg, plan)
+        need(evidence["identity"] == report["target_qualification"],
+             "qualification changed after drain")
+        report_now = hold.pre_stop()
+        return v6._migrate_locked(plan, report_now["fingerprint"], home, host,
+                                  qualified_identity=evidence["identity"], held_upgrade=hold)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed",
                                             "recovery-permissions-preview", "recovery-permissions-repair",
                                             "applications-entry-preview", "applications-entry-install", "open-staged",
-                                            "prepare-preview", "prepare-reviewed"])
+                                            "prepare-preview", "prepare-reviewed",
+                                            "local-model-profile-preview", "local-model-profile-apply",
+                                            "local-model-reconcile-preview", "local-model-reconcile-apply",
+                                            "preview-update-proposal", "activation-preview", "activation-reviewed",
+                                            "upgrade-reconcile-preview", "upgrade-reconcile-reviewed"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--plan-sha256")
     parser.add_argument("--fingerprint")
+    parser.add_argument("--profile-action", choices=("enable", "disable"))
     args = parser.parse_args(argv)
     need(sys.platform == "darwin", "operator staging requires macOS")
     need(not any(os.environ.get(k) for k in (
@@ -797,7 +1204,33 @@ def main(argv: list[str] | None = None) -> int:
         "_LOCAL_EXECUTOR_NESTED_VALIDATION")), "mailbox or nested validation context refused")
     v6.verify_operator_context(v6.Host())
     home = Path.home().resolve()
+    if args.command in ("upgrade-reconcile-preview", "upgrade-reconcile-reviewed"):
+        import operator_quiescence as q
+        need(isinstance(args.expected, str) and HASH.fullmatch(args.expected), "exact target required")
+        if args.command == "upgrade-reconcile-reviewed":
+            need(bool(args.fingerprint), "exact native reconciliation review required")
+        else:
+            need(args.fingerprint is None, "unexpected preview fingerprint")
+        print(json.dumps(q.reconcile_upgrade(home, args.expected, v6.Host(), args.fingerprint), sort_keys=True))
+        return 0
     cfg_path, cfg = read_current_config(home)
+    if args.command == "preview-update-proposal":
+        print(json.dumps(preview_update_proposal(home, cfg_path, cfg, args.expected), sort_keys=True))
+        return 0
+    if args.command in ("local-model-reconcile-preview", "local-model-reconcile-apply"):
+        if args.command == "local-model-reconcile-apply":
+            need(bool(args.fingerprint), "exact native model reconciliation review required")
+        print(json.dumps(model_reconcile(home, cfg_path, cfg, args.fingerprint), sort_keys=True))
+        return 0
+    if args.command in ("local-model-profile-preview", "local-model-profile-apply"):
+        need(args.profile_action is not None, "model profile action required")
+        if args.command == "local-model-profile-preview":
+            result = model_profile_preview(home, cfg_path, cfg, args.profile_action)
+        else:
+            need(bool(args.fingerprint), "exact native profile review required")
+            result = model_profile_apply(home, cfg_path, cfg, args.profile_action, args.fingerprint)
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.command in ("applications-entry-preview", "applications-entry-install"):
         need(bool(args.expected) and args.plan is not None and bool(args.plan_sha256),
              "exact verified maintenance release is required")
@@ -860,6 +1293,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             need(bool(args.fingerprint), "exact preparation review required")
             result = prepare_reviewed(home, cfg, plan, cfg_path, args.fingerprint)
+    elif args.command in ("activation-preview", "activation-reviewed"):
+        need(args.plan is not None and bool(args.plan_sha256), "exact reviewed activation plan required")
+        plan = reviewed_migration_plan(home, cfg, commit, args.plan, args.plan_sha256)
+        if args.command == "activation-preview":
+            result, _, _ = activation_review(home, cfg_path, cfg, plan, v6.Host())
+        else:
+            need(bool(args.fingerprint), "exact native activation review required")
+            result = activate_reviewed(home, cfg_path, cfg, plan, v6.Host(), args.fingerprint)
     elif args.command in ("qualify-reviewed", "migrate-reviewed"):
         need(args.plan is not None and bool(args.plan_sha256),
              "exact reviewed plan is required")

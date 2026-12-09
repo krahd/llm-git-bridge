@@ -27,7 +27,8 @@ class RetireTests(unittest.TestCase):
     def setUp(self):
         # Disposable tests may exercise Git removal but never lock the real
         # operator vault or inspect the actual production journal.
-        guard = patch.object(ret, "_operator_mutation", side_effect=lambda *a: nullcontext())
+        guard = patch.object(ret, "_operator_mutation", side_effect=lambda *a: nullcontext(
+            (lambda: {"fixture_hold": "exact"}) if len(a) == 3 and a[2] else None))
         quiet = patch.object(ret, "_check_quiescent_state")
         guard.start(); quiet.start()
         self.addCleanup(guard.stop); self.addCleanup(quiet.stop)

@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -86,6 +86,41 @@ class RetirementConsoleTests(unittest.TestCase):
             with self.assertRaisesRegex(console.v6.Hold,"metadata changed"):
                 console.retire_selected({"allowed_root":str(self.root)},self.state,selected)
             gc.assert_not_called()
+
+    def test_retirement_requires_exact_stopped_hold_and_empty_queue(self):
+        import operator_quiescence as q
+        commit = "a"*40
+        release_dir = self.home / ".local/share/local-executor-bridge-releases" / commit
+        cfg = {"allowed_root": str(self.root), "state_dir": str(self.state)}
+        plan = {"release_commit": commit}
+        release = {"manifest_sha256": "b"*64}
+        intent = {"nonce": "c"*64, "marker_sha256": "d"*64, "initial_pid": 123}
+        events = {"stop-intent": {"pid": 123}, "stopped": {"pid": 123}}
+        ctl = MagicMock()
+        ctl.read_operation.return_value = (intent, events, True)
+        ctl.strict_census.return_value = ({"daemon_processes": {}, "approval_apps": []},
+                                          {"loaded": False, "pid": None})
+        ctl.clean_work.return_value = {"queued": []}
+        with patch.object(console, "__file__", str(release_dir/"operator_retirement.py")), \
+             patch.object(console, "installed_context", return_value=(cfg, self.state)), \
+             patch.object(console.v6, "require_reconciled_runs"), \
+             patch.object(console.stage, "plan_for", return_value=plan), \
+             patch.object(console.v6, "verify_release", return_value=release), \
+             patch.object(q, "Controller", return_value=ctl):
+            with console.retirement_quiescence(self.home, self.state) as check:
+                self.assertEqual(check()["nonce"], intent["nonce"])
+                ctl.clean_work.return_value = {"queued": ["pending.json"]}
+                with self.assertRaisesRegex(console.v6.Hold, "pending mailbox"):
+                    check()
+                ctl.clean_work.return_value = {"queued": []}
+                ctl.read_operation.return_value = (intent, events, False)
+                with self.assertRaisesRegex(console.v6.Hold, "hold changed"):
+                    check()
+            ctl.unowned_locks.assert_called_once()
+            ctl.read_operation.return_value = (None, {}, False)
+            with self.assertRaisesRegex(console.v6.Hold, "completed exact independent"):
+                with console.retirement_quiescence(self.home, self.state):
+                    self.fail("unowned stop was accepted")
 
     def test_native_parent_requires_exact_independent_app(self):
         release = self.home / ".local/share/local-executor-bridge-releases" / ("a"*40)

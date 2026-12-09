@@ -56,10 +56,9 @@ candidate*, even if a receipt appears present.
 
 ## Operator-only retirement
 
-The active production daemon must be **stopped using the canonical production
-operations procedure** before any deletion. Never stop/upgrade/restart the
+The active production daemon must be **drained and stopped using the independent maintenance pause** before native deletion. Never stop/upgrade/restart the
 service from its own mailbox, and never execute these commands remotely.
-The verified native maintenance app provides **Review exact worktree retirement**. It offers bounded age candidates and accepts no remote selection or consent. After independently established service quiescence, select one candidate, inspect the full preservation report, and approve one exact review using the native click-only panel. Its direct child verifies the parent executable and release manifest, acquires both locks, rechecks the exact job digest and complete preservation fingerprint, and refuses any changed or ambiguous state. It does not unload or restart the service; a separately validated quiescence/restoration controller remains required.
+The verified native maintenance app provides **Review exact worktree retirement**. It offers bounded age candidates and accepts no remote selection or consent. After the exact reviewed pause has completed, with no queued requests, select one candidate, inspect the full preservation report, and approve one exact review using the native click-only panel. Its direct child verifies the parent executable and release manifest, acquires both locks, rechecks the exact job digest and complete preservation fingerprint, and refuses any changed or ambiguous state. It does not unload or restart the service; the installed independent pause/resume controller owns restoration. Native retirement holds the entire mailbox kernel lock union and rechecks the exact pause evidence, stopped owner, journal and empty queue before deletion; a resumed/replaced pause invalidates the review.
 
 The legacy interactive console is retained for emergency recovery only. No terminal commands or hidden-directory navigation are part of the normal native retirement review. Interrupted removal and explicitly authorised historical pre-receipt integrations use separate recovery procedures.
 

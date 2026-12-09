@@ -85,7 +85,7 @@ From a locally launched copy of the app, the operator may:
    directory for verified pre-bootstrap recovery review; the controller refuses
    unsealed, changed, partial, post-bootstrap or previously attempted rollback;
 7. inspect bounded worktree **age candidates**, which never authorises deletion;
-8. inspect and review one exact worktree retirement inside the verified native app, only after independent positive service quiescence.
+8. inspect and review one exact worktree retirement inside the verified native app, only after a completed exact independent maintenance pause and an empty pinned queue. The reviewed hold and kernel lock union remain binding throughout removal.
 
 The staging helper `operator_stage.py` reads the actual loaded keeper's private config and PID-bound manifest health, fetches the reviewed public canonical GitHub revision in a private snapshot, and stages only `--upgrade-stage-only`. It verifies that the loaded keeper and configuration remain unchanged and checks the staged manifest and interpreter. The full direct Mac suites run only in the independent, locally approved app on isolated canonical snapshots, not as mailbox test requests. Incomplete or reused staging paths require reconciliation.
 

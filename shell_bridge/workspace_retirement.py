@@ -487,7 +487,18 @@ def _operator_mutation(w, state: Path, native: bool = False):
         with v6.operator_mutation_guard(home):
             _require_operator(w, native)
             _check_quiescent_state(w, state)
-            yield
+            v6.require_reconciled_runs(home)
+            if native:
+                import operator_retirement as console
+                with console.retirement_quiescence(home, state) as recheck:
+                    yield recheck
+            else:
+                # Existing emergency CLI is not a way around an active
+                # independent upgrade intent.
+                import operator_quiescence as q
+                _need(w, not os.path.lexists(q.upgrade_vault(home) / "active"),
+                      "interrupted upgrade must be reconciled before retirement")
+                yield None
     except (v6.Hold, OSError, ValueError) as exc:
         raise w.WorkspaceError("independent operator mutation held: " + str(exc)) from exc
 
@@ -674,7 +685,8 @@ def native_review(w, args, state: Path) -> dict:
     _need(w, isinstance(args.job, str) and JOB_ID.fullmatch(args.job) is not None,
           "invalid selected job")
     _require_operator(w, True)
-    with _operator_mutation(w, state, True):
+    with _operator_mutation(w, state, True) as recheck:
+        _need(w, callable(recheck), "missing stopped-owner proof")
         lock = _retirement_job_lock(w, state, args.job)
         try:
             _verify_native_selection(w, args, state)
@@ -689,6 +701,7 @@ def native_review(w, args, state: Path) -> dict:
             _require_operator(w, True)
             _check_quiescent_state(w, state)
             _verify_native_selection(w, args, state)
+            identity["maintenance_hold"] = recheck()
             return _native_review_digest(job, repo, wt, identity, args.expected_job_sha256,
                                          args.expected_release_commit)
         finally:
@@ -707,6 +720,9 @@ def _retire_locked(w, args, state: Path) -> dict:
     _require_operator(w, native)
     identity = _review_identity(w, state, job, repo, wt, stats, tip, allowed_root)
     if native:
+        recheck = getattr(args, "_native_quiescence_check", None)
+        _need(w, callable(recheck), "missing stopped-owner proof")
+        identity["maintenance_hold"] = recheck()
         _need(w, _native_review_digest(job, repo, wt, identity, args.expected_job_sha256,
                                       args.expected_release_commit)["fingerprint"] == native_digest,
               "native preservation review changed; no retirement authorised")
@@ -724,9 +740,14 @@ def _retire_locked(w, args, state: Path) -> dict:
     tip = _check_remote(w, state, job, repo, args.allow_legacy, allowed_root=allowed_root)
     _require_operator(w, native)
     _check_quiescent_state(w, state)
-    _need(w, _review_identity(w, state, current, repo, wt, stats, tip, allowed_root) == identity,
+    latest_identity = _review_identity(w, state, current, repo, wt, stats, tip, allowed_root)
+    if native:
+        latest_identity["maintenance_hold"] = recheck()
+    _need(w, latest_identity == identity,
           "retirement preservation evidence changed after inspection")
     _verify_native_selection(w, args, state)
+    if native:
+        _need(w, recheck() == identity["maintenance_hold"], "stopped-owner proof changed before removal")
     before = _volume_available(wt.parent)
     # A durable exact-job intent is written only *after* all validation.
     # If interrupted between Git removal and final metadata commit, the
@@ -796,7 +817,8 @@ def gc_jobs(args, w):
               and not args.allow_legacy, "invalid native review binding")
     _require_operator(w, native)
     state = w.state_root(args.state_dir)
-    with _operator_mutation(w, state, native):
+    with _operator_mutation(w, state, native) as recheck:
+        args._native_quiescence_check = recheck if native else None
         try:
             lock = _retirement_job_lock(w, state, args.job)
         except (OSError, ValueError) as exc:
