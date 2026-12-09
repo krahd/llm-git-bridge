@@ -1,4 +1,5 @@
 import plistlib
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -65,6 +66,43 @@ class UniqueApprovalBundleIdentityTests(unittest.TestCase):
         self.assertIn("alert.window.makeKeyAndOrderFront(nil)", review)
         self.assertIn("alert.window.makeFirstResponder(contents)", review)
         self.assertIn('button.keyEquivalent = ""', review)
+
+    def test_every_window_presentation_uses_explicit_display(self):
+        source = (ROOT / "approval_gui.swift").read_text(encoding="utf-8")
+        self.assertNotIn("alert.window.center()", source)
+        self.assertIn("menu.delegate = self", source)
+        self.assertIn("menuOpeningPoint = NSEvent.mouseLocation", source)
+        self.assertIn("targetPoint: menuOpeningPoint ?? NSEvent.mouseLocation", source)
+        self.assertIn("targetPoint: NSEvent.mouseLocation", source)
+        self.assertIn("applicationDidChangeScreenParameters", source)
+        self.assertEqual(source.count("positionWindow(alert.window, at: targetPoint)"), 4)
+        self.assertIn("screen.visibleFrame", source)
+
+    @unittest.skipUnless(shutil.which("swift"), "requires Swift")
+    def test_real_swift_placement_geometry(self):
+        source = (ROOT / "approval_gui.swift").read_text(encoding="utf-8")
+        geometry = source.split("struct ApprovalWindowPlacement {", 1)[1].split("// A heartbeat", 1)[0]
+        driver = r'''
+let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
+let left = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+let above = CGRect(x: 0, y: 900, width: 1920, height: 1080)
+let frames = [primary, left, above]
+precondition(ApprovalWindowPlacement.screenIndex(at: CGPoint(x: 700, y: 890), frames: frames) == 0)
+precondition(ApprovalWindowPlacement.screenIndex(at: CGPoint(x: -800, y: 1070), frames: frames) == 1)
+precondition(ApprovalWindowPlacement.screenIndex(at: CGPoint(x: 800, y: 1970), frames: frames) == 2)
+precondition(ApprovalWindowPlacement.screenIndex(at: CGPoint(x: -800, y: 1070), frames: [primary]) == nil)
+precondition(ApprovalWindowPlacement.screenIndex(at: .zero, frames: []) == nil)
+let visible = CGRect(x: -1920, y: 50, width: 1920, height: 1000)
+let size = CGSize(width: 800, height: 500)
+let origin = ApprovalWindowPlacement.origin(for: size, in: visible)
+precondition(origin == CGPoint(x: -1360, y: 300))
+precondition(visible.contains(CGRect(origin: origin, size: size)))
+precondition(ApprovalWindowPlacement.origin(for: CGSize(width: 2200, height: 1200), in: visible) == visible.origin)
+'''
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            path = Path(tmp) / "placement.swift"
+            path.write_text("import Foundation\n#if canImport(CoreGraphics)\nimport CoreGraphics\n#endif\nstruct ApprovalWindowPlacement {" + geometry + driver)
+            subprocess.run([shutil.which("swift"), str(path)], check=True, timeout=90)
 
     def test_build_metadata_has_validated_timestamp_and_commit(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
