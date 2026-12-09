@@ -24,12 +24,20 @@ class OwnerModelProfileTests(unittest.TestCase):
         self.cfg = {"allowed_root": str(self.root), "drive_root_folder_id": "root-id",
                     "bridge_instance_id": "owner-instance"}
         self.commit = "a"*40
+        self.service = {"pid": 100, "started": "fixture start",
+                        "pin": {"executable": "/Applications/Ollama.app/ollama", "sha256": "e"*64}}
+        import bridge
+        patcher = patch.object(bridge, "local_model_service_identity", return_value=self.service)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.inventory = {"models": [{"name": "qwen4:tag", "digest": "b"*64, "size": 123},
                                       {"name": "remote:cloud", "digest": "c"*64, "size": 1}]}
         patcher = patch.object(stage, "verify_local_model_release", return_value=(self.profile, self.commit))
         patcher.start()
         self.addCleanup(patcher.stop)
-        patcher = patch.object(local_model, "_ollama_json", side_effect=lambda *args: self.inventory)
+        self.cloud_status = {"cloud": {"disabled": True, "source": "config"}}
+        patcher = patch.object(local_model, "_ollama_json", side_effect=lambda route, *args:
+                               self.cloud_status if route == "status" else self.inventory)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -57,6 +65,12 @@ class OwnerModelProfileTests(unittest.TestCase):
         self.assertIsNone(local_model.profile_policy(json.loads(self.profile.read_bytes()), self.cfg))
         self.assertEqual(len(list(history.glob("*.json"))), 2)
         self.assertNotEqual(disabled["profile_sha256"], result["profile_sha256"])
+
+    def test_cloud_policy_must_be_disabled_before_owner_enrolment(self):
+        self.cloud_status = {"cloud": {"disabled": False, "source": "none"}}
+        with self.assertRaises(local_model.ModelPolicyError):
+            self.preview("enable")
+        self.assertFalse(self.profile.exists())
 
     def test_changed_inventory_invalidates_review(self):
         review = self.preview("enable")

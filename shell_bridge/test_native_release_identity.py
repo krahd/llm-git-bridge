@@ -42,6 +42,7 @@ class NativeIdentityTests(unittest.TestCase):
                     "MaintenanceSourceCommit": COMMIT, "MaintenancePythonPath": str(runtime),
                     "MaintenanceControllerPath": str(base/"v6_consolidate.py"),
                     "MaintenanceStagePath": str(base/"operator_stage.py"),
+                    "MaintenanceQuiescencePath": str(base/"operator_quiescence.py"),
                     "MaintenanceWorkflowPath": str(base/"conversation_workflows.py"),
                     "MaintenanceWorkspacePath": str(base/"workspace.py"),
                     "MaintenanceStateDir": str(state), "MaintenanceAllowedRoot": str(root)}

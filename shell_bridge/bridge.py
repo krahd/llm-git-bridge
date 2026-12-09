@@ -558,7 +558,13 @@ def _private_release_bytes(path: Path, home: Path, limit: int = 65536) -> bytes:
             raise TrustedOperationPolicyError("unsafe local-model release evidence")
         with os.fdopen(fd, "rb", closefd=False) as handle:
             raw = handle.read(limit)
-        if len(raw) != st.st_size or len(raw) >= limit:
+        after = os.fstat(fd)
+        current = path.lstat()
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                    info.st_ctime_ns, info.st_mode, info.st_uid, info.st_nlink)
+        if (len(raw) != st.st_size or len(raw) >= limit
+                or identity(st) != identity(after) or identity(st) != identity(current)):
             raise TrustedOperationPolicyError("local-model release evidence changed")
         return raw
     finally:
@@ -673,22 +679,372 @@ def local_model_release_evidence(operation, cfg):
     return home, profile, manifest
 
 
+def _model_listener_pid(raw: str) -> int:
+    """Parse fixed lsof field output, requiring one loopback-only listener."""
+    pids = set()
+    endpoints = []
+    pid = None
+    for line in raw.splitlines():
+        if not line:
+            continue
+        if line.startswith("p"):
+            value = line[1:]
+            if not value.isascii() or not value.isdigit() or int(value) <= 1:
+                raise ValueError("invalid Ollama listener PID")
+            pid = int(value)
+            pids.add(pid)
+        elif line.startswith("n"):
+            if pid is None:
+                raise ValueError("Ollama listener lacks process identity")
+            endpoints.append((pid, line[1:]))
+        elif not line.startswith(("f", "c")):
+            raise ValueError("unexpected Ollama listener evidence")
+    if (len(pids) != 1 or not endpoints
+            or any(endpoint not in ("127.0.0.1:11434", "[::1]:11434")
+                   for _, endpoint in endpoints)
+            or not any(endpoint == "127.0.0.1:11434" for _, endpoint in endpoints)):
+        raise ValueError("Ollama must have exactly one IPv4 loopback-only listener owner")
+    return next(iter(pids))
+
+
+def _model_process_start(pid: int) -> str | None:
+    if type(pid) is not int or pid <= 1:
+        raise ValueError("invalid model process identity")
+    result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "uid=", "-o", "lstart="],
+                            capture_output=True, text=True, timeout=5,
+                            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
+        return None
+    fields = result.stdout.strip().split(None, 1)
+    if (result.returncode != 0 or len(fields) != 2 or fields[0] != str(os.getuid())
+            or not fields[1] or len(fields[1]) > 80 or "\n" in fields[1]):
+        raise ValueError("cannot verify owner of local model service")
+    return fields[1]
+
+
+def _model_listener():
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-iTCP:11434",
+                             "-sTCP:LISTEN", "-Fpn"], capture_output=True,
+                            text=True, timeout=5, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    if result.returncode != 0 or len(result.stdout) > 16384 or result.stderr.strip():
+        raise ValueError("cannot establish exact local Ollama listener")
+    return _model_listener_pid(result.stdout)
+
+
+def local_model_service_identity(cfg):
+    """Pin the owner-installed listener, not an arbitrary service on localhost.
+
+    This is an OS process identity and executable check; the worker separately
+    verifies Ollama's effective cloud policy. Neither claims isolation from a
+    malicious same-user process or proves an immutable model store.
+    """
+    if sys.platform != "darwin":
+        raise ValueError("local model service identity requires macOS")
+    import ctypes
+    pid = _model_listener()
+    started = _model_process_start(pid)
+    if started is None:
+        raise ValueError("Ollama listener disappeared")
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    proc_path = lib.proc_pidpath
+    proc_path.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    proc_path.restype = ctypes.c_int
+    buf = ctypes.create_string_buffer(4096)
+    n = proc_path(pid, buf, len(buf))
+    if not 0 < n < len(buf):
+        raise ValueError("cannot identify local Ollama executable")
+    executable = Path(os.fsdecode(buf.value))
+    root = Path(cfg["allowed_root"]).resolve()
+    if (not executable.is_absolute() or executable.resolve(strict=True) != executable
+            or executable.name.casefold() != "ollama" or executable.is_relative_to(root)):
+        raise ValueError("Ollama executable is not an independently installed canonical binary")
+    for parent in executable.parents:
+        st = parent.lstat()
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, os.getuid())
+                or st.st_mode & 0o002):
+            raise ValueError("Ollama executable has an unsafe ancestor")
+    fd = os.open(executable, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.getuid())
+                or st.st_mode & 0o022 or not 0 < st.st_size <= 512 * 1024 * 1024):
+            raise ValueError("Ollama executable is not an owned, bounded, non-writable-by-others binary")
+        h = hashlib.sha256()
+        remaining = st.st_size
+        while remaining:
+            data = os.read(fd, min(1048576, remaining))
+            if not data:
+                raise ValueError("Ollama executable changed during verification")
+            h.update(data)
+            remaining -= len(data)
+        after = os.fstat(fd)
+        current = executable.lstat()
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if identity(st) != identity(after) or identity(st) != identity(current):
+            raise ValueError("Ollama executable identity changed")
+    finally:
+        os.close(fd)
+    if _model_listener() != pid or _model_process_start(pid) != started:
+        raise ValueError("Ollama listener changed during verification")
+    return {"pid": pid, "started": started,
+            "pin": {"executable": str(executable), "sha256": h.hexdigest()}}
+
+
+def _model_gate_directory(cfg, *, create=True):
+    home = Path.home().resolve()
+    state = Path(cfg["state_dir"])
+    allowed = Path(cfg["allowed_root"]).resolve()
+    if (state != home / ".local/state/chatgpt-shell-bridge" or state.resolve() != state
+            or state.is_relative_to(allowed) or allowed.is_relative_to(state)):
+        raise ValueError("model state is not outside the agent root")
+    for node in (state, *state.parents):
+        st = node.lstat()
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
+                or st.st_mode & (0o077 if node == state else 0o022)):
+            raise ValueError("model state ancestry is not private and owned")
+        if node == home:
+            break
+    directory = state / "local-model-operations"
+    if create:
+        ensure_directory_durable(directory, mode=0o700)
+    elif not os.path.lexists(directory):
+        return directory
+    st = directory.lstat()
+    if (directory.resolve() != directory or not stat.S_ISDIR(st.st_mode)
+            or st.st_uid != os.getuid() or st.st_mode & 0o077):
+        raise ValueError("model operation directory is unsafe")
+    return directory
+
+
+def _open_model_lock(path, *, create=False, shared=False):
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK |
+                 (os.O_CREAT if create else 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        current = path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or st.st_mode & 0o077 or st.st_nlink != 1
+                or (st.st_dev, st.st_ino) != (current.st_dev, current.st_ino)):
+            raise ValueError("model operation lock is unsafe")
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        return os.fdopen(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def local_model_operation_gate(cfg):
+    directory = _model_gate_directory(cfg)
+    return directory, _open_model_lock(directory / "gate.lock", create=True)
+
+
+def local_model_active(directory, cfg):
+    pointer = directory / "active.json"
+    if not os.path.lexists(pointer):
+        return None, None
+    raw = _private_release_bytes(pointer, Path.home().resolve())
+    record = load_json_bytes(raw)
+    keys = {"schema", "kind", "request_id", "request_sha256", "operation_id",
+            "profile_sha256", "model_request_sha256", "model_policy_sha256", "service", "mailbox",
+            "created_at"}
+    from local_model import mailbox_identity, model_digest, service_pin
+    if (set(record) != keys or type(record["schema"]) is not int or record["schema"] != 1
+            or record["kind"] != "local_model_attempt"
+            or not all(type(record[k]) is str and ID_RE.fullmatch(record[k])
+                       for k in ("request_id", "operation_id"))
+            or type(record["created_at"]) is not int
+            or record["mailbox"] != mailbox_identity(cfg)):
+        raise ValueError("model attempt identity is invalid")
+    for key in ("request_sha256", "profile_sha256", "model_request_sha256", "model_policy_sha256"):
+        model_digest(record[key])
+    service = record["service"]
+    if (type(service) is not dict or set(service) != {"pid", "started", "pin"}
+            or type(service["pid"]) is not int or service["pid"] <= 1
+            or type(service["started"]) is not str or not service["started"]
+            or len(service["started"]) > 80):
+        raise ValueError("model attempt service identity is invalid")
+    service_pin(service["pin"])
+    if _private_release_bytes(directory / ("intent-" + record["request_id"] + ".json"),
+                              Path.home().resolve()) != raw:
+        raise ValueError("model attempt pointer differs from immutable intent")
+    return record, raw
+
+
+def local_model_begin(directory, cfg, request, request_sha, plan, service):
+    from local_model import canonical, mailbox_identity
+    if local_model_active(directory, cfg)[0] is not None:
+        raise ValueError("previous local model attempt requires reconciliation")
+    record = {"schema": 1, "kind": "local_model_attempt", "request_id": request["id"],
+              "operation_id": request["operation_id"], "request_sha256": request_sha,
+              "profile_sha256": plan["local_model_profile_sha256"],
+              "model_request_sha256": plan["local_model_request_sha256"],
+              "model_policy_sha256": plan["local_model_policy_sha256"],
+              "service": service, "mailbox": mailbox_identity(cfg), "created_at": int(time.time())}
+    raw = canonical(record)
+    atomic_create(directory / ("intent-" + request["id"] + ".json"), raw)
+    atomic_create(directory / "active.json", raw)
+    return raw
+
+
+class LocalModelStreamCapture:
+    """Private, append-only evidence; the child has no writable file path."""
+    def __init__(self, path, limit):
+        self.path = path
+        self.limit = limit
+        self.count = 0
+        self.digest = hashlib.sha256()
+        self.lock = threading.Lock()
+        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fsync(self.fd)
+            _sync_directory(path.parent)
+        except BaseException:
+            os.close(self.fd)
+            self.fd = None
+            raise
+
+    def append(self, data):
+        with self.lock:
+            if self.fd is None or self.count + len(data) > self.limit:
+                raise ValueError("local model stream capture exceeds bound or is closed")
+            view = memoryview(data)
+            while view:
+                written = os.write(self.fd, view)
+                if written <= 0:
+                    raise OSError("local model stream capture made no progress")
+                view = view[written:]
+            os.fsync(self.fd)
+            self.digest.update(data)
+            self.count += len(data)
+
+    def close(self):
+        with self.lock:
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+
+
+def _model_stream_expected(plan, request):
+    params = request["trusted_operation"]["parameters"]
+    expected = {"action": params["action"], "request_sha256": plan["local_model_request_sha256"],
+                "policy_sha256": plan["local_model_policy_sha256"]}
+    if params["action"] == "generate":
+        expected.update(model=params["model"], digest=params["digest"])
+    return expected
+
+
+def model_stream_evidence(path, plan, request, *, partial=False):
+    from local_model import MAX_CAPTURE_BYTES, parse_worker_stream
+    raw = _private_release_bytes(path, Path.home().resolve(), MAX_CAPTURE_BYTES + 1)
+    result = parse_worker_stream(raw, _model_stream_expected(plan, request), partial=partial)
+    return {"local_model_stream_sha256": sha256_bytes(raw), "local_model_stream_bytes": len(raw),
+            **({"local_model_partial": result} if partial and result is not None else {})}
+
+
+def recovered_model_stream(cfg, rid, request_sha, request_dir, raw_request):
+    try:
+        directory = _model_gate_directory(cfg, create=False)
+        record, _ = local_model_active(directory, cfg)
+        if record is None or record["request_id"] != rid or record["request_sha256"] != request_sha:
+            return {}
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+    details = {"local_model_reconciliation_required": True}
+    try:
+        request = load_json_bytes(raw_request)
+        if request.get("operation_id") != record["operation_id"]:
+            return details
+        plan = {"local_model_request_sha256": record["model_request_sha256"],
+                "local_model_policy_sha256": record["model_policy_sha256"]}
+        details.update(model_stream_evidence(request_dir / "model-stream.ndjson",
+                                             plan, request, partial=True))
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return details
+
+
+def local_model_worker_result(result, plan, request):
+    from local_model import parse_worker_stream
+    if (result.get("exit_code") != 0 or result.get("timed_out") is not False
+            or result.get("aborted_by_daemon_shutdown") is not False
+            or result.get("streams_incomplete") is not False
+            or result.get("output_limited") is not False
+            or result.get("stdout_capture_failed") is not False):
+        raise ValueError("local model worker has no complete successful response")
+    raw = base64.b64decode(result["stdout_b64"], validate=True)
+    if len(raw) != result.get("stdout_bytes") or sha256_bytes(raw) != result.get("stdout_sha256"):
+        raise ValueError("local model worker receipt digest mismatch")
+    if (result.get("local_model_stream_bytes") != len(raw)
+            or result.get("local_model_stream_sha256") != sha256_bytes(raw)):
+        raise ValueError("durable model stream differs from worker output")
+    return parse_worker_stream(raw, _model_stream_expected(plan, request))
+
+
+
+def local_model_complete(directory, cfg, attempt, local_result):
+    record, raw = local_model_active(directory, cfg)
+    if raw != attempt:
+        raise ValueError("local model attempt changed before completion")
+    result = load_json_bytes(_private_release_bytes(local_result, Path.home().resolve(), 64 << 20))
+    finished = load_json_bytes(_private_release_bytes(local_result.with_name("finished.json"),
+                                                       Path.home().resolve()))
+    if (result.get("status") != "completed" or result.get("exit_code") != 0
+            or result.get("id") != record["request_id"]
+            or result.get("request_sha256") != record["request_sha256"]
+            or finished != {"status": "completed", "request_sha256": record["request_sha256"]}
+            or result.get("local_model_receipt_verified") is not True
+            or result.get("local_model_reconciliation_required") is not False
+            or type(result.get("local_model_result")) is not dict
+            or result["local_model_result"].get("request_sha256") != record["model_request_sha256"]):
+        raise ValueError("model completion is not backed by a verified terminal receipt")
+    receipt = {"schema": 1, "kind": "local_model_attempt_completed",
+               "intent_sha256": sha256_bytes(raw), "result_sha256": sha256_file(local_result)}
+    atomic_create(directory / ("completed-" + record["request_id"] + ".json"),
+                  json.dumps(receipt, sort_keys=True).encode("ascii"))
+    if local_model_active(directory, cfg)[1] != raw:
+        raise ValueError("model attempt changed before releasing active pointer")
+    (directory / "active.json").unlink()
+    _sync_directory(directory)
+
+
 def local_model_policy_for_release(operation, cfg):
     home, profile, _ = local_model_release_evidence(operation, cfg)
-    from local_model import profile_policy
+    from local_model import profile_policy, service_pin
     raw = _private_release_bytes(profile, home)
     profile_digest = sha256_bytes(raw)
     history = profile.parent / "local-model-profile-history" / (profile_digest + ".json")
     if _private_release_bytes(history, home) != raw:
         raise TrustedOperationPolicyError("local-model profile history does not match")
-    policy = profile_policy(json.loads(raw), cfg)
+    record = json.loads(raw)
+    policy = profile_policy(record, cfg)
     if policy is None:
         raise TrustedOperationPolicyError("owner has disabled local-model access")
-    return policy, profile_digest
+    return policy, profile_digest, service_pin(record["service_pin"])
+
+
+def _local_model_sandbox_profile(home: Path, helper: Path, agent_root: Path, *, port: int = 11434) -> str:
+    # port is a private test seam for a disposable listener; the dispatcher
+    # never accepts a port from the request, profile or operator config.
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid sandbox test port")
+    profile = [
+        "(version 1)", "(allow default)", "(deny network*)",
+        f'(allow network-outbound (remote ip "localhost:{port}"))',
+        "(deny file-write*)", '(allow file-write* (literal "/dev/null"))',
+        f'(deny file-read* (subpath "{_sbpl_string(str(home))}"))',
+        f'(deny file-read* (subpath "{_sbpl_string(str(agent_root))}"))',
+        f'(allow file-read* (literal "{_sbpl_string(str(helper))}"))',
+    ]
+    for ancestor in helper.parents:
+        profile.append(f'(allow file-read-metadata (literal "{_sbpl_string(str(ancestor))}"))')
+        if ancestor == home.parent:
+            break
+    return "".join(profile)
 
 
 def local_model_invocation(operation, cfg, request, plan):
-    policy, profile_digest = local_model_policy_for_release(operation, cfg)
+    policy, profile_digest, pin = local_model_policy_for_release(operation, cfg)
     from local_model import canonical, request_identity
     parameters = request["trusted_operation"]["parameters"]
     if (profile_digest != plan.get("local_model_profile_sha256")
@@ -700,21 +1056,14 @@ def local_model_invocation(operation, cfg, request, plan):
     if python.is_relative_to(home):
         raise TrustedOperationPolicyError("local-model worker requires an independently installed system interpreter")
     helper = operation.executable
-    profile = [
-        "(version 1)", "(allow default)", "(deny network*)",
-        '(allow network-outbound (remote ip "localhost:11434"))',
-        "(deny file-write*)", '(allow file-write* (literal "/dev/null"))',
-        f'(deny file-read* (subpath "{_sbpl_string(str(home))}"))',
-        f'(allow file-read* (literal "{_sbpl_string(str(helper))}"))',
-    ]
-    for ancestor in helper.parents:
-        profile.append(f'(allow file-read-metadata (literal "{_sbpl_string(str(ancestor))}"))')
-        if ancestor == home.parent:
-            break
-    argv = [str(SANDBOX_EXEC), "-p", "".join(profile), "/usr/bin/env", "-i",
+    profile = _local_model_sandbox_profile(home, helper, Path(cfg["allowed_root"]).resolve())
+    argv = [str(SANDBOX_EXEC), "-p", profile, "/usr/bin/env", "-i",
             "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", str(python), "-I", "-S", "-B",
             str(helper)]
-    return argv, canonical({"policy": policy.as_dict(), "request": parameters})
+    service = local_model_service_identity(cfg)
+    if service["pin"] != pin:
+        raise TrustedOperationPolicyError("local Ollama executable changed; review enrolment again")
+    return argv, canonical({"policy": policy.as_dict(), "request": parameters}), service
 
 
 def resolve_write_plan(request: dict, cfg: dict) -> dict:
@@ -737,8 +1086,8 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
             cfg, requested_op["name"], requested_op["action"], allowed_root
         )
         if operation.name == "local-model":
-            policy, profile_digest = local_model_policy_for_release(operation, cfg)
-            from local_model import request_identity
+            policy, profile_digest, pin = local_model_policy_for_release(operation, cfg)
+            from local_model import canonical, request_identity
             if request["timeout"] > policy.max_seconds:
                 raise TrustedOperationPolicyError("local-model request timeout exceeds enrolled ceiling")
             return {
@@ -753,6 +1102,7 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
                 "trusted_operation_roots": [str(root) for root in operation.permitted_roots],
                 "local_model_policy_sha256": policy.identity,
                 "local_model_profile_sha256": profile_digest,
+                "local_model_service_pin_sha256": sha256_bytes(canonical(pin)),
                 "local_model_request_sha256": request_identity(requested_op["parameters"], policy),
                 "local_model_preapproved": policy.preapproved,
             }
@@ -1200,7 +1550,7 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
               sandbox_allow_network: bool = True,
               sandbox_read_roots: list[Path] | None = None,
               sandbox_deny_home_reads: bool = False,
-              argv_override: list[str] | None = None) -> dict:
+              argv_override: list[str] | None = None, on_stdout=None) -> dict:
     shell_path = Path(shell)
     if not shell_path.is_absolute() or not shell_path.is_file() or not os.access(shell_path, os.X_OK):
         raise ValueError("configured shell must be an existing absolute file")
@@ -1247,11 +1597,22 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
         if sandbox_temp is not None:
             shutil.rmtree(sandbox_temp, ignore_errors=True)
         raise
-    if on_spawn is not None:
-        on_spawn(p.pid, started)
+    try:
+        if on_spawn is not None:
+            on_spawn(p.pid, started)
+    except BaseException:
+        _terminate_process_group(p)
+        p.wait()
+        for stream in (p.stdin, p.stdout, p.stderr):
+            if stream is not None:
+                stream.close()
+        if sandbox_temp is not None:
+            shutil.rmtree(sandbox_temp, ignore_errors=True)
+        raise
     stdout_buf = bytearray()
     stderr_buf = bytearray()
     limit_event = threading.Event()
+    capture_failed = threading.Event()
     kill_lock = threading.Lock()
 
     def request_termination() -> None:
@@ -1262,15 +1623,23 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
                 except ProcessLookupError:
                     pass
 
-    def reader(stream, buf):
+    def reader(stream, buf, capture=None):
         try:
             while True:
-                chunk = stream.read(65536)
+                chunk = stream.read1(65536) if capture is not None else stream.read(65536)
                 if not chunk:
                     return
                 remaining = max_output_bytes - len(buf)
                 if remaining > 0:
-                    buf.extend(chunk[:remaining])
+                    accepted = chunk[:remaining]
+                    if capture is not None:
+                        try:
+                            capture(accepted)
+                        except Exception:
+                            capture_failed.set()
+                            request_termination()
+                            return
+                    buf.extend(accepted)
                 if len(chunk) > remaining:
                     limit_event.set()
                     request_termination()
@@ -1297,7 +1666,7 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
                 pass
 
     readers = [
-        threading.Thread(target=reader, args=(p.stdout, stdout_buf), daemon=True),
+        threading.Thread(target=reader, args=(p.stdout, stdout_buf, on_stdout), daemon=True),
         threading.Thread(target=reader, args=(p.stderr, stderr_buf), daemon=True),
     ]
     writer_thread = threading.Thread(target=writer, daemon=True)
@@ -1352,6 +1721,7 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
         "aborted_by_daemon_shutdown": aborted,
         "streams_incomplete": streams_incomplete,
         "output_limited": limit_event.is_set(),
+        **({"stdout_capture_failed": capture_failed.is_set()} if on_stdout is not None else {}),
         "duration_seconds": round(finished - started, 6),
         "stdout_b64": base64.b64encode(stdout).decode("ascii"),
         "stderr_b64": base64.b64encode(stderr).decode("ascii"),
@@ -1481,12 +1851,14 @@ def _write_upload_delete(result: dict, local_path: Path, name: str, cfg: dict) -
 
 
 def _persist_then_publish(result: dict, local_result: Path, finished_marker: Path,
-                          name: str, cfg: dict) -> None:
+                          name: str, cfg: dict, *, after_local_persist=None) -> None:
     atomic_write(local_result, json.dumps(result, indent=2, sort_keys=True).encode("utf-8"))
     atomic_write(finished_marker, json.dumps({
         "status": result["status"],
         "request_sha256": result["request_sha256"],
     }, sort_keys=True).encode("utf-8"))
+    if after_local_persist is not None:
+        after_local_persist()
     if cfg.get("drive_root_folder_id"):
         copy_to_remote_cfg(local_result, cfg, f"results/{name}")
         delete_remote_cfg(cfg, f"requests/{name}")
@@ -1666,6 +2038,7 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
         active_marker.unlink(missing_ok=True)
         result = result_envelope(rid_guess, request_sha, "indeterminate", {
             "message": "daemon previously recorded STARTED without FINISHED; active process was contained if still present; request was not re-executed",
+            **recovered_model_stream(cfg, rid_guess, request_sha, request_dir, raw),
         })
         _persist_then_publish(result, local_result, finished_marker, name, cfg)
         return
@@ -1841,7 +2214,8 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 *(str(root) for root in installed_op.permitted_roots),
             ]
             if installed_op.name == "local-model":
-                trusted_argv, execution_stdin = local_model_invocation(installed_op, cfg, v, write_plan)
+                # Actual policy and service recheck happens under the shared
+                # native-profile gate immediately before durable admission.
                 execution_cwd = installed_op.executable.parent
             if installed_op.name == "conversation-workflows":
                 if not conversation_helper_matches_release(installed_op, cfg):
@@ -1857,6 +2231,13 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
             return
 
     model_locked = False
+    model_gate = None
+    profile_gate = None
+    model_directory = None
+    model_attempt = None
+    model_service = None
+    model_capture = None
+    model_verified = False
     if write_plan.get("trusted_operation_name") == "local-model":
         model_locked = _LOCAL_MODEL_LOCK.acquire(blocking=False)
         if not model_locked:
@@ -1867,6 +2248,22 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
             _persist_then_publish(result, local_result, finished_marker, name, cfg)
             return
     try:
+        if model_locked:
+            try:
+                model_directory, model_gate = local_model_operation_gate(cfg)
+                _, profile_path, _ = local_model_release_evidence(installed_op, cfg)
+                profile_gate = _open_model_lock(profile_path.parent / ".local-model-profile.lock", shared=True)
+                previous, _ = local_model_active(model_directory, cfg)
+                if previous is not None and v["trusted_operation"]["action"] == "generate":
+                    raise ValueError("previous local inference requires independent reconciliation")
+                trusted_argv, execution_stdin, model_service = local_model_invocation(installed_op, cfg, v, write_plan)
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+                result = result_envelope(v["id"], request_sha, "rejected", {
+                    "message": f"local model admission refused: {exc}",
+                    "policy_reason": "local_model_admission_hold",
+                })
+                _persist_then_publish(result, local_result, finished_marker, name, cfg)
+                return
         try:
             atomic_create(started_marker, json.dumps({
                 "request_sha256": request_sha,
@@ -1889,6 +2286,18 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 _ACTIVE[v["id"]] = {"pgid": pgid, "started_at": spawned_at, "name": name}
 
         try:
+            if model_locked:
+                if v["trusted_operation"]["action"] == "generate":
+                    model_attempt = local_model_begin(model_directory, cfg, v, request_sha,
+                                                      write_plan, model_service)
+                # The exact policy was verified and STARTED is durable while
+                # holding a shared profile lock. A later disable affects only
+                # new admissions, not this admitted operation.
+                profile_gate.close()
+                profile_gate = None
+                from local_model import MAX_CAPTURE_BYTES
+                model_capture = LocalModelStreamCapture(
+                    request_dir / "model-stream.ndjson", min(max_output_bytes, MAX_CAPTURE_BYTES))
             if write_plan.get("effective") == "maintenance_proposal":
                 exec_result = publish_update_proposal(v, request_sha, cfg, write_plan)
             else:
@@ -1905,10 +2314,34 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                     sandbox_read_roots=write_plan.get("read_roots"),
                     sandbox_deny_home_reads=bool(write_plan.get("deny_home_reads", False)),
                     argv_override=trusted_argv,
+                    **({"on_stdout": model_capture.append} if model_capture is not None else {}),
                 )
-            if exec_result.get("aborted_by_daemon_shutdown") or exec_result.get("streams_incomplete"):
+            if model_locked:
+                model_capture.close()
+                try:
+                    exec_result.update(model_stream_evidence(model_capture.path, write_plan, v))
+                    payload = local_model_worker_result(exec_result, write_plan, v)
+                    if local_model_service_identity(cfg) != model_service:
+                        raise ValueError("Ollama service identity changed during execution")
+                    exec_result["local_model_receipt_verified"] = True
+                    exec_result["local_model_result"] = payload
+                    exec_result["local_model_reconciliation_required"] = False
+                    model_verified = True
+                except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                    exec_result["local_model_receipt_verified"] = False
+                    exec_result["local_model_reconciliation_required"] = model_attempt is not None
+                    try:
+                        exec_result.update(model_stream_evidence(model_capture.path, write_plan, v, partial=True))
+                    except (OSError, ValueError, TypeError, KeyError):
+                        pass
+            if (exec_result.get("aborted_by_daemon_shutdown") or exec_result.get("streams_incomplete")
+                    or (model_locked and not model_verified)):
                 reason = ("daemon shutdown aborted a STARTED request; request was not replayed"
                           if exec_result.get("aborted_by_daemon_shutdown") else
+                          "local model inference completion is uncertain; independent reconciliation required"
+                          if model_attempt is not None and not model_verified else
+                          "local model status could not be verified"
+                          if model_locked and not model_verified else
                           "stdout/stderr/stdin drain incomplete after child exit; effect is indeterminate")
                 result = result_envelope(v["id"], request_sha, "indeterminate", {
                     "cwd": str(v["cwd"]),
@@ -1923,16 +2356,36 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                     **exec_result,
                 })
         except Exception as exc:
+            partial_details = {}
+            if model_capture is not None:
+                model_capture.close()
+                try:
+                    partial_details = model_stream_evidence(model_capture.path, write_plan, v, partial=True)
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
             result = result_envelope(v["id"], request_sha, "indeterminate", {
                 "message": f"execution raised after STARTED: {type(exc).__name__}: {exc}",
+                **partial_details,
+                **({"local_model_reconciliation_required": True} if model_attempt is not None else {}),
                 "write_scope": public_write_plan(write_plan),
             })
         finally:
             active_marker.unlink(missing_ok=True)
             with _ACTIVE_LOCK:
                 _ACTIVE.pop(v["id"], None)
-        _persist_then_publish(result, local_result, finished_marker, name, cfg)
+        if model_attempt is not None and model_verified and result["status"] == "completed":
+            _persist_then_publish(result, local_result, finished_marker, name, cfg,
+                                  after_local_persist=lambda: local_model_complete(
+                                      model_directory, cfg, model_attempt, local_result))
+        else:
+            _persist_then_publish(result, local_result, finished_marker, name, cfg)
     finally:
+        if model_capture is not None:
+            model_capture.close()
+        if profile_gate is not None:
+            profile_gate.close()
+        if model_gate is not None:
+            model_gate.close()
         if model_locked:
             _LOCAL_MODEL_LOCK.release()
 
@@ -2733,6 +3186,7 @@ def installed_build_identity() -> dict:
             "local_model_sha256": install / "local_model.py",
             "v6_consolidate_sha256": install / "v6_consolidate.py",
             "operator_stage_sha256": install / "operator_stage.py",
+            "operator_quiescence_sha256": install / "operator_quiescence.py",
             "maintenance_app_info_sha256":
                 install / "Local Executor Maintenance.app/Contents/Info.plist",
             "maintenance_app_executable_sha256":
@@ -2794,12 +3248,24 @@ def conversation_capabilities(cfg: dict) -> dict:
                 )
             if operation.name == "local-model":
                 try:
-                    policy, _ = local_model_policy_for_release(operation, cfg)
+                    policy, _, _ = local_model_policy_for_release(operation, cfg)
                 except (OSError, ValueError, TypeError, KeyError):
                     continue
                 entry["parameter_schema"] = 1
+                entry["service_checks"] = "verify_at_execution"
+                try:
+                    directory = _model_gate_directory(cfg, create=False)
+                    active, _ = local_model_active(directory, cfg)
+                    if active is not None:
+                        entry["actions"] = ["status"]
+                        entry["generation_state"] = "busy_or_reconciliation_required"
+                    else:
+                        entry["generation_state"] = "available_if_service_verified"
+                except (OSError, ValueError, TypeError, KeyError):
+                    entry["actions"] = ["status"]
+                    entry["generation_state"] = "reconciliation_required"
                 if policy.preapproved:
-                    entry["preapproved_actions"] = list(operation.permitted_actions)
+                    entry["preapproved_actions"] = list(entry["actions"])
             advertised.append(entry)
     try:
         update_proposal_context(cfg)
