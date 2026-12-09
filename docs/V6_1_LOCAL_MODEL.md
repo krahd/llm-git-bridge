@@ -98,3 +98,16 @@ The service and model store remain owner trust boundaries, not an OS isolation
 claim. No arbitrary process, host, port, executable or control action is supplied
 by a mailbox request. Real listener/worker qualification and physical acceptance
 remain required.
+
+## Streaming and partial evidence
+
+The adapter uses Ollama's fixed streaming NDJSON chat route, validates each
+bounded event and requires one terminal response with a valid termination
+reason and output count. Content and reasoning are separate data streams. The
+worker emits identity-bound begin/delta/terminal records; the terminal binds
+the full text by byte length and SHA-256. The supervising daemon persists each
+accepted stdout chunk to a private no-replace stream journal before acknowledging
+it. A complete result requires both exact worker output and matching durable
+stream evidence. A timeout, interrupted process or torn response retains only
+an explicitly unverified partial prefix and the uncertain-generation hold.
+Recovery reads the exact request-bound stream without replaying inference.

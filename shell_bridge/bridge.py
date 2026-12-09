@@ -763,7 +763,7 @@ def local_model_active(directory, cfg):
     raw = _private_release_bytes(pointer, Path.home().resolve())
     record = load_json_bytes(raw)
     keys = {"schema", "kind", "request_id", "request_sha256", "operation_id",
-            "profile_sha256", "model_request_sha256", "service", "mailbox",
+            "profile_sha256", "model_request_sha256", "model_policy_sha256", "service", "mailbox",
             "created_at"}
     from local_model import mailbox_identity, model_digest, service_pin
     if (set(record) != keys or type(record["schema"]) is not int or record["schema"] != 1
@@ -773,7 +773,7 @@ def local_model_active(directory, cfg):
             or type(record["created_at"]) is not int
             or record["mailbox"] != mailbox_identity(cfg)):
         raise ValueError("model attempt identity is invalid")
-    for key in ("request_sha256", "profile_sha256", "model_request_sha256"):
+    for key in ("request_sha256", "profile_sha256", "model_request_sha256", "model_policy_sha256"):
         model_digest(record[key])
     service = record["service"]
     if (type(service) is not dict or set(service) != {"pid", "started", "pin"}
@@ -796,6 +796,7 @@ def local_model_begin(directory, cfg, request, request_sha, plan, service):
               "operation_id": request["operation_id"], "request_sha256": request_sha,
               "profile_sha256": plan["local_model_profile_sha256"],
               "model_request_sha256": plan["local_model_request_sha256"],
+              "model_policy_sha256": plan["local_model_policy_sha256"],
               "service": service, "mailbox": mailbox_identity(cfg), "created_at": int(time.time())}
     raw = canonical(record)
     atomic_create(directory / ("intent-" + request["id"] + ".json"), raw)
@@ -803,30 +804,99 @@ def local_model_begin(directory, cfg, request, request_sha, plan, service):
     return raw
 
 
+class LocalModelStreamCapture:
+    """Private, append-only evidence; the child has no writable file path."""
+    def __init__(self, path, limit):
+        self.path = path
+        self.limit = limit
+        self.count = 0
+        self.digest = hashlib.sha256()
+        self.lock = threading.Lock()
+        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fsync(self.fd)
+            _sync_directory(path.parent)
+        except BaseException:
+            os.close(self.fd)
+            self.fd = None
+            raise
+
+    def append(self, data):
+        with self.lock:
+            if self.fd is None or self.count + len(data) > self.limit:
+                raise ValueError("local model stream capture exceeds bound or is closed")
+            view = memoryview(data)
+            while view:
+                written = os.write(self.fd, view)
+                if written <= 0:
+                    raise OSError("local model stream capture made no progress")
+                view = view[written:]
+            os.fsync(self.fd)
+            self.digest.update(data)
+            self.count += len(data)
+
+    def close(self):
+        with self.lock:
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+
+
+def _model_stream_expected(plan, request):
+    params = request["trusted_operation"]["parameters"]
+    expected = {"action": params["action"], "request_sha256": plan["local_model_request_sha256"],
+                "policy_sha256": plan["local_model_policy_sha256"]}
+    if params["action"] == "generate":
+        expected.update(model=params["model"], digest=params["digest"])
+    return expected
+
+
+def model_stream_evidence(path, plan, request, *, partial=False):
+    from local_model import MAX_CAPTURE_BYTES, parse_worker_stream
+    raw = _private_release_bytes(path, Path.home().resolve(), MAX_CAPTURE_BYTES + 1)
+    result = parse_worker_stream(raw, _model_stream_expected(plan, request), partial=partial)
+    return {"local_model_stream_sha256": sha256_bytes(raw), "local_model_stream_bytes": len(raw),
+            **({"local_model_partial": result} if partial and result is not None else {})}
+
+
+def recovered_model_stream(cfg, rid, request_sha, request_dir, raw_request):
+    try:
+        directory = _model_gate_directory(cfg, create=False)
+        record, _ = local_model_active(directory, cfg)
+        if record is None or record["request_id"] != rid or record["request_sha256"] != request_sha:
+            return {}
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+    details = {"local_model_reconciliation_required": True}
+    try:
+        request = load_json_bytes(raw_request)
+        if request.get("operation_id") != record["operation_id"]:
+            return details
+        plan = {"local_model_request_sha256": record["model_request_sha256"],
+                "local_model_policy_sha256": record["model_policy_sha256"]}
+        details.update(model_stream_evidence(request_dir / "model-stream.ndjson",
+                                             plan, request, partial=True))
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return details
+
+
 def local_model_worker_result(result, plan, request):
-    from local_model import model_digest
+    from local_model import parse_worker_stream
     if (result.get("exit_code") != 0 or result.get("timed_out") is not False
             or result.get("aborted_by_daemon_shutdown") is not False
             or result.get("streams_incomplete") is not False
-            or result.get("output_limited") is not False):
+            or result.get("output_limited") is not False
+            or result.get("stdout_capture_failed") is not False):
         raise ValueError("local model worker has no complete successful response")
     raw = base64.b64decode(result["stdout_b64"], validate=True)
     if len(raw) != result.get("stdout_bytes") or sha256_bytes(raw) != result.get("stdout_sha256"):
         raise ValueError("local model worker receipt digest mismatch")
-    payload = load_json_bytes(raw)
-    params = request["trusted_operation"]["parameters"]
-    if (type(payload.get("schema")) is not int or payload["schema"] != 1
-            or payload.get("action") != params["action"]
-            or payload.get("policy_sha256") != plan["local_model_policy_sha256"]
-            or payload.get("request_sha256") != plan["local_model_request_sha256"]
-            or payload.get("cloud_disabled") is not True):
-        raise ValueError("local model worker receipt identity mismatch")
-    if params["action"] == "generate":
-        if (payload.get("model") != params["model"] or payload.get("digest") != params["digest"]
-                or type(payload.get("content")) is not str or type(payload.get("thinking")) is not str):
-            raise ValueError("local model worker response does not match request")
-        model_digest(payload["digest"])
-    return payload
+    if (result.get("local_model_stream_bytes") != len(raw)
+            or result.get("local_model_stream_sha256") != sha256_bytes(raw)):
+        raise ValueError("durable model stream differs from worker output")
+    return parse_worker_stream(raw, _model_stream_expected(plan, request))
+
 
 
 def local_model_complete(directory, cfg, attempt, local_result):
@@ -1387,7 +1457,7 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
               sandbox_allow_network: bool = True,
               sandbox_read_roots: list[Path] | None = None,
               sandbox_deny_home_reads: bool = False,
-              argv_override: list[str] | None = None) -> dict:
+              argv_override: list[str] | None = None, on_stdout=None) -> dict:
     shell_path = Path(shell)
     if not shell_path.is_absolute() or not shell_path.is_file() or not os.access(shell_path, os.X_OK):
         raise ValueError("configured shell must be an existing absolute file")
@@ -1434,11 +1504,22 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
         if sandbox_temp is not None:
             shutil.rmtree(sandbox_temp, ignore_errors=True)
         raise
-    if on_spawn is not None:
-        on_spawn(p.pid, started)
+    try:
+        if on_spawn is not None:
+            on_spawn(p.pid, started)
+    except BaseException:
+        _terminate_process_group(p)
+        p.wait()
+        for stream in (p.stdin, p.stdout, p.stderr):
+            if stream is not None:
+                stream.close()
+        if sandbox_temp is not None:
+            shutil.rmtree(sandbox_temp, ignore_errors=True)
+        raise
     stdout_buf = bytearray()
     stderr_buf = bytearray()
     limit_event = threading.Event()
+    capture_failed = threading.Event()
     kill_lock = threading.Lock()
 
     def request_termination() -> None:
@@ -1449,15 +1530,23 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
                 except ProcessLookupError:
                     pass
 
-    def reader(stream, buf):
+    def reader(stream, buf, capture=None):
         try:
             while True:
-                chunk = stream.read(65536)
+                chunk = stream.read1(65536) if capture is not None else stream.read(65536)
                 if not chunk:
                     return
                 remaining = max_output_bytes - len(buf)
                 if remaining > 0:
-                    buf.extend(chunk[:remaining])
+                    accepted = chunk[:remaining]
+                    if capture is not None:
+                        try:
+                            capture(accepted)
+                        except Exception:
+                            capture_failed.set()
+                            request_termination()
+                            return
+                    buf.extend(accepted)
                 if len(chunk) > remaining:
                     limit_event.set()
                     request_termination()
@@ -1484,7 +1573,7 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
                 pass
 
     readers = [
-        threading.Thread(target=reader, args=(p.stdout, stdout_buf), daemon=True),
+        threading.Thread(target=reader, args=(p.stdout, stdout_buf, on_stdout), daemon=True),
         threading.Thread(target=reader, args=(p.stderr, stderr_buf), daemon=True),
     ]
     writer_thread = threading.Thread(target=writer, daemon=True)
@@ -1539,6 +1628,7 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
         "aborted_by_daemon_shutdown": aborted,
         "streams_incomplete": streams_incomplete,
         "output_limited": limit_event.is_set(),
+        **({"stdout_capture_failed": capture_failed.is_set()} if on_stdout is not None else {}),
         "duration_seconds": round(finished - started, 6),
         "stdout_b64": base64.b64encode(stdout).decode("ascii"),
         "stderr_b64": base64.b64encode(stderr).decode("ascii"),
@@ -1855,6 +1945,7 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
         active_marker.unlink(missing_ok=True)
         result = result_envelope(rid_guess, request_sha, "indeterminate", {
             "message": "daemon previously recorded STARTED without FINISHED; active process was contained if still present; request was not re-executed",
+            **recovered_model_stream(cfg, rid_guess, request_sha, request_dir, raw),
         })
         _persist_then_publish(result, local_result, finished_marker, name, cfg)
         return
@@ -2052,6 +2143,7 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
     model_directory = None
     model_attempt = None
     model_service = None
+    model_capture = None
     model_verified = False
     if write_plan.get("trusted_operation_name") == "local-model":
         model_locked = _LOCAL_MODEL_LOCK.acquire(blocking=False)
@@ -2110,6 +2202,9 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 # new admissions, not this admitted operation.
                 profile_gate.close()
                 profile_gate = None
+                from local_model import MAX_CAPTURE_BYTES
+                model_capture = LocalModelStreamCapture(
+                    request_dir / "model-stream.ndjson", min(max_output_bytes, MAX_CAPTURE_BYTES))
             exec_result = run_shell(
                 execution_cwd, v["command"], execution_stdin, v["timeout"],
                 cfg.get("shell", DEFAULT_SHELL), max_output_bytes,
@@ -2123,9 +2218,12 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 sandbox_read_roots=write_plan.get("read_roots"),
                 sandbox_deny_home_reads=bool(write_plan.get("deny_home_reads", False)),
                 argv_override=trusted_argv,
+                **({"on_stdout": model_capture.append} if model_capture is not None else {}),
             )
             if model_locked:
+                model_capture.close()
                 try:
+                    exec_result.update(model_stream_evidence(model_capture.path, write_plan, v))
                     payload = local_model_worker_result(exec_result, write_plan, v)
                     if local_model_service_identity(cfg) != model_service:
                         raise ValueError("Ollama service identity changed during execution")
@@ -2136,6 +2234,10 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
                     exec_result["local_model_receipt_verified"] = False
                     exec_result["local_model_reconciliation_required"] = model_attempt is not None
+                    try:
+                        exec_result.update(model_stream_evidence(model_capture.path, write_plan, v, partial=True))
+                    except (OSError, ValueError, TypeError, KeyError):
+                        pass
             if (exec_result.get("aborted_by_daemon_shutdown") or exec_result.get("streams_incomplete")
                     or (model_locked and not model_verified)):
                 reason = ("daemon shutdown aborted a STARTED request; request was not replayed"
@@ -2158,8 +2260,16 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                     **exec_result,
                 })
         except Exception as exc:
+            partial_details = {}
+            if model_capture is not None:
+                model_capture.close()
+                try:
+                    partial_details = model_stream_evidence(model_capture.path, write_plan, v, partial=True)
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
             result = result_envelope(v["id"], request_sha, "indeterminate", {
                 "message": f"execution raised after STARTED: {type(exc).__name__}: {exc}",
+                **partial_details,
                 **({"local_model_reconciliation_required": True} if model_attempt is not None else {}),
                 "write_scope": public_write_plan(write_plan),
             })
@@ -2174,6 +2284,8 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
         else:
             _persist_then_publish(result, local_result, finished_marker, name, cfg)
     finally:
+        if model_capture is not None:
+            model_capture.close()
         if profile_gate is not None:
             profile_gate.close()
         if model_gate is not None:

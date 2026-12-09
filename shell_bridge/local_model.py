@@ -21,6 +21,9 @@ class ModelPolicyError(ValueError):
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_WIRE_BYTES = 8 * 1024 * 1024
+MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+MAX_EVENTS = 16384
 
 
 def require(condition, message):
@@ -207,7 +210,7 @@ _ROUTES = {"tags": ("GET", "/api/tags"), "version": ("GET", "/api/version"),
 
 def _ollama_json(route, body, deadline):
     method, path = _ROUTES[route]
-    require((method == "GET") == (body is None), "invalid fixed route payload")
+    require(route != "chat" and (method == "GET") == (body is None), "invalid fixed JSON route payload")
     remaining = deadline - time.monotonic()
     require(remaining > 0, "model deadline expired")
     conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=min(remaining, 10))
@@ -236,6 +239,41 @@ def _ollama_json(route, body, deadline):
         obj = json.loads(bytes(data))
         require(type(obj) is dict, "invalid local model response")
         return obj
+    finally:
+        conn.close()
+
+
+def _ollama_chat_stream(payload, deadline):
+    """Fixed NDJSON chat route; enforce an outer process deadline as well."""
+    require(type(payload) is dict and payload.get("stream") is True, "streaming chat required")
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, "model deadline expired")
+    conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=min(remaining, 10))
+    try:
+        conn.connect()
+        conn.sock.settimeout(max(0.001, deadline - time.monotonic()))
+        conn.request("POST", "/api/chat", body=canonical(payload),
+                     headers={"Content-Type": "application/json", "Connection": "close"})
+        response = conn.getresponse()
+        require(response.status == 200, "local model chat HTTP request failed")
+        total = count = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "model deadline expired")
+            if conn.sock is not None:
+                conn.sock.settimeout(remaining)
+            line = response.readline(min(1 << 20, MAX_WIRE_BYTES - total) + 1)
+            if not line:
+                break
+            total += len(line)
+            count += 1
+            require(total <= MAX_WIRE_BYTES and count <= MAX_EVENTS
+                    and len(line) <= 1 << 20 and line.endswith(b"\n"),
+                    "incomplete or oversized local model event")
+            value = json.loads(line)
+            require(type(value) is dict, "invalid model stream event")
+            yield value
+        require(time.monotonic() <= deadline, "model deadline expired")
     finally:
         conn.close()
 
@@ -281,7 +319,8 @@ def enrolled_inventory(tags, policy):
     return result
 
 
-def execute(raw, policy: ModelPolicy, *, transport=_ollama_json):
+def execute(raw, policy: ModelPolicy, *, transport=_ollama_json,
+            stream_transport=_ollama_chat_stream, emit=None):
     """Return data only. No file writes, subprocesses, or model-management APIs.
 
     The local Ollama daemon is a separate trust boundary. Inventory checks
@@ -309,23 +348,55 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json):
     require(type(version) is str and 0 < len(version) <= 128, "invalid Ollama version")
     payload = {
         "model": name, "messages": [{"role": "user", "content": request["prompt"]}],
-        "stream": False, "options": {"num_ctx": request["context"], "num_predict": request["max_tokens"]},
+        "stream": True, "options": {"num_ctx": request["context"], "num_predict": request["max_tokens"]},
         "keep_alive": 0,
     }
     if request["thinking"] is not None:
         payload["think"] = request["thinking"]
-    response = transport("chat", payload, deadline)
-    require(not response.get("remote_host") and not response.get("remote_model"),
-            "remote inference response refused")
-    require(response.get("done") is True and response.get("model") == name,
-            "incomplete or mismatched model response")
-    message = response.get("message")
-    require(type(message) is dict and message.get("role") == "assistant", "invalid model message")
-    content, thinking = message.get("content"), message.get("thinking", "")
-    require(type(content) is str and type(thinking) is str, "invalid model text")
-    require(not message.get("tool_calls"), "tool execution not supported")
-    require(len(content.encode("utf-8")) + len(thinking.encode("utf-8")) <= MAX_RESPONSE_BYTES,
-            "model text exceeds limit")
+    if emit is not None:
+        emit({"schema": 1, "event": "begin", "action": "generate",
+              "request_sha256": identity, "policy_sha256": policy.identity,
+              "model": name, "digest": digest})
+    inference_start = time.monotonic()
+    content_parts, thinking_parts = [], []
+    text_bytes = count = 0
+    first_delta = None
+    response = None
+    stream = iter(stream_transport(payload, deadline))
+    try:
+        for chunk in stream:
+            count += 1
+            require(count <= MAX_EVENTS and response is None, "unexpected event after terminal response")
+            require(type(chunk) is dict and not chunk.get("error")
+                    and not chunk.get("remote_host") and not chunk.get("remote_model"),
+                    "invalid or remote inference response refused")
+            require(type(chunk.get("done")) is bool and chunk.get("model") == name,
+                    "incomplete or mismatched model response")
+            message = chunk.get("message")
+            require(type(message) is dict and message.get("role") == "assistant",
+                    "invalid model message")
+            content, thinking = message.get("content"), message.get("thinking", "")
+            require(type(content) is str and type(thinking) is str, "invalid model text")
+            require(not message.get("tool_calls"), "tool execution not supported")
+            text_bytes += len(content.encode("utf-8")) + len(thinking.encode("utf-8"))
+            require(text_bytes <= MAX_RESPONSE_BYTES, "model text exceeds limit")
+            if content or thinking:
+                if first_delta is None:
+                    first_delta = time.monotonic() - inference_start
+                content_parts.append(content)
+                thinking_parts.append(thinking)
+                if emit is not None:
+                    emit({"schema": 1, "event": "delta", "content": content, "thinking": thinking})
+            if chunk["done"]:
+                response = chunk
+            require(time.monotonic() <= deadline, "model deadline expired")
+    finally:
+        close = getattr(stream, "close", None)
+        if close is not None:
+            close()
+    require(response is not None, "model stream ended without terminal response")
+    require(response.get("done_reason") in ("stop", "length"), "invalid model terminal reason")
+    content, thinking = "".join(content_parts), "".join(thinking_parts)
     require(require_local_service(transport, deadline) == cloud_source,
             "Ollama cloud policy changed during inference")
     require_local_model_details(transport, name, deadline)
@@ -339,7 +410,7 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json):
         value = response.get(key)
         if type(value) is int and 0 <= value <= 2**63 - 1:
             metrics[key] = value
-    require(metrics.get("eval_count", 0) <= request["max_tokens"],
+    require("eval_count" in metrics and metrics["eval_count"] <= request["max_tokens"],
             "model exceeded requested output token budget")
     return {"schema": 1, "action": "generate", "policy_sha256": policy.identity,
             "request_sha256": identity, "model": name, "digest": digest,
@@ -347,7 +418,104 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json):
             "context": request["context"],
             "max_tokens": request["max_tokens"], "thinking_setting": request["thinking"],
             "content": content, "thinking": thinking, "metrics": metrics,
+            "done_reason": response["done_reason"], "first_delta_seconds": first_delta,
             "elapsed_seconds": time.monotonic() - start}
+
+
+def terminal_event(result):
+    payload = dict(result)
+    if payload["action"] == "generate":
+        for field in ("content", "thinking"):
+            raw = payload.pop(field).encode("utf-8")
+            payload[field + "_bytes"] = len(raw)
+            payload[field + "_sha256"] = hashlib.sha256(raw).hexdigest()
+    return {"schema": 1, "event": "complete", "result": payload}
+
+
+def parse_worker_stream(raw, expected, *, partial=False):
+    """Verify the worker's data-only stream. Partial text is never a result."""
+    require(type(raw) is bytes and len(raw) <= MAX_CAPTURE_BYTES, "invalid worker stream size")
+    require(type(expected) is dict and expected["action"] in ("status", "generate"),
+            "invalid worker stream identity")
+    action = expected["action"]
+    binding = {"schema": 1, "event": "begin", "action": action,
+               "request_sha256": expected["request_sha256"],
+               "policy_sha256": expected["policy_sha256"]}
+    if action == "generate":
+        binding.update(model=expected["model"], digest=expected["digest"])
+    parts = {"content": [], "thinking": []}
+    size = 0
+    begun = False
+    terminal = None
+    count = 0
+    corrupt = False
+    # NDJSON is delimited only by LF; JSON text can contain Unicode line
+    # separators, and a partial final byte sequence is not a complete event.
+    for line in raw.split(b"\n")[:-1]:
+        try:
+            count += 1
+            require(count <= MAX_EVENTS + 2 and terminal is None, "unexpected trailing worker event")
+            event = json.loads(line)
+            require(type(event) is dict and type(event.get("schema")) is int and event["schema"] == 1,
+                    "invalid worker event")
+            if event.get("event") == "begin":
+                require(action == "generate" and count == 1 and event == binding,
+                        "worker begin identity mismatch")
+                begun = True
+            elif event.get("event") == "delta":
+                require(begun and set(event) == {"schema", "event", "content", "thinking"}
+                        and all(type(event[field]) is str for field in parts), "invalid worker delta")
+                delta_size = sum(len(event[field].encode("utf-8")) for field in parts)
+                require(size + delta_size <= MAX_RESPONSE_BYTES, "worker delta exceeds bound")
+                size += delta_size
+                for field in parts:
+                    parts[field].append(event[field])
+            elif event.get("event") == "complete":
+                require(set(event) == {"schema", "event", "result"}
+                        and (begun if action == "generate" else count == 1),
+                        "invalid worker terminal event")
+                payload = event["result"]
+                require(type(payload) is dict and type(payload.get("schema")) is int
+                        and payload["schema"] == 1 and payload.get("cloud_disabled") is True
+                        and payload.get("action") == action
+                        and all(payload.get(key) == expected[key]
+                                for key in ("request_sha256", "policy_sha256")),
+                        "worker terminal identity mismatch")
+                if action == "generate":
+                    require(all(payload.get(key) == expected[key] for key in ("model", "digest")),
+                            "worker terminal model mismatch")
+                    require(payload.get("done_reason") in ("stop", "length"),
+                            "worker terminal reason invalid")
+                    for field in parts:
+                        text = "".join(parts[field])
+                        data = text.encode("utf-8")
+                        require(field not in payload and type(payload.get(field+"_bytes")) is int
+                                and payload.pop(field+"_bytes") == len(data)
+                                and payload.pop(field+"_sha256") == hashlib.sha256(data).hexdigest(),
+                                "worker terminal text digest mismatch")
+                        payload[field] = text
+                terminal = payload
+            else:
+                raise ModelPolicyError("unknown worker event")
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            if not partial:
+                raise
+            corrupt = True
+            break
+    if not partial:
+        require(raw.endswith(b"\n") and terminal is not None and not corrupt,
+                "worker stream has no complete terminal event")
+        return terminal
+    if not begun:
+        return None
+    return {"schema": 1, "kind": "unverified_local_model_partial",
+            "request_sha256": expected["request_sha256"],
+            "policy_sha256": expected["policy_sha256"],
+            "model": expected["model"], "digest": expected["digest"],
+            "content": "".join(parts["content"]), "thinking": "".join(parts["thinking"]),
+            "terminal_event_seen": terminal is not None,
+            "invalid_or_torn_tail": corrupt or not raw.endswith(b"\n"),
+            "verified_complete": False}
 
 
 def main():
@@ -357,8 +525,11 @@ def main():
         require(len(raw) <= 1024 * 1024, "worker request exceeds limit")
         envelope = json.loads(raw)
         exact_keys(envelope, ("policy", "request"))
-        result = execute(envelope["request"], ModelPolicy.parse(envelope["policy"]))
-        print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+        def emit(event):
+            print(json.dumps(event, ensure_ascii=True, allow_nan=False,
+                             separators=(",", ":")), flush=True)
+        result = execute(envelope["request"], ModelPolicy.parse(envelope["policy"]), emit=emit)
+        emit(terminal_event(result))
         return 0
     except ModelPolicyError as exc:
         print("local-model refused: " + str(exc), file=sys.stderr)

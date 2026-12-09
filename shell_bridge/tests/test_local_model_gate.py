@@ -23,7 +23,8 @@ class LocalModelGateTests(unittest.TestCase):
         self.cfg = {"state_dir": str(self.state), "allowed_root": str(self.root),
                     "drive_root_folder_id": "root", "bridge_instance_id": "instance"}
         self.request = {"id": "model-001", "operation_id": "op-001"}
-        self.plan = {"local_model_profile_sha256": "a"*64, "local_model_request_sha256": "b"*64}
+        self.plan = {"local_model_profile_sha256": "a"*64, "local_model_request_sha256": "b"*64,
+                     "local_model_policy_sha256": "c"*64}
         self.service = {"pid": 100, "started": "fixture",
                         "pin": {"executable": "/Applications/Ollama.app/ollama", "sha256": "c"*64}}
         p = patch.object(bridge.Path, "home", return_value=self.home)
@@ -80,6 +81,21 @@ class LocalModelGateTests(unittest.TestCase):
             self.assertTrue((directory/"completed-model-001.json").exists())
         finally:
             gate.close()
+
+    def test_durable_stream_capture_matches_exact_partial_bytes(self):
+        path = self.state / "model-stream.ndjson"
+        capture = bridge.LocalModelStreamCapture(path, 32)
+        try:
+            capture.append(b'{"first":1}\n')
+            capture.append(b'{"torn":')
+            self.assertEqual(path.read_bytes(), b'{"first":1}\n{"torn":')
+            with self.assertRaises(ValueError):
+                capture.append(b"x"*33)
+        finally:
+            capture.close()
+        with self.assertRaises(FileExistsError):
+            bridge.LocalModelStreamCapture(path, 32)
+        self.assertEqual(path.read_bytes(), b'{"first":1}\n{"torn":')
 
     def test_profile_lock_revocation_serializes_with_admission(self):
         directory, gate = bridge.local_model_operation_gate(self.cfg)

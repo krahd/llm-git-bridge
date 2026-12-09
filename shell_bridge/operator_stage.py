@@ -961,10 +961,13 @@ def _model_reconciliation_report(home, cfg, directory, commit):
             try:
                 plan = result["write_scope"]
                 original = bridge.load_json_bytes(request)
+                stream = bridge.model_stream_evidence(folder / "model-stream.ndjson", plan, original)
                 terminal = (plan["local_model_profile_sha256"] == record["profile_sha256"]
                             and plan["local_model_request_sha256"] == record["model_request_sha256"]
+                            and plan["local_model_policy_sha256"] == record["model_policy_sha256"]
+                            and all(result.get(key) == value for key, value in stream.items())
                             and bridge.local_model_worker_result(result, plan, original) == result["local_model_result"])
-            except (ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError):
                 terminal = False
     service = None
     if not terminal:

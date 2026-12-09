@@ -35,16 +35,23 @@ class LocalModelTests(unittest.TestCase):
         if route == "version":
             return {"version": "fixture"}
         if route == "chat":
-            return {"model": NAME, "done": True, "message": {"role": "assistant",
+            return {"model": NAME, "done": True, "done_reason": "stop", "message": {"role": "assistant",
                     "content": "untrusted text", "thinking": "reasoning"}, "eval_count": 12}
         self.fail("unexpected route")
 
+    def execute(self, request, *, transport=None, stream_transport=None, emit=None):
+        transport = transport or self.transport
+        if stream_transport is None:
+            stream_transport = lambda payload, deadline: iter([transport("chat", payload, deadline)])
+        return lm.execute(request, self.policy, transport=transport,
+                          stream_transport=stream_transport, emit=emit)
+
     def test_generation_is_data_and_fixed_options(self):
-        result = lm.execute(self.request, self.policy, transport=self.transport)
+        result = self.execute(self.request, transport=self.transport)
         self.assertEqual([x[0] for x in self.calls], ["tags", "status", "show", "version", "chat", "status", "show", "tags"])
         payload = self.calls[4][1]
         self.assertEqual(payload, {"model": NAME, "messages": [{"role": "user", "content": "hello"}],
-                                  "stream": False, "options": {"num_ctx": 8192, "num_predict": 128},
+                                  "stream": True, "options": {"num_ctx": 8192, "num_predict": 128},
                                   "keep_alive": 0})
         self.assertEqual(result["digest"], DIGEST)
         self.assertEqual(result["content"], "untrusted text")
@@ -53,7 +60,7 @@ class LocalModelTests(unittest.TestCase):
         self.assertEqual(result["request_sha256"], lm.request_identity(self.request, self.policy))
 
     def test_status_only_lists_enrolled_models(self):
-        self.assertEqual(lm.execute({"schema": 1, "action": "status"}, self.policy,
+        self.assertEqual(self.execute({"schema": 1, "action": "status"},
                          transport=self.transport)["models"], [
                              {"model": NAME, "digest": DIGEST, "size": 123}])
         self.assertEqual(self.calls, [("tags", None), ("status", None)])
@@ -64,12 +71,12 @@ class LocalModelTests(unittest.TestCase):
                        {"context": True}, {"context": 32768}, {"max_tokens": 513},
                        {"prompt": "x"*1025}, {"thinking": "high"}, {"prompt": "\ud800"}):
             with self.subTest(change=change), self.assertRaises(lm.ModelPolicyError):
-                lm.execute(dict(self.request, **change), self.policy, transport=self.transport)
+                self.execute(dict(self.request, **change), transport=self.transport)
         self.assertEqual(self.calls, [])
 
     def test_explicit_thinking_and_policy_identity(self):
         request = dict(self.request, thinking=False)
-        lm.execute(request, self.policy, transport=self.transport)
+        self.execute(request, transport=self.transport)
         self.assertIs(self.calls[4][1]["think"], False)
         other = lm.ModelPolicy.parse(dict(self.raw_policy, allow_explicit_thinking=False))
         with self.assertRaises(lm.ModelPolicyError):
@@ -83,7 +90,7 @@ class LocalModelTests(unittest.TestCase):
                       dict(self.entry, remote_model="cloud"), dict(self.entry, size=0)):
             self.entry = entry
             with self.assertRaises(lm.ModelPolicyError):
-                lm.execute(self.request, self.policy, transport=self.transport)
+                self.execute(self.request, transport=self.transport)
             self.assertEqual(self.calls[-1], ("status", None))
         duplicate = {"models": [self.entry, self.entry]}
         self.assertEqual(lm.enrolled_inventory(duplicate, self.policy), [])
@@ -95,7 +102,7 @@ class LocalModelTests(unittest.TestCase):
                 self.entry = dict(self.entry, digest="b"*64)
             return result
         with self.assertRaisesRegex(lm.ModelPolicyError, "changed during inference"):
-            lm.execute(self.request, self.policy, transport=transport)
+            self.execute(self.request, transport=transport)
 
     def test_incomplete_or_tool_response_refused(self):
         for delta in ({"done": False}, {"model": "different:tag"},
@@ -105,7 +112,7 @@ class LocalModelTests(unittest.TestCase):
                 result = self.transport(route, body, deadline)
                 return dict(result, **delta) if route == "chat" else result
             with self.assertRaises(lm.ModelPolicyError):
-                lm.execute(self.request, self.policy, transport=transport)
+                self.execute(self.request, transport=transport)
 
     def test_cloud_enabled_missing_or_malformed_service_policy_refused_before_chat(self):
         for response in ({}, {"cloud": {"disabled": False, "source": "none"}},
@@ -116,7 +123,7 @@ class LocalModelTests(unittest.TestCase):
                 return response if route == "status" else result
             self.calls.clear()
             with self.assertRaisesRegex(lm.ModelPolicyError, "cloud inference disabled"):
-                lm.execute(self.request, self.policy, transport=transport)
+                self.execute(self.request, transport=transport)
             self.assertNotIn("chat", [x[0] for x in self.calls])
 
     def test_remote_details_and_postflight_policy_change_fail_closed(self):
@@ -124,7 +131,7 @@ class LocalModelTests(unittest.TestCase):
             result = self.transport(route, body, deadline)
             return {"details": {}, "remote_host": "example.invalid"} if route == "show" else result
         with self.assertRaises(lm.ModelPolicyError):
-            lm.execute(self.request, self.policy, transport=remote)
+            self.execute(self.request, transport=remote)
         self.assertNotIn("chat", [x[0] for x in self.calls])
         self.calls.clear()
         def changed(route, body, deadline):
@@ -133,8 +140,46 @@ class LocalModelTests(unittest.TestCase):
                 return {"cloud": {"disabled": False, "source": "none"}}
             return result
         with self.assertRaises(lm.ModelPolicyError):
-            lm.execute(self.request, self.policy, transport=changed)
+            self.execute(self.request, transport=changed)
         self.assertIn("chat", [x[0] for x in self.calls])
+
+    def test_real_stream_accumulation_and_terminal_identity(self):
+        events = []
+        def stream(payload, deadline):
+            yield {"model": NAME, "done": False, "message": {"role": "assistant",
+                                                            "content": "", "thinking": "think"}}
+            yield {"model": NAME, "done": False, "message": {"role": "assistant", "content": "answer"}}
+            yield {"model": NAME, "done": True, "done_reason": "stop",
+                   "message": {"role": "assistant", "content": ""}, "eval_count": 7}
+        result = self.execute(self.request, stream_transport=stream, emit=events.append)
+        events.append(lm.terminal_event(result))
+        raw = b"".join(lm.canonical(event) + b"\n" for event in events)
+        expected = {"action": "generate", "request_sha256": result["request_sha256"],
+                    "policy_sha256": self.policy.identity, "model": NAME, "digest": DIGEST}
+        self.assertEqual(lm.parse_worker_stream(raw, expected), result)
+        self.assertEqual(result["content"], "answer")
+        self.assertEqual(result["thinking"], "think")
+        self.assertIsNotNone(result["first_delta_seconds"])
+        truncated = raw[:raw.rfind(b'\n', 0, len(raw)-1)+1] + b'{"schema":1'
+        with self.assertRaises(lm.ModelPolicyError):
+            lm.parse_worker_stream(truncated, expected)
+        partial = lm.parse_worker_stream(truncated, expected, partial=True)
+        self.assertEqual(partial["content"], "answer")
+        self.assertFalse(partial["verified_complete"])
+        self.assertTrue(partial["invalid_or_torn_tail"])
+        events[-1]["result"]["content_sha256"] = "f"*64
+        forged = b"".join(lm.canonical(event) + b"\n" for event in events)
+        with self.assertRaises(lm.ModelPolicyError):
+            lm.parse_worker_stream(forged, expected)
+
+    def test_incomplete_stream_preserves_only_emitted_partial(self):
+        events = []
+        def stream(payload, deadline):
+            yield {"model": NAME, "done": False, "message": {"role": "assistant", "content": "partial"}}
+        with self.assertRaisesRegex(lm.ModelPolicyError, "without terminal"):
+            self.execute(self.request, stream_transport=stream, emit=events.append)
+        self.assertEqual([event["event"] for event in events], ["begin", "delta"])
+        self.assertEqual(events[-1]["content"], "partial")
 
     def test_transport_pinned_and_does_not_follow_redirect(self):
         with patch.object(lm.http.client, "HTTPConnection") as constructor:
