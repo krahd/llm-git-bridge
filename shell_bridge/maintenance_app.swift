@@ -352,13 +352,13 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
                 return
             }
             self.append("Verified advisory proposal; no production changes have been authorised.")
-            self.stageRelease(expectedCommit: target)
+            self.stageExactRelease(expectedCommit: target)
         }
     }
 
-    @objc private func stageRelease() { stageRelease(expectedCommit: nil) }
+    @objc private func stageRelease() { stageExactRelease(expectedCommit: nil) }
 
-    private func stageRelease(expectedCommit: String?) {
+    private func stageExactRelease(expectedCommit: String?) {
         process(stageScript, ["preview"]) { code, response in
             guard code == 0,
                   let data = response.data(using: .utf8),
