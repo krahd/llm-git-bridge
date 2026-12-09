@@ -98,7 +98,7 @@ class RetirementConsoleTests(unittest.TestCase):
         events = {"stop-intent": {"pid": 123}, "stopped": {"pid": 123}}
         ctl = MagicMock()
         ctl.read_operation.return_value = (intent, events, True)
-        ctl.strict_census.return_value = ({"daemon_processes": {}, "approval_apps": []},
+        ctl.strict_census.return_value = ({"daemon_processes": {}, "approval_apps": [456]},
                                           {"loaded": False, "pid": None})
         ctl.clean_work.return_value = {"queued": []}
         with patch.object(console, "__file__", str(release_dir/"operator_retirement.py")), \
@@ -109,6 +109,10 @@ class RetirementConsoleTests(unittest.TestCase):
              patch.object(q, "Controller", return_value=ctl):
             with console.retirement_quiescence(self.home, self.state) as check:
                 self.assertEqual(check()["nonce"], intent["nonce"])
+                ctl.clean_work.side_effect = console.v6.Hold("active approval evidence")
+                with self.assertRaisesRegex(console.v6.Hold, "active approval"):
+                    check()
+                ctl.clean_work.side_effect = None
                 ctl.clean_work.return_value = {"queued": ["pending.json"]}
                 with self.assertRaisesRegex(console.v6.Hold, "pending mailbox"):
                     check()

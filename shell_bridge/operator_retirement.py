@@ -121,8 +121,11 @@ def retirement_quiescence(home: Path, state: Path):
                     "stopped maintenance hold changed")
             report, service = ctl.strict_census()
             require(not service["loaded"] and service["pid"] is None and
-                    not report["daemon_processes"] and not report["approval_apps"],
-                    "production owner or approval process is still running")
+                    not report["daemon_processes"],
+                    "production owner is still running")
+            # The native approval UI is independent of the daemon and may
+            # remain open after pause. clean_work rejects actionable or
+            # unverifiable approvals; exact checkout handle checks still apply.
             work = ctl.clean_work(report)
             require(not work["queued"], "pending mailbox jobs must be reconciled before retirement")
             require(not os.path.lexists(q.upgrade_vault(home) / "active"),
