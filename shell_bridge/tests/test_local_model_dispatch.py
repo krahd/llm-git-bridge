@@ -62,6 +62,21 @@ class ModelDispatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bridge.resolve_write_plan(self.validate(self.request), self.cfg)
 
+    def test_cancel_control_cannot_supply_process_or_executable(self):
+        control = {"schema": 1, "action": "cancel", "target_request_id": "other",
+                   "target_request_sha256": "a"*64, "target_operation_id": "other-op"}
+        request = dict(self.request)
+        del request["trusted_operation"]
+        request["local_model_control"] = control
+        with patch.object(bridge, "local_model_control_context", return_value="b"*64):
+            self.assertEqual(bridge.resolve_write_plan(self.validate(request), self.cfg)["effective"],
+                             "local_model_control")
+        for extra in ({"command": "kill 123"}, {"stdin_b64": ""}, {"operation_id": None},
+                      {"trusted_operation": self.request["trusted_operation"]},
+                      {"local_model_control": dict(control, pid=123)}):
+            with self.assertRaises(ValueError):
+                self.validate(dict(request, **extra))
+
     def test_model_parameters_cannot_extend_other_trusted_operations(self):
         invalid = dict(self.request, trusted_operation={"name": "conversation-workflows",
                        "action": "bridge-health", "parameters": {}})

@@ -111,3 +111,20 @@ it. A complete result requires both exact worker output and matching durable
 stream evidence. A timeout, interrupted process or torn response retains only
 an explicitly unverified partial prefix and the uncertain-generation hold.
 Recovery reads the exact request-bound stream without replaying inference.
+
+## Cancellation and preflight refusal
+
+A separate data-only local_model_control object names the exact target request ID,
+request SHA-256 and logical operation ID. The currently installed verified
+release must advertise local_model_controls. A cancellation intent is persisted
+before a process-local event is signalled; only the supervisor of that exact
+child observes the event and may terminate its own process group. A cancellation
+receipt says requested, not stopped. It cannot select a PID, command, server
+operation or new model, and remains valid for a running admitted attempt after
+profile revocation. Ordinary mailbox scheduling applies: a saturated daemon or
+maintenance hold may delay cancellation until too late. No automatic retry or
+claim that Ollama's server-side inference stopped; uncertain completion retains
+the existing model admission gate. A verified worker refusal before the begin
+event is separately journalled as rejected (no inference submitted); only exact
+complete stream evidence, bound request/policy and unchanged service identity
+permit the gate to be released without a server restart.

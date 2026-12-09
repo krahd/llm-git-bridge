@@ -432,6 +432,24 @@ def terminal_event(result):
     return {"schema": 1, "event": "complete", "result": payload}
 
 
+def parse_preflight_refusal(raw, expected):
+    require(expected.get("action") == "generate", "only generation has a preflight hold")
+    require(type(raw) is bytes and raw.endswith(b"\n") and raw.count(b"\n") == 1
+            and len(raw) <= 4096, "invalid preflight refusal stream")
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "duplicate preflight field")
+            result[key] = value
+        return result
+    event = json.loads(raw, object_pairs_hook=unique)
+    want = {"schema": 1, "event": "preflight-refused", "inference_submitted": False, **expected}
+    require(type(event) is dict and type(event.get("schema")) is int
+            and event.get("inference_submitted") is False and event == want,
+            "preflight refusal identity mismatch")
+    return event
+
+
 def parse_worker_stream(raw, expected, *, partial=False):
     """Verify the worker's data-only stream. Partial text is never a result."""
     require(type(raw) is bytes and len(raw) <= MAX_CAPTURE_BYTES, "invalid worker stream size")
@@ -520,15 +538,27 @@ def parse_worker_stream(raw, expected, *, partial=False):
 
 def main():
     import sys
+    expected = None
+    begun = False
+    def emit(event):
+        nonlocal begun
+        if event.get("event") == "begin":
+            begun = True
+        print(json.dumps(event, ensure_ascii=True, allow_nan=False,
+                         separators=(",", ":")), flush=True)
     try:
         raw = sys.stdin.buffer.read(1024 * 1024 + 1)
         require(len(raw) <= 1024 * 1024, "worker request exceeds limit")
         envelope = json.loads(raw)
         exact_keys(envelope, ("policy", "request"))
-        def emit(event):
-            print(json.dumps(event, ensure_ascii=True, allow_nan=False,
-                             separators=(",", ":")), flush=True)
-        result = execute(envelope["request"], ModelPolicy.parse(envelope["policy"]), emit=emit)
+        policy = ModelPolicy.parse(envelope["policy"])
+        request = validate_request(envelope["request"], policy)
+        if request["action"] == "generate":
+            expected = {"schema": 1, "event": "preflight-refused", "action": "generate",
+                        "request_sha256": request_identity(request, policy),
+                        "policy_sha256": policy.identity, "model": request["model"],
+                        "digest": request["digest"], "inference_submitted": False}
+        result = execute(request, policy, emit=emit)
         emit(terminal_event(result))
         return 0
     except ModelPolicyError as exc:
@@ -536,6 +566,8 @@ def main():
     except (OSError, ValueError, http.client.HTTPException):
         # Do not echo server content, prompts or credential-like diagnostics.
         print("local-model transport or response failed", file=sys.stderr)
+    if expected is not None and not begun:
+        emit(expected)
     return 2
 
 

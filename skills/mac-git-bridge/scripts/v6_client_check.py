@@ -27,10 +27,11 @@ def _unique_pairs(pairs):
     return data
 
 
-def _load(path):
-    raw = Path(path).read_bytes()
-    if len(raw) > 2 * 1024 * 1024:
-        raise CheckError("file exceeds 2 MiB")
+def _load(path, limit=2 * 1024 * 1024):
+    with Path(path).open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise CheckError("file exceeds bounded envelope size")
     try:
         parsed = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_pairs)
     except (ValueError, UnicodeError) as exc:
@@ -38,6 +39,45 @@ def _load(path):
     if not isinstance(parsed, dict):
         raise CheckError("expected JSON object")
     return parsed, raw
+
+
+def _sha(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                      allow_nan=False).encode("ascii")
+
+
+def _model_parameters(value):
+    if type(value) is not dict or type(value.get("schema")) is not int or value["schema"] != 1:
+        raise CheckError("invalid local-model schema")
+    if value.get("action") == "status":
+        if set(value) != {"schema", "action"}:
+            raise CheckError("invalid local-model status parameters")
+        return
+    if (value.get("action") != "generate" or set(value) != {"schema", "action", "model",
+            "digest", "prompt", "context", "max_tokens", "thinking"}):
+        raise CheckError("invalid local-model generation parameters")
+    name, prompt = value["model"], value["prompt"]
+    if (type(name) is not str or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name)
+            or name.lower().endswith(("-cloud", ":cloud")) or not _sha(value["digest"])):
+        raise CheckError("invalid explicit local model tag or digest")
+    if type(prompt) is not str or not prompt.strip() or "\x00" in prompt:
+        raise CheckError("invalid model prompt")
+    try:
+        size = len(prompt.encode("utf-8"))
+    except UnicodeError as exc:
+        raise CheckError("invalid model prompt encoding") from exc
+    if size > 131072:
+        raise CheckError("model prompt exceeds absolute contract bound")
+    context, tokens = value["context"], value["max_tokens"]
+    if (type(context) is not int or not 512 <= context <= 32768 or
+            type(tokens) is not int or not 1 <= tokens <= 4096 or tokens >= context
+            or (value["thinking"] is not None and type(value["thinking"]) is not bool)):
+        raise CheckError("invalid model context, output or thinking bounds")
 
 
 def check_request(path):
@@ -54,8 +94,22 @@ def check_request(path):
         raise CheckError("cwd must be an absolute path without parent traversal")
     trusted = d.get("trusted_operation")
     proposal = d.get("maintenance_proposal")
+    model_control = d.get("local_model_control")
     command = d.get("command")
-    if proposal is not None:
+    if model_control is not None:
+        if (command is not None or proposal is not None or trusted is not None or "stdin_b64" in d
+                or type(model_control) is not dict
+                or set(model_control) != {"schema", "action", "target_request_id",
+                                          "target_request_sha256", "target_operation_id"}
+                or type(model_control["schema"]) is not int or model_control["schema"] != 1
+                or model_control["action"] != "cancel"
+                or not all(type(model_control[k]) is str and ID_RE.fullmatch(model_control[k])
+                           for k in ("target_request_id", "target_operation_id"))
+                or type(model_control["target_request_sha256"]) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", model_control["target_request_sha256"])
+                or not isinstance(d.get("operation_id"), str) or not ID_RE.fullmatch(d["operation_id"])):
+            raise CheckError("invalid exact local-model cancellation")
+    elif proposal is not None:
         if (command is not None or trusted is not None or "stdin_b64" in d
                 or type(proposal) is not dict
                 or set(proposal) != {"schema", "action", "current_commit", "target_commit"}
@@ -74,8 +128,9 @@ def check_request(path):
                     or type(trusted["parameters"]) is not dict
                     or trusted["parameters"].get("action") != trusted["action"]
                     or type(trusted["parameters"].get("schema")) is not int
-                    or trusted["parameters"]["schema"] != 1):
+                    or trusted["parameters"]["schema"] != 1 or "stdin_b64" in d):
                 raise CheckError("invalid typed local-model operation")
+            _model_parameters(trusted["parameters"])
         elif command is not None or not isinstance(trusted, dict) or set(trusted) != {"name", "action"} or any(not isinstance(v, str) for v in trusted.values()):
             raise CheckError("invalid trusted_operation (or combined shell command)")
         opid = d.get("operation_id")
@@ -92,7 +147,7 @@ def check_request(path):
     scope = d.get("write_scope", "auto")
     if not isinstance(scope, str) or scope not in SCOPES:
         raise CheckError("invalid write_scope")
-    if (trusted is not None or proposal is not None) and (scope != "auto" or d.get("stdin_b64") is not None):
+    if (trusted is not None or proposal is not None or model_control is not None) and (scope != "auto" or d.get("stdin_b64") is not None):
         raise CheckError("trusted_operation requires auto scope and no stdin")
     opid = d.get("operation_id")
     if opid is not None and (not isinstance(opid, str) or not ID_RE.fullmatch(opid)):
@@ -109,10 +164,101 @@ def check_request(path):
     return {"id": rid, "sha256": hashlib.sha256(raw).hexdigest(), "write_scope": scope}
 
 
+def _check_model_result(d, params):
+    plan, result = d.get("write_scope"), d.get("local_model_result")
+    if (type(plan) is not dict or type(result) is not dict
+            or d.get("local_model_receipt_verified") is not True
+            or d.get("local_model_reconciliation_required") is not False
+            or d.get("stdout_capture_failed") is not False
+            or d.get("local_model_worker_cancelled") is True
+            or any(d.get(k) is not False for k in ("timed_out", "streams_incomplete",
+                                                   "output_limited", "aborted_by_daemon_shutdown"))):
+        raise CheckError("local-model receipt is not verified and complete")
+    policy = plan.get("local_model_policy_sha256")
+    if not _sha(policy):
+        raise CheckError("missing local-model policy identity")
+    identity = hashlib.sha256(_canonical({"policy_sha256": policy, "request": params})).hexdigest()
+    if (plan.get("local_model_request_sha256") != identity or result.get("request_sha256") != identity
+            or result.get("policy_sha256") != policy or result.get("action") != params["action"]
+            or type(result.get("schema")) is not int or result["schema"] != 1
+            or result.get("cloud_disabled") is not True):
+        raise CheckError("local-model request or policy identity mismatch")
+    try:
+        raw = base64.b64decode(d["stdout_b64"], validate=True)
+    except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+        raise CheckError("invalid local-model stream encoding") from exc
+    digest = hashlib.sha256(raw).hexdigest()
+    if (len(raw) > 16 * 1024 * 1024 or not raw.endswith(b"\n") or
+            d.get("stdout_bytes") != len(raw) or d.get("local_model_stream_bytes") != len(raw)
+            or d.get("stdout_sha256") != digest or d.get("local_model_stream_sha256") != digest):
+        raise CheckError("local-model stream digest mismatch")
+    lines = raw.split(b"\n")[:-1]
+    if not 1 <= len(lines) <= 16386:
+        raise CheckError("local-model stream event count exceeds bound")
+    terminal = None
+    begun = False
+    parts = {"content": [], "thinking": []}
+    size = 0
+    for index, line in enumerate(lines):
+        try:
+            event = json.loads(line, object_pairs_hook=_unique_pairs)
+        except (ValueError, UnicodeError) as exc:
+            raise CheckError("invalid local-model stream event") from exc
+        if type(event) is not dict or type(event.get("schema")) is not int or event["schema"] != 1 or terminal is not None:
+            raise CheckError("invalid or trailing local-model stream event")
+        if event.get("event") == "begin":
+            expected = {"schema": 1, "event": "begin", "action": "generate", "request_sha256": identity,
+                        "policy_sha256": policy, "model": params.get("model"), "digest": params.get("digest")}
+            if index != 0 or params["action"] != "generate" or event != expected:
+                raise CheckError("local-model begin identity mismatch")
+            begun = True
+        elif event.get("event") == "delta":
+            if not begun or set(event) != {"schema", "event", "content", "thinking"} or not all(type(event[k]) is str for k in parts):
+                raise CheckError("invalid local-model delta")
+            try:
+                size += sum(len(event[k].encode("utf-8")) for k in parts)
+            except UnicodeError as exc:
+                raise CheckError("invalid local-model text encoding") from exc
+            if size > 2 * 1024 * 1024:
+                raise CheckError("local-model stream text exceeds bound")
+            for k in parts:
+                parts[k].append(event[k])
+        elif event.get("event") == "complete":
+            if (set(event) != {"schema", "event", "result"} or type(event["result"]) is not dict
+                    or (params["action"] == "generate" and not begun)
+                    or (params["action"] == "status" and index != 0)):
+                raise CheckError("invalid local-model terminal event")
+            terminal = event["result"]
+            if begun:
+                for k in parts:
+                    content = "".join(parts[k])
+                    data = content.encode("utf-8")
+                    if (k in terminal or type(terminal.get(k + "_bytes")) is not int
+                            or terminal.pop(k + "_bytes") != len(data)
+                            or terminal.pop(k + "_sha256", None) != hashlib.sha256(data).hexdigest()):
+                        raise CheckError("local-model terminal text digest mismatch")
+                    terminal[k] = content
+        else:
+            raise CheckError("unexpected local-model stream event")
+    if terminal is None or _canonical(terminal) != _canonical(result):
+        raise CheckError("local-model terminal payload differs from captured stream")
+    if params["action"] == "generate":
+        if (any(result.get(k) != params[k] for k in ("model", "digest", "context", "max_tokens"))
+                or type(result.get("context")) is not int or type(result.get("max_tokens")) is not int
+                or _canonical(result.get("thinking_setting")) != _canonical(params["thinking"])
+                or result.get("done_reason") not in ("stop", "length")
+                or type(result.get("metrics")) is not dict
+                or type(result["metrics"].get("eval_count")) is not int
+                or not 0 <= result["metrics"]["eval_count"] <= params["max_tokens"]):
+            raise CheckError("local-model result differs from requested model or bounds")
+    return {"model_receipt_verified": True, "model_request_sha256": identity}
+
+
 def check_result(path, request_path):
     expected = check_request(request_path)
-    d, _ = _load(path)
-    if d.get("protocol") != 1 or d.get("kind") != "result":
+    request, _ = _load(request_path)
+    d, _ = _load(path, 64 * 1024 * 1024)
+    if type(d.get("protocol")) is not int or d.get("protocol") != 1 or d.get("kind") != "result":
         raise CheckError("not a protocol-1 result")
     if d.get("id") != expected["id"] or Path(path).name != f"{expected['id']}.json":
         raise CheckError("result ID/filename does not match request")
@@ -128,7 +274,25 @@ def check_result(path, request_path):
         raise CheckError(f"command failed (exit_code={code!r})")
     if d.get("timed_out") or d.get("output_limited") or d.get("streams_incomplete"):
         raise CheckError("command timed out or output was incomplete")
-    return {"id": expected["id"], "status": "completed", "exit_code": 0, "request_hash_verified": True}
+    details = {}
+    trusted = request.get("trusted_operation")
+    if type(trusted) is dict and trusted.get("name") == "local-model":
+        details = _check_model_result(d, trusted["parameters"])
+    if request.get("local_model_control") is not None:
+        if (d.get("local_model_control") != request["local_model_control"]
+                or type(d.get("cancellation_requested")) is not bool
+                or d.get("server_stopped_verified") is not False
+                or d.get("disposition") != ("requested" if d["cancellation_requested"] else "no_exact_live_attempt")):
+            raise CheckError("invalid exact cancellation receipt")
+        details = {"cancellation_requested": d["cancellation_requested"], "server_stopped_verified": False}
+    if request.get("maintenance_proposal") is not None:
+        if (d.get("proposal_id") != request["id"] or not _sha(d.get("proposal_sha256"))
+                or d.get("target_commit") != request["maintenance_proposal"]["target_commit"]
+                or d.get("service_changes") is not False or d.get("operator_review_required") is not True):
+            raise CheckError("invalid advisory proposal receipt")
+        details = {"proposal_receipt_verified": True, "service_changes": False}
+    return {"id": expected["id"], "status": "completed", "exit_code": 0,
+            "request_hash_verified": True, **details}
 
 
 def check_health(path):

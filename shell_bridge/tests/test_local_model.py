@@ -199,5 +199,18 @@ class LocalModelTests(unittest.TestCase):
                 lm.ModelPolicy.parse(dict(self.raw_policy, **delta))
 
 
+class PreflightReceiptTests(unittest.TestCase):
+    def test_no_begin_exact_preflight_only(self):
+        expected = {"action": "generate", "request_sha256": "a"*64,
+                    "policy_sha256": "b"*64, "model": "fixture:tag", "digest": "c"*64}
+        event = {"schema": 1, "event": "preflight-refused", "inference_submitted": False, **expected}
+        raw = lm.canonical(event) + b"\n"
+        self.assertEqual(lm.parse_preflight_refusal(raw, expected), event)
+        for invalid in (raw + raw, raw[:-1],
+                        lm.canonical(dict(event, inference_submitted=True)) + b"\n",
+                        lm.canonical(dict(event, request_sha256="d"*64)) + b"\n"):
+            with self.assertRaises(lm.ModelPolicyError):
+                lm.parse_preflight_refusal(invalid, expected)
+
 if __name__ == "__main__":
     unittest.main()

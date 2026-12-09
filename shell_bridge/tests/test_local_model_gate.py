@@ -97,6 +97,36 @@ class LocalModelGateTests(unittest.TestCase):
             bridge.LocalModelStreamCapture(path, 32)
         self.assertEqual(path.read_bytes(), b'{"first":1}\n{"torn":')
 
+    def test_exact_live_cancel_is_not_a_service_stop_and_cannot_adopt_another_attempt(self):
+        directory, gate = bridge.local_model_operation_gate(self.cfg)
+        event = None
+        try:
+            raw = bridge.local_model_begin(directory, self.cfg, self.request, "d"*64,
+                                           self.plan, self.service)
+            event = bridge.local_model_register_live(directory, self.cfg, raw)
+            control = {"schema": 1, "action": "cancel", "target_request_id": self.request["id"],
+                       "target_request_sha256": "d"*64, "target_operation_id": self.request["operation_id"]}
+            cancel = {"id": "cancel-001", "local_model_control": control}
+            plan = {"local_model_control": control, "current_manifest_sha256": "e"*64}
+            with patch.object(bridge, "local_model_control_context", return_value="e"*64):
+                bad = dict(control, target_request_sha256="f"*64)
+                wrong = bridge.local_model_cancel(dict(cancel, local_model_control=bad), "a"*64,
+                    self.cfg, dict(plan, local_model_control=bad))
+                self.assertFalse(wrong["cancellation_requested"])
+                self.assertFalse(event.is_set())
+                result = bridge.local_model_cancel(cancel, "a"*64, self.cfg, plan)
+                self.assertTrue(result["cancellation_requested"])
+                self.assertFalse(result["server_stopped_verified"])
+                self.assertTrue(event.is_set())
+                self.assertTrue((directory/"cancel-model-001.json").exists())
+                self.assertEqual(bridge.local_model_active(directory, self.cfg)[1], raw)
+                bridge.local_model_unregister_live(event)
+                self.assertFalse(bridge.local_model_cancel(cancel, "a"*64, self.cfg, plan)["cancellation_requested"])
+        finally:
+            if event is not None:
+                bridge.local_model_unregister_live(event)
+            gate.close()
+
     def test_profile_lock_revocation_serializes_with_admission(self):
         directory, gate = bridge.local_model_operation_gate(self.cfg)
         try:

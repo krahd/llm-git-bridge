@@ -949,9 +949,11 @@ def _model_reconciliation_report(home, cfg, directory, commit):
         result_raw = bridge._private_release_bytes(folder / "result.json", home, 64 << 20)
         result = json.loads(result_raw)
         result_hash = hashlib.sha256(result_raw).hexdigest()
-        terminal = (finished.get("status") == "completed"
+        status = result.get("status")
+        preflight = status == "rejected" and result.get("exit_code") == 2
+        terminal = (finished.get("status") == status
                     and finished.get("request_sha256") == record["request_sha256"]
-                    and result.get("status") == "completed" and result.get("exit_code") == 0
+                    and ((status == "completed" and result.get("exit_code") == 0) or preflight)
                     and result.get("id") == rid and result.get("request_sha256") == record["request_sha256"]
                     and result.get("local_model_receipt_verified") is True
                     and result.get("local_model_reconciliation_required") is False
@@ -961,12 +963,14 @@ def _model_reconciliation_report(home, cfg, directory, commit):
             try:
                 plan = result["write_scope"]
                 original = bridge.load_json_bytes(request)
-                stream = bridge.model_stream_evidence(folder / "model-stream.ndjson", plan, original)
+                stream = bridge.model_stream_evidence(folder / "model-stream.ndjson", plan, original,
+                                                      preflight=preflight)
+                verifier = bridge.local_model_preflight_result if preflight else bridge.local_model_worker_result
                 terminal = (plan["local_model_profile_sha256"] == record["profile_sha256"]
                             and plan["local_model_request_sha256"] == record["model_request_sha256"]
                             and plan["local_model_policy_sha256"] == record["model_policy_sha256"]
                             and all(result.get(key) == value for key, value in stream.items())
-                            and bridge.local_model_worker_result(result, plan, original) == result["local_model_result"])
+                            and verifier(result, plan, original) == result["local_model_result"])
             except (OSError, ValueError, KeyError, TypeError):
                 terminal = False
     service = None

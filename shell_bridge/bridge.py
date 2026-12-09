@@ -129,6 +129,8 @@ _ACTIVE_LOCK = threading.RLock()
 _ACTIVE: dict[str, dict] = {}
 _SHUTDOWN = threading.Event()
 _LOCAL_MODEL_LOCK = threading.Lock()
+_MODEL_CONTROL_LOCK = threading.RLock()
+_MODEL_LIVE_ATTEMPT = None
 _WAKE_LEASE = None
 
 
@@ -264,8 +266,14 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
         raise ValueError("cwd does not exist or is not a directory")
     trusted = req.get("trusted_operation")
     proposal = req.get("maintenance_proposal")
+    model_control = req.get("local_model_control")
     command = req.get("command")
-    if proposal is not None:
+    if model_control is not None:
+        if proposal is not None or trusted is not None or command is not None or "stdin_b64" in req:
+            raise ValueError("local-model control cannot contain executable instructions")
+        validate_local_model_control(model_control)
+        command = "request cancellation of exact local inference"
+    elif proposal is not None:
         if trusted is not None or command is not None or "stdin_b64" in req:
             raise ValueError("maintenance proposal cannot contain executable instructions")
         validate_maintenance_proposal(proposal)
@@ -311,20 +319,21 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
     if len(stdin) > max_stdin_bytes:
         raise ValueError("stdin is too large")
     write_scope = req.get("write_scope", "auto")
-    if (trusted is not None or proposal is not None) and (write_scope != "auto" or stdin):
+    if (trusted is not None or proposal is not None or model_control is not None) and (write_scope != "auto" or stdin):
         raise ValueError("trusted operations require auto scope and no arbitrary stdin")
     if write_scope not in WRITE_SCOPES:
         raise ValueError("write_scope must be auto, read_only, repository, or system")
     operation_id = req.get("operation_id")
     if operation_id is not None and (not isinstance(operation_id, str) or not ID_RE.fullmatch(operation_id)):
         raise ValueError("operation_id must be a stable lowercase ASCII identifier")
-    if (trusted is not None or proposal is not None) and operation_id is None:
+    if (trusted is not None or proposal is not None or model_control is not None) and operation_id is None:
         raise ValueError("trusted operations require a durable logical operation_id")
     return {
         "id": rid, "cwd": cwd, "command": command, "timeout": timeout, "stdin": stdin,
         "write_scope": write_scope, "explanation": explanation, "operation_id": operation_id,
         "trusted_operation": trusted,
         **({"maintenance_proposal": proposal} if proposal is not None else {}),
+        **({"local_model_control": model_control} if model_control is not None else {}),
     }
 
 
@@ -647,6 +656,76 @@ def publish_update_proposal(request, request_sha, cfg, plan):
             "service_changes": False, "operator_review_required": True}
 
 
+def validate_local_model_control(value):
+    if (type(value) is not dict or set(value) != {"schema", "action", "target_request_id",
+            "target_request_sha256", "target_operation_id"}
+            or type(value["schema"]) is not int or value["schema"] != 1 or value["action"] != "cancel"
+            or not all(type(value[k]) is str and ID_RE.fullmatch(value[k])
+                       for k in ("target_request_id", "target_operation_id"))
+            or type(value["target_request_sha256"]) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", value["target_request_sha256"]) is None):
+        raise ValueError("invalid exact local-model cancellation")
+    return dict(value)
+
+
+def local_model_control_context(cfg):
+    op = registered_operation_from_config(cfg, "local-model", "status",
+                                         Path(cfg["allowed_root"]).resolve())
+    local_model_release_evidence(op, cfg)
+    return installed_build_identity()["build_manifest_sha256"]
+
+
+def local_model_register_live(directory, cfg, attempt):
+    global _MODEL_LIVE_ATTEMPT
+    with _MODEL_CONTROL_LOCK:
+        record, raw = local_model_active(directory, cfg)
+        if raw != attempt or _MODEL_LIVE_ATTEMPT is not None:
+            raise ValueError("cannot establish exact live local inference")
+        event = threading.Event()
+        _MODEL_LIVE_ATTEMPT = (raw, event)
+        return event
+
+
+def local_model_unregister_live(event):
+    global _MODEL_LIVE_ATTEMPT
+    with _MODEL_CONTROL_LOCK:
+        if _MODEL_LIVE_ATTEMPT is not None and _MODEL_LIVE_ATTEMPT[1] is event:
+            _MODEL_LIVE_ATTEMPT = None
+
+
+def local_model_cancel(request, request_sha, cfg, plan):
+    from local_model import canonical
+    control = validate_local_model_control(request["local_model_control"])
+    if (plan["local_model_control"] != control or
+            plan["current_manifest_sha256"] != local_model_control_context(cfg)):
+        raise ValueError("local-model control release or target changed")
+    directory = _model_gate_directory(cfg, create=False)
+    with _MODEL_CONTROL_LOCK:
+        record, raw = local_model_active(directory, cfg)
+        exact = (record is not None and
+                 record["request_id"] == control["target_request_id"] and
+                 record["request_sha256"] == control["target_request_sha256"] and
+                 record["operation_id"] == control["target_operation_id"])
+        result = {"exit_code": 0, "local_model_control": control,
+                  "cancellation_requested": False, "server_stopped_verified": False}
+        if not exact or _MODEL_LIVE_ATTEMPT is None or _MODEL_LIVE_ATTEMPT[0] != raw:
+            return {**result, "disposition": "no_exact_live_attempt"}
+        path = directory / ("cancel-" + record["request_id"] + ".json")
+        intent = {"schema": 1, "kind": "local_model_cancel_intent",
+                  "target": control, "attempt_sha256": sha256_bytes(raw),
+                  "cancel_request_id": request["id"], "cancel_request_sha256": request_sha}
+        if os.path.lexists(path):
+            existing = load_json_bytes(_private_release_bytes(path, Path.home().resolve()))
+            if (existing.get("target") != control or existing.get("attempt_sha256") != sha256_bytes(raw)
+                    or existing.get("kind") != "local_model_cancel_intent"):
+                raise ValueError("conflicting cancellation intent; hold")
+        else:
+            atomic_create(path, canonical(intent))
+        # Only the supervisor owning this Popen may terminate its own child.
+        _MODEL_LIVE_ATTEMPT[1].set()
+        return {**result, "cancellation_requested": True, "disposition": "requested"}
+
+
 def local_model_release_evidence(operation, cfg):
     install = Path(__file__).resolve().parent
     home = Path.home().resolve()
@@ -934,10 +1013,11 @@ def _model_stream_expected(plan, request):
     return expected
 
 
-def model_stream_evidence(path, plan, request, *, partial=False):
-    from local_model import MAX_CAPTURE_BYTES, parse_worker_stream
+def model_stream_evidence(path, plan, request, *, partial=False, preflight=False):
+    from local_model import MAX_CAPTURE_BYTES, parse_worker_stream, parse_preflight_refusal
     raw = _private_release_bytes(path, Path.home().resolve(), MAX_CAPTURE_BYTES + 1)
-    result = parse_worker_stream(raw, _model_stream_expected(plan, request), partial=partial)
+    expected = _model_stream_expected(plan, request)
+    result = parse_preflight_refusal(raw, expected) if preflight else parse_worker_stream(raw, expected, partial=partial)
     return {"local_model_stream_sha256": sha256_bytes(raw), "local_model_stream_bytes": len(raw),
             **({"local_model_partial": result} if partial and result is not None else {})}
 
@@ -964,13 +1044,13 @@ def recovered_model_stream(cfg, rid, request_sha, request_dir, raw_request):
     return details
 
 
-def local_model_worker_result(result, plan, request):
-    from local_model import parse_worker_stream
-    if (result.get("exit_code") != 0 or result.get("timed_out") is not False
+def _verified_model_stdout(result, exit_code):
+    if (result.get("exit_code") != exit_code or result.get("timed_out") is not False
             or result.get("aborted_by_daemon_shutdown") is not False
             or result.get("streams_incomplete") is not False
             or result.get("output_limited") is not False
-            or result.get("stdout_capture_failed") is not False):
+            or result.get("stdout_capture_failed") is not False
+            or result.get("local_model_worker_cancelled") is True):
         raise ValueError("local model worker has no complete successful response")
     raw = base64.b64decode(result["stdout_b64"], validate=True)
     if len(raw) != result.get("stdout_bytes") or sha256_bytes(raw) != result.get("stdout_sha256"):
@@ -978,7 +1058,17 @@ def local_model_worker_result(result, plan, request):
     if (result.get("local_model_stream_bytes") != len(raw)
             or result.get("local_model_stream_sha256") != sha256_bytes(raw)):
         raise ValueError("durable model stream differs from worker output")
-    return parse_worker_stream(raw, _model_stream_expected(plan, request))
+    return raw
+
+
+def local_model_worker_result(result, plan, request):
+    from local_model import parse_worker_stream
+    return parse_worker_stream(_verified_model_stdout(result, 0), _model_stream_expected(plan, request))
+
+
+def local_model_preflight_result(result, plan, request):
+    from local_model import parse_preflight_refusal
+    return parse_preflight_refusal(_verified_model_stdout(result, 2), _model_stream_expected(plan, request))
 
 
 
@@ -989,10 +1079,16 @@ def local_model_complete(directory, cfg, attempt, local_result):
     result = load_json_bytes(_private_release_bytes(local_result, Path.home().resolve(), 64 << 20))
     finished = load_json_bytes(_private_release_bytes(local_result.with_name("finished.json"),
                                                        Path.home().resolve()))
-    if (result.get("status") != "completed" or result.get("exit_code") != 0
+    status = result.get("status")
+    success = status == "completed" and result.get("exit_code") == 0
+    refused = (status == "rejected" and result.get("exit_code") == 2
+               and type(result.get("local_model_result")) is dict
+               and result["local_model_result"].get("event") == "preflight-refused"
+               and result["local_model_result"].get("inference_submitted") is False)
+    if (not (success or refused)
             or result.get("id") != record["request_id"]
             or result.get("request_sha256") != record["request_sha256"]
-            or finished != {"status": "completed", "request_sha256": record["request_sha256"]}
+            or finished != {"status": status, "request_sha256": record["request_sha256"]}
             or result.get("local_model_receipt_verified") is not True
             or result.get("local_model_reconciliation_required") is not False
             or type(result.get("local_model_result")) is not dict
@@ -1070,6 +1166,12 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
     allowed_root = Path(cfg["allowed_root"]).expanduser().resolve()
     state_dir = Path(cfg["state_dir"]).expanduser().resolve()
     requested = request.get("write_scope", "auto")
+    if request.get("local_model_control") is not None:
+        control = validate_local_model_control(request["local_model_control"])
+        return {"requested": requested, "effective": "local_model_control",
+                "write_roots": None, "read_roots": None, "allow_network": False,
+                "confirmation_category": None, "local_model_control": control,
+                "current_manifest_sha256": local_model_control_context(cfg)}
     if request.get("maintenance_proposal") is not None:
         proposal = validate_maintenance_proposal(request["maintenance_proposal"])
         _, identity = update_proposal_context(cfg)
@@ -1550,7 +1652,7 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
               sandbox_allow_network: bool = True,
               sandbox_read_roots: list[Path] | None = None,
               sandbox_deny_home_reads: bool = False,
-              argv_override: list[str] | None = None, on_stdout=None) -> dict:
+              argv_override: list[str] | None = None, on_stdout=None, cancel_event=None) -> dict:
     shell_path = Path(shell)
     if not shell_path.is_absolute() or not shell_path.is_file() or not os.access(shell_path, os.X_OK):
         raise ValueError("configured shell must be an existing absolute file")
@@ -1676,11 +1778,16 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
 
     timed_out = False
     aborted = False
+    cancelled = False
     deadline = time.monotonic() + timeout
     try:
         while p.poll() is None:
             if _SHUTDOWN.is_set():
                 aborted = True
+                _terminate_process_group(p)
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
                 _terminate_process_group(p)
                 break
             remaining = deadline - time.monotonic()
@@ -1719,6 +1826,7 @@ def run_shell(cwd: Path, command: str, stdin: bytes, timeout: int, shell: str = 
         "exit_code": p.returncode,
         "timed_out": timed_out,
         "aborted_by_daemon_shutdown": aborted,
+        **({"local_model_worker_cancelled": cancelled} if cancel_event is not None else {}),
         "streams_incomplete": streams_incomplete,
         "output_limited": limit_event.is_set(),
         **({"stdout_capture_failed": capture_failed.is_set()} if on_stdout is not None else {}),
@@ -2237,7 +2345,9 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
     model_attempt = None
     model_service = None
     model_capture = None
+    model_cancel_event = None
     model_verified = False
+    model_refused = False
     if write_plan.get("trusted_operation_name") == "local-model":
         model_locked = _LOCAL_MODEL_LOCK.acquire(blocking=False)
         if not model_locked:
@@ -2290,6 +2400,7 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 if v["trusted_operation"]["action"] == "generate":
                     model_attempt = local_model_begin(model_directory, cfg, v, request_sha,
                                                       write_plan, model_service)
+                    model_cancel_event = local_model_register_live(model_directory, cfg, model_attempt)
                 # The exact policy was verified and STARTED is durable while
                 # holding a shared profile lock. A later disable affects only
                 # new admissions, not this admitted operation.
@@ -2298,7 +2409,9 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 from local_model import MAX_CAPTURE_BYTES
                 model_capture = LocalModelStreamCapture(
                     request_dir / "model-stream.ndjson", min(max_output_bytes, MAX_CAPTURE_BYTES))
-            if write_plan.get("effective") == "maintenance_proposal":
+            if write_plan.get("effective") == "local_model_control":
+                exec_result = local_model_cancel(v, request_sha, cfg, write_plan)
+            elif write_plan.get("effective") == "maintenance_proposal":
                 exec_result = publish_update_proposal(v, request_sha, cfg, write_plan)
             else:
                 exec_result = run_shell(
@@ -2315,12 +2428,20 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                     sandbox_deny_home_reads=bool(write_plan.get("deny_home_reads", False)),
                     argv_override=trusted_argv,
                     **({"on_stdout": model_capture.append} if model_capture is not None else {}),
+                    **({"cancel_event": model_cancel_event} if model_cancel_event is not None else {}),
                 )
+            if model_cancel_event is not None:
+                local_model_unregister_live(model_cancel_event)
             if model_locked:
                 model_capture.close()
                 try:
-                    exec_result.update(model_stream_evidence(model_capture.path, write_plan, v))
-                    payload = local_model_worker_result(exec_result, write_plan, v)
+                    exec_result.update(model_stream_evidence(model_capture.path, write_plan, v,
+                        preflight=model_attempt is not None and exec_result.get("exit_code") == 2))
+                    if model_attempt is not None and exec_result.get("exit_code") == 2:
+                        payload = local_model_preflight_result(exec_result, write_plan, v)
+                        model_refused = True
+                    else:
+                        payload = local_model_worker_result(exec_result, write_plan, v)
                     if local_model_service_identity(cfg) != model_service:
                         raise ValueError("Ollama service identity changed during execution")
                     exec_result["local_model_receipt_verified"] = True
@@ -2328,13 +2449,18 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                     exec_result["local_model_reconciliation_required"] = False
                     model_verified = True
                 except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                    model_refused = False
                     exec_result["local_model_receipt_verified"] = False
                     exec_result["local_model_reconciliation_required"] = model_attempt is not None
                     try:
                         exec_result.update(model_stream_evidence(model_capture.path, write_plan, v, partial=True))
                     except (OSError, ValueError, TypeError, KeyError):
                         pass
-            if (exec_result.get("aborted_by_daemon_shutdown") or exec_result.get("streams_incomplete")
+            if model_refused and model_verified:
+                result = result_envelope(v["id"], request_sha, "rejected", {
+                    "message": "verified preflight refusal; no inference submitted",
+                    "write_scope": public_write_plan(write_plan), **exec_result})
+            elif (exec_result.get("aborted_by_daemon_shutdown") or exec_result.get("streams_incomplete")
                     or (model_locked and not model_verified)):
                 reason = ("daemon shutdown aborted a STARTED request; request was not replayed"
                           if exec_result.get("aborted_by_daemon_shutdown") else
@@ -2370,10 +2496,12 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 "write_scope": public_write_plan(write_plan),
             })
         finally:
+            if model_cancel_event is not None:
+                local_model_unregister_live(model_cancel_event)
             active_marker.unlink(missing_ok=True)
             with _ACTIVE_LOCK:
                 _ACTIVE.pop(v["id"], None)
-        if model_attempt is not None and model_verified and result["status"] == "completed":
+        if model_attempt is not None and model_verified and result["status"] in ("completed", "rejected"):
             _persist_then_publish(result, local_result, finished_marker, name, cfg,
                                   after_local_persist=lambda: local_model_complete(
                                       model_directory, cfg, model_attempt, local_result))
@@ -3270,6 +3398,12 @@ def conversation_capabilities(cfg: dict) -> dict:
                     entry["preapproved_actions"] = list(entry["actions"])
             advertised.append(entry)
     try:
+        local_model_control_context(cfg)
+        model_control_capability = {"schema": 1, "actions": ["cancel"],
+                                    "exact_target_required": True, "server_stop_not_guaranteed": True}
+    except (OSError, ValueError, TypeError, KeyError):
+        model_control_capability = None
+    try:
         update_proposal_context(cfg)
         proposal_capability = {"schema": 1, "actions": ["propose-update"],
                                "service_changes": False, "operator_review_required": True}
@@ -3279,6 +3413,7 @@ def conversation_capabilities(cfg: dict) -> dict:
         "schema": 1,
         "advisory_only": True,
         **({"maintenance_proposals": proposal_capability} if proposal_capability else {}),
+        **({"local_model_controls": model_control_capability} if model_control_capability else {}),
         "raw_shell": ["read_only", "repository"],
         "trusted_operations": advertised,
         "unbounded_system_shell": False,
