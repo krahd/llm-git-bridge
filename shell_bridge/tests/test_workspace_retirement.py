@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import io
 import json
 import os
@@ -15,6 +16,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import workspace as w
 import workspace_retirement as ret
+import v6_consolidate as v6
 
 
 def run(*args):
@@ -23,6 +25,13 @@ def run(*args):
 
 class RetireTests(unittest.TestCase):
     def setUp(self):
+        # Disposable tests may exercise Git removal but never lock the real
+        # operator vault or inspect the actual production journal.
+        guard = patch.object(ret, "_operator_mutation", side_effect=lambda *a: nullcontext(
+            (lambda: {"fixture_hold": "exact"}) if len(a) == 3 and a[2] else None))
+        quiet = patch.object(ret, "_check_quiescent_state")
+        guard.start(); quiet.start()
+        self.addCleanup(guard.stop); self.addCleanup(quiet.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.seed = self.root / "seed"
@@ -135,6 +144,41 @@ class RetireTests(unittest.TestCase):
         args.update(overrides)
         return w.gc_jobs(argparse.Namespace(**args))
 
+    def test_native_review_digest_binds_exact_preservation_and_release(self):
+        job = {"job_id":"exact", "last_remote_checkpoint":"a"*40,
+               "integration_commit":"b"*40}
+        repo = Path("/operator/repos/project")
+        wt = repo / "checkout"
+        identity = {"canonical_tip":"c"*40, "receipt_sha256":"d"*64}
+        first = ret._native_review_digest(job, repo, wt, identity, "e"*64, "f"*40)
+        self.assertEqual(first, ret._native_review_digest(job, repo, wt, identity, "e"*64, "f"*40))
+        for changed in (
+            ret._native_review_digest(job, repo, wt, {**identity,"canonical_tip":"0"*40}, "e"*64,"f"*40),
+            ret._native_review_digest(job, repo, wt, identity,"0"*64,"f"*40),
+            ret._native_review_digest(job, repo, wt, identity,"e"*64,"0"*40)):
+            self.assertNotEqual(first["fingerprint"], changed["fingerprint"])
+
+    def test_native_stale_review_refuses_before_intent_or_removal(self):
+        digest = ret.hashlib.sha256(w.job_path(self.state,self.job["job_id"]).read_bytes()).hexdigest()
+        with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_verify_native_selection"):
+            with self.assertRaisesRegex(w.WorkspaceError, "native preservation review changed"):
+                self.gc(confirm_job=None, interactive_confirm=True, native_review_sha256="0"*64,
+                        expected_job_sha256=digest, expected_release_commit="a"*40,
+                        allowed_root=str(self.root))
+        self.assertTrue(self.wt.exists())
+        self.assertFalse(w.load_job(self.state,self.job["job_id"]).get("retirement_intent"))
+
+    def test_native_selected_metadata_is_rechecked_inside_job_lock(self):
+        with patch.object(ret, "_require_operator"), \
+             patch.object(ret, "_retire_locked") as retire:
+            with self.assertRaisesRegex(w.WorkspaceError, "metadata changed under exact job lock"):
+                self.gc(confirm_job=None, interactive_confirm=True,
+                        expected_job_sha256="0"*64, expected_release_commit="a"*40,
+                        allowed_root=str(self.root))
+            retire.assert_not_called()
+        self.assertTrue(self.wt.exists())
+
     def test_lifecycle_status_identifies_integrated_backlog(self):
         info=w.lifecycle_status(argparse.Namespace(state_dir=str(self.state),repo=str(self.repo)))
         self.assertEqual(info["integrated_retained"],1)
@@ -219,13 +263,13 @@ class RetireTests(unittest.TestCase):
             patch.object(ret.sys, "stdout", tty),
             patch.object(ret.platform, "system", return_value="Darwin"),
             patch.dict(os.environ, {"_LOCAL_EXECUTOR_NESTED_VALIDATION": ""}),
-            patch.object(ret.subprocess, "run",
-                         return_value=subprocess.CompletedProcess([], 0)) as child,
+            patch.object(v6, "verify_operator_context"),
+            patch.object(v6.Host, "launchctl_list",
+                         return_value={"net.laurenzo.local-executor-bridge": 42}) as loaded,
         ):
-            with self.assertRaisesRegex(w.WorkspaceError, "production bridge LaunchAgent is loaded"):
+            with self.assertRaisesRegex(w.WorkspaceError, "bridge LaunchAgent is loaded"):
                 ret._require_operator(w)
-            child.assert_called_once()
-            self.assertEqual(child.call_args.args[0][0], "/bin/launchctl")
+            loaded.assert_called_once()
         self.assertTrue(self.wt.exists())
 
     def test_retire_exact_job_works_with_verified_disposable_git_repo(self):
@@ -251,6 +295,119 @@ class RetireTests(unittest.TestCase):
             with self.assertRaisesRegex(w.WorkspaceError,"already released"):
                 self.gc()
         self.assertTrue(self.receipt.exists())
+
+    def test_malformed_exact_job_never_opens_a_lock_or_reads_metadata(self):
+        with patch.object(ret, "_retirement_job_lock") as lock, patch.object(ret, "_load_exact_job") as load:
+            for bad in ("../other", "a/b", "/tmp/file", "", "." * 129):
+                with self.assertRaisesRegex(w.WorkspaceError, "exact safe"):
+                    self.gc(job=bad, confirm_job=bad)
+            lock.assert_not_called()
+            load.assert_not_called()
+        self.assertTrue(self.wt.exists())
+
+    def test_symlinked_job_lock_and_metadata_refused_without_touching_target(self):
+        lock = self.state / "workspaces/locks" / ("job-" + self.job["job_id"] + ".lock")
+        protected = self.root / "protected"
+        protected.write_text("preserve")
+        lock.unlink(missing_ok=True)
+        lock.symlink_to(protected)
+        with patch.object(ret,"_require_operator"), patch.object(ret,"_check_handles"):
+            with self.assertRaisesRegex(w.WorkspaceError, "cannot acquire exact"):
+                self.gc()
+        self.assertEqual(protected.read_text(),"preserve")
+        lock.unlink()
+        path = w.job_path(self.state,self.job["job_id"])
+        original = path.read_bytes()
+        path.unlink()
+        target = self.root / "original-job.json"
+        target.write_bytes(original)
+        path.symlink_to(target)
+        with patch.object(ret,"_require_operator"), patch.object(ret,"_check_handles"):
+            with self.assertRaisesRegex(w.WorkspaceError, "retirement inspection failed"):
+                self.gc()
+        self.assertEqual(target.read_bytes(),original)
+        self.assertTrue(self.wt.exists())
+
+    def test_linked_receipt_is_not_preservation_evidence(self):
+        original = self.receipt.read_bytes()
+        target = self.root / "other-receipt"
+        os.link(self.receipt,target)
+        with patch.object(ret,"_require_operator"), patch.object(ret,"_check_handles"):
+            with self.assertRaisesRegex(w.WorkspaceError,"unsafe retirement metadata"):
+                self.gc()
+        self.assertEqual(target.read_bytes(),original)
+        self.assertTrue(self.wt.exists())
+
+    def test_failed_launchctl_query_is_not_evidence_of_unloaded_service(self):
+        tty = Mock()
+        tty.isatty.return_value = True
+        with patch.object(ret.sys, "stdin", tty), patch.object(ret.sys, "stdout", tty), \
+             patch.object(ret.platform, "system", return_value="Darwin"), \
+             patch.dict(os.environ, {}, clear=True), patch.object(v6, "verify_operator_context"), \
+             patch.object(v6.Host, "launchctl_list", side_effect=v6.Hold("query failed")):
+            with self.assertRaisesRegex(w.WorkspaceError, "cannot establish"):
+                ret._require_operator(w)
+
+    def test_interactive_confirmation_refuses_prefilled_consent(self):
+        with self.assertRaisesRegex(w.WorkspaceError, "prefilled"):
+            self.gc(interactive_confirm=True)
+        self.assertTrue(self.wt.exists())
+
+    def test_interactive_cancellation_preserves_checkout_and_intent_absence(self):
+        with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_interactive_confirmation",
+                          side_effect=w.WorkspaceError("operator cancelled")) as review:
+            with self.assertRaisesRegex(w.WorkspaceError, "operator cancelled"):
+                self.gc(interactive_confirm=True, confirm_job=None)
+            review.assert_called_once()
+        self.assertTrue(self.wt.exists())
+        self.assertFalse(w.load_job(self.state,self.job["job_id"]).get("retirement_intent"))
+
+    def test_interactive_review_cannot_reuse_changed_job_metadata(self):
+        def alter(*args):
+            job = w.load_job(self.state, self.job["job_id"])
+            job["review_race"] = True
+            w.save_job(self.state, job)
+        with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_interactive_confirmation", side_effect=alter):
+            with self.assertRaisesRegex(w.WorkspaceError, "identity changed"):
+                self.gc(interactive_confirm=True, confirm_job=None)
+        self.assertTrue(self.wt.exists())
+
+    def test_interactive_review_cannot_reuse_changed_ignored_finder_content(self):
+        common = Path(w.git(self.wt, "rev-parse", "--git-common-dir").stdout.strip())
+        with (common / "info" / "exclude").open("a") as stream:
+            stream.write("\n.DS_Store\n")
+        finder = self.wt / ".DS_Store"
+        finder.write_bytes(b"\x00\x00\x00\x01Bud1old")
+        def alter(*args):
+            finder.write_bytes(b"\x00\x00\x00\x01Bud1new")
+        with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_interactive_confirmation", side_effect=alter):
+            with self.assertRaisesRegex(w.WorkspaceError, "preservation evidence changed"):
+                self.gc(interactive_confirm=True, confirm_job=None)
+        self.assertTrue(self.wt.exists())
+        self.assertEqual(finder.read_bytes(), b"\x00\x00\x00\x01Bud1new")
+        self.assertFalse(w.load_job(self.state, self.job["job_id"]).get("retirement_intent"))
+
+    def test_interactive_review_cannot_reuse_changed_receipt_bytes(self):
+        def alter(*args):
+            self.receipt.write_bytes(self.receipt.read_bytes() + b"\n")
+        with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_interactive_confirmation", side_effect=alter):
+            with self.assertRaisesRegex(w.WorkspaceError, "preservation evidence changed"):
+                self.gc(interactive_confirm=True, confirm_job=None)
+        self.assertTrue(self.wt.exists())
+        self.assertFalse(w.load_job(self.state, self.job["job_id"]).get("retirement_intent"))
+
+    def test_volume_measurement_does_not_claim_exclusive_recovered_bytes(self):
+        self.assertEqual(ret._volume_measurement(100, 80)["available_delta_bytes"], -20)
+        self.assertEqual(ret._volume_measurement(None, 80)["status"], "unavailable")
+        with patch.object(ret,"_require_operator"), patch.object(ret,"_check_handles"), \
+             patch.object(ret,"_volume_available",side_effect=[100,150]):
+            result=self.gc()[0]
+        self.assertEqual(result["metadata"]["volume_measurement"]["available_delta_bytes"],50)
+        self.assertIn("not_exclusive",result["metadata"]["volume_measurement"]["attribution"])
 
     def test_wrong_confirmation_cannot_delete(self):
         with patch.object(ret,"_require_operator"), patch.object(ret,"_check_handles"):
@@ -298,6 +455,7 @@ class RetireTests(unittest.TestCase):
         self.assertTrue(result[0]["retired"])
         self.assertFalse(self.wt.exists())
         self.assertFalse(self.receipt.exists())  # Never forge a legacy receipt.
+        self.assertFalse(result[0]["receipt_kept"])  # Never claim a nonexistent receipt survived.
         self.assertTrue(w.load_job(self.state, self.job["job_id"])["worktree_released_at"])
         self.assertEqual(run("git", "-C", str(self.repo), "ls-remote", "origin",
                              f"refs/heads/{job['branch']}").stdout.split()[0],
@@ -467,6 +625,10 @@ class RetireTests(unittest.TestCase):
         (self.wt/"media.bin").write_bytes(pointer)
         run("git","-C",str(self.wt),"add",".gitattributes","media.bin")
         run("git","-C",str(self.wt),"commit","-qm","synthetic pointer-only checkout")
+        # These disposable fixtures isolate LFS content verification from the
+        # separate hook refusal gate. macOS Git LFS may install executable
+        # hooks automatically during commit; do not relax the production gate.
+        run("git","-C",str(self.repo),"config","core.hooksPath","/dev/null")
         info=ret._check_checkout(w,self.repo,self.wt)
         self.assertEqual(info["lfs_pointer_only"],1)
         self.assertEqual(info["verified_lfs_bytes"],0)
@@ -481,6 +643,10 @@ class RetireTests(unittest.TestCase):
         (self.wt/"media.bin").write_bytes(pointer)
         run("git","-C",str(self.wt),"add",".gitattributes","media.bin")
         run("git","-C",str(self.wt),"commit","-qm","synthetic LFS fixture")
+        # These disposable fixtures isolate LFS content verification from the
+        # separate hook refusal gate. macOS Git LFS may install executable
+        # hooks automatically during commit; do not relax the production gate.
+        run("git","-C",str(self.repo),"config","core.hooksPath","/dev/null")
         # We only exercise the content scanner, NOT GC, because this new commit
         # is intentionally not in the historical integration record.
         old=ret._git_bytes
@@ -504,6 +670,32 @@ class RetireTests(unittest.TestCase):
         with patch.object(ret,"_git_bytes",side_effect=filtered_status):
             with self.assertRaisesRegex(w.WorkspaceError,"LFS payload"):
                 ret._check_checkout(w,self.repo,self.wt)
+
+    def test_repository_command_configuration_held_before_status_or_fetch(self):
+        run("git", "-C", str(self.repo), "config", "filter.custom.clean", "unexpected-command")
+        with patch.object(ret, "_git_bytes", wraps=ret._git_bytes) as git:
+            with self.assertRaisesRegex(w.WorkspaceError, "unreviewed Git filter"):
+                ret._check_checkout(w, self.repo, self.wt)
+            self.assertFalse(any(call.args[1] == "status" for call in git.call_args_list))
+        run("git", "-C", str(self.repo), "config", "--unset", "filter.custom.clean")
+        run("git", "-C", str(self.repo), "config", "core.sshCommand", "unexpected-command")
+        with patch.object(w, "_remote_ref") as remote:
+            with self.assertRaisesRegex(w.WorkspaceError, "unreviewed repository Git configuration"):
+                ret._check_remote(w, self.state, self.job, self.repo, False)
+            remote.assert_not_called()
+        self.assertTrue(self.wt.exists())
+
+    def test_active_git_hook_holds_before_checkout_status(self):
+        common = Path(w.git(self.wt, "rev-parse", "--git-common-dir").stdout.strip())
+        hook = common / "hooks/reference-transaction"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 0\n")
+        hook.chmod(0o700)
+        with patch.object(ret, "_git_bytes", wraps=ret._git_bytes) as git:
+            with self.assertRaisesRegex(w.WorkspaceError, "active or redirected"):
+                ret._check_checkout(w, self.repo, self.wt)
+            self.assertFalse(any(call.args[1] == "status" for call in git.call_args_list))
+        self.assertTrue(self.wt.exists())
 
     def test_unknown_filtered_content_is_preserved(self):
         (self.wt/".gitattributes").write_text("file.txt filter=custom-tool\n")

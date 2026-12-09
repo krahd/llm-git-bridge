@@ -3187,6 +3187,8 @@ def installed_build_identity() -> dict:
             "v6_consolidate_sha256": install / "v6_consolidate.py",
             "operator_stage_sha256": install / "operator_stage.py",
             "operator_quiescence_sha256": install / "operator_quiescence.py",
+            "operator_retirement_sha256": install / "operator_retirement.py",
+            "retirement_launcher_sha256": install / "Retire One Workspace.command",
             "maintenance_app_info_sha256":
                 install / "Local Executor Maintenance.app/Contents/Info.plist",
             "maintenance_app_executable_sha256":

@@ -84,7 +84,8 @@ From a locally launched copy of the app, the operator may:
 6. independently `verify` the installed single owner; or select a run
    directory for verified pre-bootstrap recovery review; the controller refuses
    unsealed, changed, partial, post-bootstrap or previously attempted rollback;
-7. inspect bounded worktree **age candidates**, which never authorises deletion.
+7. inspect bounded worktree **age candidates**, which never authorises deletion;
+8. inspect and review one exact worktree retirement inside the verified native app, only after a completed exact independent maintenance pause and an empty pinned queue. The reviewed hold and kernel lock union remain binding throughout removal.
 
 The staging helper `operator_stage.py` reads the actual loaded keeper's private config and PID-bound manifest health, fetches the reviewed public canonical GitHub revision in a private snapshot, and stages only `--upgrade-stage-only`. It verifies that the loaded keeper and configuration remain unchanged and checks the staged manifest and interpreter. The full direct Mac suites run only in the independent, locally approved app on isolated canonical snapshots, not as mailbox test requests. Incomplete or reused staging paths require reconciliation.
 
@@ -102,11 +103,7 @@ in conversations. Every candidate is explicitly marked
 Worktree deletion itself still requires the separate, single-job
 `workspace.py gc` operator safeguards: independent GitHub checkpoint,
 integration receipt, LFS and ignored-file verification, unloaded daemon,
-open-handle inspection and exact confirmation. The Mac app does not
-manufacture a TTY, call `gc`, or suppress that guard. A later independently
-authenticated native retirement workflow is required to remove the last
-Terminal-only cleanup operation; it must be designed and qualified without
-loosening the current operator boundary.
+open-handle inspection and exact confirmation. The verified native app has a local exact-job inventory and preservation review. Its directly verified native child requires positive quiescence, exact release and metadata identity, both locks, all existing preservation checks, and the fresh review fingerprint from the local click-only panel. It does not manufacture a TTY, bypass the legacy console guard, stop or restart the daemon, permit legacy override, or reconcile interrupted deletions. The legacy console is retained for emergency recovery only. Independent safe quiescence/restoration and Mac canary acceptance remain required.
 
 ## Release acceptance
 

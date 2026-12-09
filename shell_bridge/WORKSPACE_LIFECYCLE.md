@@ -56,17 +56,17 @@ candidate*, even if a receipt appears present.
 
 ## Operator-only retirement
 
-The active production daemon must be **stopped using the canonical production
-operations procedure** before any deletion. Never stop/upgrade/restart the
+The active production daemon must be **drained and stopped using the independent maintenance pause** before native deletion. Never stop/upgrade/restart the
 service from its own mailbox, and never execute these commands remotely.
-Use a real operator Terminal; the tool also verifies absence of the daemon
-process and current open handles. Inspect one exact job and its evidence first.
+The verified native maintenance app provides **Review exact worktree retirement**. It offers bounded age candidates and accepts no remote selection or consent. After the exact reviewed pause has completed, with no queued requests, select one candidate, inspect the full preservation report, and approve one exact review using the native click-only panel. Its direct child verifies the parent executable and release manifest, acquires both locks, rechecks the exact job digest and complete preservation fingerprint, and refuses any changed or ambiguous state. It does not unload or restart the service; the installed independent pause/resume controller owns restoration. Native retirement holds the entire mailbox kernel lock union and rechecks the exact pause evidence, stopped owner, journal and empty queue before deletion; a resumed/replaced pause invalidates the review.
 
-```bash
-python3 shell_bridge/workspace.py --state-dir "$HOME/.local/state/chatgpt-shell-bridge" \
-  gc --repo "$HOME/tom-repos/professional-opportunities" \
-  --job EXACT_JOB_ID --confirm-job EXACT_JOB_ID --enable-maintenance-gc
-```
+The legacy interactive console is retained for emergency recovery only. No terminal commands or hidden-directory navigation are part of the normal native retirement review. Interrupted removal and explicitly authorised historical pre-receipt integrations use separate recovery procedures.
+
+A successful retirement records the signed before/after available-volume
+byte difference, when available. This is a filesystem observation, not an
+exclusive attribution of disk space reclaimed by that worktree; snapshots,
+clones and concurrent processes may affect it. Interrupted retirements do not
+invent a measurement or claim a nonexistent historical receipt.
 
 For a genuinely pre-receipt integration, `--allow-legacy` is possible only
 with separate explicit consent. The integration must have matching canonical

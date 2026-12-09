@@ -23,6 +23,8 @@ private struct ReleaseIdentity {
         "conversation_workflows.py": "conversation_workflows_sha256", "v6_consolidate.py": "v6_consolidate_sha256",
         "operator_stage.py": "operator_stage_sha256",
         "operator_quiescence.py": "operator_quiescence_sha256",
+        "operator_retirement.py": "operator_retirement_sha256",
+        "Retire One Workspace.command": "retirement_launcher_sha256",
         "Local Executor Approval.app/Contents/Info.plist": "approval_app_info_sha256",
         "Local Executor Approval.app/Contents/MacOS/local-executor-approval": "approval_app_executable_sha256",
         "Local Executor Maintenance.app/Contents/Info.plist": "maintenance_app_info_sha256",
@@ -187,7 +189,7 @@ private struct ReleaseIdentity {
 
 /// Independent operator UI. It never reads the bridge mailbox and never
 /// installs a second LaunchAgent. The guarded v6 controller retains authority.
-final class MaintenanceController: NSObject, NSApplicationDelegate {
+final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var release: ReleaseIdentity!
     private var window: NSWindow!
     private var output: NSTextView!
@@ -199,6 +201,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     private var stageScript: String { release.base.appendingPathComponent("operator_stage.py").path }
     private var quiescenceScript: String { release.base.appendingPathComponent("operator_quiescence.py").path }
     private var workspace: String { release.base.appendingPathComponent("workspace.py").path }
+    private var retirement: String { release.base.appendingPathComponent("operator_retirement.py").path }
     private var state: String { release.state }
     private var root: String { release.root }
 
@@ -218,6 +221,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         window = NSWindow(contentRect: NSRect(x: 200, y: 180, width: 850, height: 655),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
+        window.delegate = self
         window.title = "Local Executor Maintenance — " + String(verified.commit.prefix(7))
         window.minSize = NSSize(width: 850, height: 525)
         let content = NSView(frame: window.contentView!.bounds)
@@ -240,6 +244,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             ("Verify installed owner", #selector(verify)),
             ("Review rollback", #selector(rollback)),
             ("Review worktree candidates", #selector(candidates)),
+            ("Review exact worktree retirement", #selector(retirementReview)),
             ("Review recovery permissions", #selector(recoveryPermissions)),
             ("Keep in Applications", #selector(keepInApplications)),
             ("Local model policy", #selector(localModelPolicy)),
@@ -284,6 +289,25 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
         }
     }
 
+    // Closing an idle window must terminate this release's UI, not leave a
+    // stale Dock/process entry. Never interrupt an in-flight controller action.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if busy { append("An operator action is running; the window cannot close yet.") }
+        return !busy
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return !busy
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if busy {
+            append("An operator action is running; quitting is refused.")
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
+
     private func append(_ text: String) {
         DispatchQueue.main.async {
             self.output.string = String((self.output.string + text + "\n").suffix(2_100_000))
@@ -294,7 +318,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
     private func process(_ script: String, _ arguments: [String],
                          completion: ((Int32, String) -> Void)? = nil) {
         guard !busy else { append("Another operator action is still running."); return }
-        guard release.reverified(), [controller, stageScript, workspace, quiescenceScript].contains(script), !arguments.isEmpty else {
+        guard release.reverified(), [controller, stageScript, workspace, quiescenceScript, retirement].contains(script), !arguments.isEmpty else {
             append("HOLD: installed operator paths are invalid.")
             return
         }
@@ -824,6 +848,63 @@ final class MaintenanceController: NSObject, NSApplicationDelegate {
             if self.review("Approve exact pre-bootstrap rollback?", report) {
                 self.process(self.controller, ["rollback", "--run", directory.path,
                                                "--fingerprint", digest])
+            }
+        }
+    }
+
+    @objc private func retirementReview() {
+        process(retirement, ["native-list"]) { status, report in
+            guard status == 0, let data = report.data(using: .utf8),
+                  let parsed = ReleaseIdentity.json(data),
+                  let rows = parsed["candidates"] as? [[String: Any]],
+                  let quiet = parsed["quiescent"] as? Bool else {
+                self.append("HOLD: exact retirement inventory unavailable.")
+                return
+            }
+            guard quiet else {
+                self.append("Retirement requires an independently reviewed stopped hold and an empty pending queue. Age candidates are inspection only.")
+                return
+            }
+            guard !rows.isEmpty else {
+                self.append("No eligible age candidates with retained integration receipts.")
+                return
+            }
+            let selection = NSAlert()
+            selection.messageText = "Select one age candidate for preservation review"
+            selection.informativeText = "Selection is not consent to delete. Preservation checks run before the separate click-only review."
+            selection.addButton(withTitle: "Inspect")
+            selection.addButton(withTitle: "Cancel")
+            let menu = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 640, height: 26), pullsDown: false)
+            var valid: [(String, String)] = []
+            for row in rows {
+                guard let job = row["job_id"] as? String,
+                      let digest = row["job_sha256"] as? String,
+                      let repo = row["repo"] as? String,
+                      job.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", options: .regularExpression) != nil,
+                      ReleaseIdentity.hex(digest, 64) else { continue }
+                valid.append((job, digest))
+                menu.addItem(withTitle: job + " — " + (repo as NSString).lastPathComponent)
+            }
+            guard !valid.isEmpty else { return }
+            selection.accessoryView = menu
+            guard selection.runModal() == .alertFirstButtonReturn,
+                  valid.indices.contains(menu.indexOfSelectedItem) else { return }
+            let (job, digest) = valid[menu.indexOfSelectedItem]
+            self.process(self.retirement, ["native-preview", job, digest]) { code, rendered in
+                guard code == 0, let bytes = rendered.data(using: .utf8),
+                      let review = ReleaseIdentity.json(bytes),
+                      review["kind"] as? String == "native_retirement_review",
+                      review["job_id"] as? String == job,
+                      review["job_sha256"] as? String == digest,
+                      review["release_commit"] as? String == self.release.commit,
+                      review["service_changes"] as? Bool == false,
+                      let fingerprint = review["fingerprint"] as? String,
+                      ReleaseIdentity.hex(fingerprint, 64) else {
+                    self.append("HOLD: full preservation review did not pass.")
+                    return
+                }
+                guard self.review("Retire this exact inspected checkout?", rendered) else { return }
+                self.process(self.retirement, ["native-execute", job, digest, fingerprint])
             }
         }
     }
