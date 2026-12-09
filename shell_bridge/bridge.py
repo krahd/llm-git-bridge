@@ -1158,6 +1158,13 @@ def _local_model_sandbox_profile(home: Path, helper: Path, agent_root: Path, *, 
     return "".join(profile)
 
 
+def local_model_prompt_bytes(params):
+    """Approval display must use the same typed content as the worker."""
+    if params["schema"] == 2:
+        return sum(len(message["content"].encode("utf-8")) for message in params["messages"])
+    return len(params["prompt"].encode("utf-8"))
+
+
 def local_model_invocation(operation, cfg, request, plan):
     policy, profile_digest, pin = local_model_policy_for_release(operation, cfg)
     from local_model import canonical, request_identity
@@ -2253,7 +2260,7 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                     f"\nModel: {params['model']}\nModel digest: {params['digest']}"
                     f"\nContext: {params['context']}; max output tokens: {params['max_tokens']}"
                     f"\nThinking: {params['thinking']}; timeout: {v['timeout']}s"
-                    f"\nPrompt bytes: {len(params['prompt'].encode('utf-8'))}"
+                    f"\nPrompt bytes: {local_model_prompt_bytes(params)}"
                 )
             if write_plan["local_model_preapproved"]:
                 confirmation = {"required": False, "category": "local_model",
