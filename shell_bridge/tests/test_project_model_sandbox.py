@@ -56,7 +56,8 @@ const checks = {
     source: blocked(() => fs.readFileSync(input.source)),
     external: blocked(() => fs.readFileSync(input.external)),
     write: blocked(() => fs.writeFileSync(new URL("./write", import.meta.url), "bad")),
-    spawn: blocked(() => { const r = spawnSync("/usr/bin/true"); if (r.error) throw r.error; })
+    spawn: blocked(() => { const r = spawnSync("/usr/bin/true"); if (r.error) throw r.error; }),
+    signal: blocked(() => process.kill(input.fixturePid, "SIGCONT"))
 };
 checks.loopback = await new Promise(resolve => {
     const client = net.connect({host:"127.0.0.1",port:input.port});
@@ -82,10 +83,27 @@ console.log(JSON.stringify(checks));
             self.assertEqual(smoke.returncode, 0,
                              f"Node permission startup failed: {smoke.stderr[:2000]}")
             self.assertEqual(smoke.stdout.strip(), "offline-runtime-ready")
-            cp = subprocess.run(argv, cwd=bundle, input=json.dumps({
-                "private": str(private), "source": str(root / "source.txt"),
-                "external": str(external), "port": port}), capture_output=True, text=True, timeout=20)
-            self.assertEqual(cp.returncode, 0, cp.stderr)
-            self.assertEqual(json.loads(cp.stdout), {key: True for key in
-                ("approved", "private", "source", "external", "write", "spawn", "loopback")})
-            self.assertFalse((bundle / "write").exists())
+            # Use an inert child owned by this test; SIGCONT has no harmful
+            # effect if the restriction fails. Never target an ambient PID.
+            fixture = subprocess.Popen(["/bin/sleep", "60"])
+            try:
+                data = json.dumps({"private": str(private), "source": str(root / "source.txt"),
+                                   "external": str(external), "port": port, "fixturePid": fixture.pid})
+                expected = {key: True for key in
+                            ("approved", "private", "source", "external", "write",
+                             "spawn", "signal", "loopback")}
+                for name, command in (("production", argv),
+                                      ("synthetic-seatbelt-only", [*prefix, argv[-1]])):
+                    with self.subTest(layer=name):
+                        # The second run omits Node permission mode solely for
+                        # this fixed synthetic fixture; the OS profile itself
+                        # is identical. Otherwise Node could mask OS defects.
+                        cp = subprocess.run(command, cwd=bundle, input=data,
+                                            capture_output=True, text=True, timeout=20)
+                        self.assertEqual(cp.returncode, 0, cp.stderr)
+                        self.assertEqual(json.loads(cp.stdout), expected)
+                        self.assertFalse((bundle / "write").exists())
+                        self.assertIsNone(fixture.poll())
+            finally:
+                fixture.terminate()
+                fixture.wait(timeout=5)

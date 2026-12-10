@@ -108,3 +108,11 @@ abort: both Node version and permission startup pass. The next failure was
 EPERM opening the sealed driver. The candidate explicitly allows the
 file-read-data operation on the sealed bundle (not any other data root),
 in addition to file-read*. The real denial tests remain unchanged.
+
+The production project driver also denies signalling other processes. A
+fixed synthetic regression independently exercises the identical Seatbelt
+profile without Node permission mode to avoid mistaking Node-level denials
+for OS enforcement; its signal target is an inert test-owned sleep process,
+not the operator's software. Actual project execution always retains both
+layers. This is not a VM or a claim of isolation against every native-code
+escape.

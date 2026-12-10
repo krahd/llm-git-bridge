@@ -290,6 +290,7 @@ def driver_argv(bridge, home, agent_root, bundle, record):
     parts = ["(version 1)", "(allow default)", "(deny network*)",
              "(deny file-read-data)", "(deny file-write*)", '(allow file-write* (literal "/dev/null"))',
              "(deny process-fork)",
+             "(deny signal (require-not (target self)))",
              f'(deny file-read* (subpath "{esc(str(home))}"))',
              f'(deny file-read* (subpath "{esc(str(agent_root))}"))',
              f'(allow file-read* (subpath "{esc(str(bundle))}"))',
