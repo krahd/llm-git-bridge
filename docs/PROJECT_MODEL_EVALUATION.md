@@ -80,3 +80,14 @@ Hosted tests use synthetic model receipts and a real local sandbox probe,
 not a real Ollama service or private project dataset. Actual Node version,
 library layout, native review, pinned model, Qwen4 inference and the complete
 private evaluation remain physical acceptance gates.
+
+### macOS loader compatibility gate
+
+Hosted run 48419220627 found a SIGABRT with empty stderr in the real offline
+Node sandbox probe; the precise cause is not yet demonstrated. The candidate
+restricts the OS read allowlist to actual library and OS Cryptex roots,
+including the alternate /private/preboot/Cryptexes/OS cache location. It does
+not grant the complete Preboot or System/Volumes/Data trees. The qualification
+probe now distinguishes early loader startup, Node permission startup and
+actual JavaScript execution, and retains all negative access tests. No
+project driver may run outside the production restrictions as a workaround.

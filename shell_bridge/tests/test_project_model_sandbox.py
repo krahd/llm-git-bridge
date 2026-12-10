@@ -69,6 +69,19 @@ console.log(JSON.stringify(checks));
             (bundle / "driver.mjs").write_text(script)
             record = {"runtime": {"path": str(runtime)}, "driver": "driver.mjs"}
             argv = broker.driver_argv(bridge, home, root, bundle, record)
+            # Distinguish early loader/runtime failure from project code
+            # execution. Both probes use exactly the production restrictions.
+            prefix = argv[:argv.index("--permission")]
+            startup = subprocess.run([*prefix, "--version"], cwd=bundle,
+                                     capture_output=True, text=True, timeout=10)
+            self.assertEqual(startup.returncode, 0,
+                             f"Node startup failed: {startup.stderr[:2000]}")
+            self.assertEqual(startup.stdout.strip(), version)
+            smoke = subprocess.run([*argv[:-1], "-e", "console.log('offline-runtime-ready')"],
+                                   cwd=bundle, capture_output=True, text=True, timeout=10)
+            self.assertEqual(smoke.returncode, 0,
+                             f"Node permission startup failed: {smoke.stderr[:2000]}")
+            self.assertEqual(smoke.stdout.strip(), "offline-runtime-ready")
             cp = subprocess.run(argv, cwd=bundle, input=json.dumps({
                 "private": str(private), "source": str(root / "source.txt"),
                 "external": str(external), "port": port}), capture_output=True, text=True, timeout=20)

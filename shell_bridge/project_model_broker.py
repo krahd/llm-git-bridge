@@ -290,7 +290,13 @@ def driver_argv(bridge, home, agent_root, bundle, record):
     # Allow read data only for the sealed bundle, the reviewed runtime and
     # ordinary OS/runtime libraries. The Node permission model further
     # limits JavaScript filesystem access to the sealed bundle.
-    roots = [Path("/System"), Path("/usr/lib"), Path("/usr/share"),
+    # Apple's dyld shared-cache location has several spellings across
+    # macOS releases. Permit the OS Cryptex, not the entire Preboot or
+    # System/Volumes/Data hierarchy (which may contain user data).
+    roots = [Path("/System/Library"), Path("/System/Cryptexes/OS"),
+             Path("/System/Volumes/Preboot/Cryptexes/OS"),
+             Path("/private/preboot/Cryptexes/OS"),
+             Path("/usr/lib"), Path("/usr/share"),
              Path("/private/var/db/dyld"), Path("/private/var/db/timezone")]
     # A standalone /usr/local/bin/node must not grant all of /usr/local.
     if runtime.parent in (Path("/usr/local/bin"), Path("/opt/homebrew/bin")):
