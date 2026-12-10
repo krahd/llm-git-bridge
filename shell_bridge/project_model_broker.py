@@ -171,7 +171,7 @@ def ledger(folder, policy, model, cfg, value):
     for number in range(1, len(receipts) + 1):
         expected = pending_request(cfg, value, policy, {"call": number, "request": receipts[number-1]["request"]})
         require(read_exact(folder / f"pending-{number:03d}.json", MAX_ENVELOPE, private=True) ==
-                canonical(expected), "receipt differs from durable pending request")
+                pending_bytes(expected), "receipt differs from durable pending request")
     return receipts
 
 
@@ -189,6 +189,12 @@ def pending_request(cfg, value, policy, next_call):
             "project_model_binding": binding}
 
 
+def pending_bytes(request):
+    # A single exact UTF-8 representation, including BOM, also works with
+    # the measured Google Docs text export adapter. Preserve it verbatim.
+    return b"\xef\xbb\xbf" + canonical(request)
+
+
 def verify_pending(raw, cfg, value, policy, model, receipts):
     parsed = decode(raw, MAX_ENVELOPE)
     require(type(parsed.get("trusted_operation")) is dict, "invalid project pending operation")
@@ -199,7 +205,7 @@ def verify_pending(raw, cfg, value, policy, model, receipts):
     next_call = driver_next(policy, model, receipts, canonical({
         "schema": 1, "kind": "next", "call": call, "messages": params["messages"],
         "response_format": params["response_format"]}))
-    require(raw == canonical(pending_request(cfg, value, policy, next_call)),
+    require(raw == pending_bytes(pending_request(cfg, value, policy, next_call)),
             "pending inference bytes differ from reviewed scope")
     return parsed
 
@@ -286,7 +292,8 @@ def driver_argv(bridge, home, agent_root, bundle, record):
              "(deny process-fork)",
              f'(deny file-read* (subpath "{esc(str(home))}"))',
              f'(deny file-read* (subpath "{esc(str(agent_root))}"))',
-             f'(allow file-read* (subpath "{esc(str(bundle))}"))']
+             f'(allow file-read* (subpath "{esc(str(bundle))}"))',
+             f'(allow file-read-data (subpath "{esc(str(bundle))}"))']
     # Allow read data only for the sealed bundle, the reviewed runtime and
     # ordinary OS/runtime libraries. The Node permission model further
     # limits JavaScript filesystem access to the sealed bundle.
@@ -398,7 +405,7 @@ def advance(bridge, cfg, value, expected_plan, timeout, on_spawn, *, runner=run_
                 bridge.atomic_create(report, canonical(next_event))
                 return {**summary, "receipt_count": len(receipts), "disposition": next_event["kind"],
                         "project_report": next_event}
-            raw = canonical(pending_request(cfg, value, policy, next_event))
+            raw = pending_bytes(pending_request(cfg, value, policy, next_event))
             require(len(raw) <= cfg.get("max_request_bytes", bridge.DEFAULT_MAX_REQUEST_BYTES),
                     "project inference exceeds mailbox request ceiling")
             verify_pending(raw, cfg, value, policy, model, receipts)

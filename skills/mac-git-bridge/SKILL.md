@@ -42,8 +42,9 @@ requests interruption and may leave a durable reconciliation hold.
 If project_model_evaluations is advertised, use only a current reviewed
 profile and bounded job identity, following the [project evaluation contract](https://github.com/krahd/llm-git-bridge/blob/main/docs/PROJECT_MODEL_EVALUATION.md).
 The broker returns one exact pending request as base64 bytes; reconcile its
-mailbox identity before first upload, submit those bytes unchanged (no BOM,
-newline or replacement ID), and never resend an ambiguous upload. Use the
+mailbox identity before first upload, submit those bytes unchanged (including
+the supplied UTF-8 BOM, no added newline or replacement ID), and never resend
+an ambiguous upload. Use the
 exact durable receipt count for each next step. The project driver has no
 direct network or host-shell authority.
 

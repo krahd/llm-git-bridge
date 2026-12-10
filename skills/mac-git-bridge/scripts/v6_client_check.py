@@ -355,7 +355,10 @@ def check_result(path, request_path):
                 rid = d["pending_request_id"]
                 if not isinstance(rid, str) or hashlib.sha256(pending).hexdigest() != d["pending_request_sha256"]:
                     raise ValueError("pending request digest")
-                parsed = json.loads(pending.decode("utf-8"))
+                if not pending.startswith(b"\xef\xbb\xbf"):
+                    raise ValueError("pending request encoding")
+                parsed = json.loads(pending.decode("utf-8-sig"), object_pairs_hook=_unique_pairs,
+                                    parse_constant=_reject_constant)
                 _check_request_bytes(Path(rid + ".json"), parsed, pending)
                 binding = parsed.get("project_model_binding")
                 if binding != {"schema": 1, "project_id": evaluation["project_id"],

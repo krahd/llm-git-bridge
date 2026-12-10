@@ -84,10 +84,15 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(self.runs, 1)
             self.assertEqual(first["pending_request_b64"], second["pending_request_b64"])
             raw = base64.b64decode(first["pending_request_b64"])
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
             request = json.loads(raw)
+            self.assertEqual(raw, b"\xef\xbb\xbf" + p.canonical(request))
             binding = request["project_model_binding"]
             with b.admit_inference(bridge, self.cfg, binding, raw):
                 pass
+            with self.assertRaises(ValueError):
+                with b.admit_inference(bridge, self.cfg, binding, raw[3:]):
+                    self.fail("removed BOM admitted")
             with self.assertRaises(ValueError):
                 with b.admit_inference(bridge, self.cfg, binding, raw + b" "):
                     self.fail("changed bytes admitted")

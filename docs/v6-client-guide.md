@@ -142,7 +142,7 @@ the corresponding capability and current action.
   identities. The offline driver advances one private job at a time and
   returns exact pending request bytes. Decode and verify them, reconcile
   the pinned mailbox before first upload, and retain the exact original
-  bytes without adding a BOM or newline. A missing receipt is not a licence
+  bytes, including the supplied UTF-8 BOM, without adding a newline. A missing receipt is not a licence
   to replay. Only consume an exact verified receipt; see
   [project evaluation](PROJECT_MODEL_EVALUATION.md).
 - `maintenance_proposals` can publish a typed advisory proposal naming
