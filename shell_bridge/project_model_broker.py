@@ -309,7 +309,10 @@ def driver_argv(bridge, home, agent_root, bundle, record):
         roots.append(Path("/usr/local/Cellar"))
     for root in roots:
         parts.append(f'(allow file-read-data (subpath "{esc(str(root))}"))')
-    for node in ("/dev/null", "/dev/urandom", "/dev/random", "/private/etc/localtime", "/usr/bin/env", str(runtime)):
+    # Hosted kernel evidence: dyld aborts when the literal root directory
+    # itself is denied file-read-data. Permit that directory entry only;
+    # do not allow the "/" subtree or relax the general read-data denial.
+    for node in ("/", "/dev/null", "/dev/urandom", "/dev/random", "/private/etc/localtime", "/usr/bin/env", str(runtime)):
         parts.append(f'(allow file-read-data (literal "{node}"))')
     parts.extend(["(deny process-exec)",
                   '(allow process-exec (literal "/usr/bin/env"))',

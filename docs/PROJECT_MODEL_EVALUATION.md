@@ -91,3 +91,11 @@ not grant the complete Preboot or System/Volumes/Data trees. The qualification
 probe now distinguishes early loader startup, Node permission startup and
 actual JavaScript execution, and retains all negative access tests. No
 project driver may run outside the production restrictions as a workaround.
+
+Hosted diagnostic run 48451965033 isolated the early abort to the general
+file-read-data denial: the kernel reported denial on the literal path "/" in
+the inert launcher, and removing only the general read-data denial allowed
+Node --version. Removing the write, fork or exec denial did not help. The
+next candidate grants read-data on the literal root directory itself, not
+its subtree. All external-data, network, write and process-spawn negative
+probes remain mandatory; this candidate requires exact qualification.
