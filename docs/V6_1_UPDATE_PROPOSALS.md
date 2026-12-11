@@ -22,7 +22,7 @@ currently installed app must first be upgraded using the existing independent
 operator path. A proposal does not constitute an authorisation to bypass
 staging, preparation, fresh census or activation review. The final v6.1 gate
 still requires the independently controlled draining, one meaningful activation
-approval, verified recovery and physical acceptance. The reviewed stage/reopen now hands the exact private plan to the candidate app as an open-document event rather than requiring a manual preparation-button click. The proposal-to-current-app launch argument and actual candidate document delivery remain physical UX acceptance items. The handoff opens a review only; it never grants consent. Preauthorised staging/qualification and one final activation approval still require independently reviewed release-trust policy, not merely green CI. No second mailbox consumer is introduced.
+approval, verified recovery and physical acceptance. The reviewed stage/reopen now hands the exact private plan to the candidate app as an open-document event rather than requiring a manual preparation-button click. A new candidate launched normally by an older stage-only app can also open the preparation review using the different-installed-release hint; the independent controller must confirm the actual state. The proposal-to-current-app launch argument, actual candidate document delivery and legacy startup hint remain physical UX acceptance items. The handoff opens a review only; it never grants consent. Preauthorised staging/qualification and one final activation approval still require independently reviewed release-trust policy, not merely green CI. No second mailbox consumer is introduced.
 
 ## End-to-end activation canary
 
