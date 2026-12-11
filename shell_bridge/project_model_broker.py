@@ -331,6 +331,10 @@ def driver_argv(bridge, home, agent_root, bundle, record):
             break
     return [str(bridge.SANDBOX_EXEC), "-p", "".join(parts), "/usr/bin/env", "-i",
             "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", str(runtime),
+            # Offline drivers do not need TLS or host OpenSSL configuration.
+            # Use the already permitted empty device, not Homebrew etc/ or
+            # configuration that could load unreviewed providers or includes.
+            "--openssl-config=/dev/null",
             "--permission", "--allow-fs-read=" + str(bundle), str(bundle / record["driver"])]
 
 
