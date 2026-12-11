@@ -187,6 +187,19 @@ private struct ReleaseIdentity {
     }
     func reverified() -> Bool { Self.verify(home: home, commit: commit, pinned: digest) != nil }
     // Open-document events are advisory, never approval.
+    // The older stage-only app opens a candidate without arguments. Use
+    // its local health snapshot solely as a hint to open a review, never
+    // as owner/activation evidence. The controller rechecks actual state.
+    func hasOtherInstalledReleaseHint() -> Bool {
+        guard let data = Self.read(URL(fileURLWithPath: state).appendingPathComponent("health.json"),
+                                   anchor: home, limit: 1 << 20),
+              let health = Self.json(data),
+              health["kind"] as? String == "shell_bridge_health",
+              health["build_code_integrity"] as? String == "matches_manifest",
+              let installed = health["build_source_commit"] as? String,
+              Self.hex(installed, 40), installed != commit else { return false }
+        return planBytes() != nil
+    }
     func acceptsUpdatePlan(_ urls: [URL]) -> Bool {
         guard urls.count == 1, let url = urls.first, url.isFileURL,
               url.host == nil || url.host == "",
@@ -316,6 +329,14 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
             }
         } else if let earlyHandoff {
             DispatchQueue.main.async { self.continueStagedUpdate(earlyHandoff) }
+        } else if CommandLine.arguments.count == 1, verified.hasOtherInstalledReleaseHint() {
+            // Initial upgrade from an older Maintenance app: a verified
+            // inert candidate may automatically open preparation review.
+            // Never auto-run it on the basis of an advisory health record.
+            DispatchQueue.main.async {
+                guard !self.consumedUpdateHandoff, !self.busy, NSApp.modalWindow == nil else { return }
+                self.continueStagedUpdate([verified.plan], stagedOnly: true)
+            }
         }
     }
 
@@ -329,8 +350,9 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         continueStagedUpdate(urls)
     }
 
-    private func continueStagedUpdate(_ urls: [URL]) {
-        guard !busy, NSApp.modalWindow == nil, !consumedUpdateHandoff,
+    private func continueStagedUpdate(_ urls: [URL], locallyInitiated: Bool = false,
+                                      stagedOnly: Bool = false) {
+        guard !busy, NSApp.modalWindow == nil, (locallyInitiated || !consumedUpdateHandoff),
               release.acceptsUpdatePlan(urls) else {
             append("HOLD: update handoff refused, duplicate or busy; no action taken.")
             return
@@ -340,7 +362,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         // Start the existing preparation review, never its approval.
-        prepareAndMigrate()
+        prepareAndMigrate(stagedOnly: stagedOnly)
     }
 
     // Closing an idle window must terminate this release's UI, not leave a
@@ -479,10 +501,11 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
                     self.append("Inert release staged. Opening independently verified maintenance app.")
                     if candidate.commit == self.release.commit {
                         self.append("This verified release is already open.")
-                        if continueUpgrade { self.continueStagedUpdate([candidate.plan]) }
+                        if continueUpgrade { self.continueStagedUpdate([candidate.plan], locallyInitiated: true) }
                         return
                     }
                     let configuration = NSWorkspace.OpenConfiguration()
+                    configuration.addsToRecentItems = false
                     let completed: (NSRunningApplication?, Error?) -> Void = { opened, error in
                         DispatchQueue.main.async {
                             guard error == nil, let opened = opened,
@@ -724,7 +747,9 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         return release.base.appendingPathComponent(relative).path
     }
 
-    @objc private func prepareAndMigrate() {
+    @objc private func prepareAndMigrate() { prepareAndMigrate(stagedOnly: false) }
+
+    private func prepareAndMigrate(stagedOnly: Bool) {
         guard let commit = selectedReleaseCommit(), let plan = currentPlan,
               let bytes = release.planBytes(),
               let exactPlan = String(data: bytes, encoding: .utf8) else {
@@ -743,6 +768,12 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
                   ReleaseIdentity.hex(fingerprint, 64) else {
                 self.append("HOLD: no verified preparation review.")
                 return
+            }
+            if stagedOnly {
+                guard value["already_installed"] as? Bool == false else {
+                    self.append("No staged upgrade to prepare automatically.")
+                    return
+                }
             }
             let description = "Exact plan:\n" + exactPlan + "\nReviewed preparation:\n" + report +
                 "\nQualification, recovery directory and Applications entry are handled together." +
