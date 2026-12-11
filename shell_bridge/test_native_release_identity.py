@@ -78,6 +78,21 @@ func test() {
     if verified == nil { fputs(messages.joined(separator: "\n") + "\n", stderr); exit(1) }
     let release = verified!
     precondition(release.acceptsUpdatePlan([release.plan]))
+    precondition(!release.hasOtherInstalledReleaseHint())
+    let health = URL(fileURLWithPath: release.state).appendingPathComponent("health.json")
+    func writeHealth(_ installed: String, _ integrity: String) {
+        let value = ["kind": "shell_bridge_health", "build_code_integrity": integrity,
+                     "build_source_commit": installed]
+        try! JSONSerialization.data(withJSONObject: value).write(to: health)
+    }
+    writeHealth(commit, "matches_manifest")
+    precondition(!release.hasOtherInstalledReleaseHint())
+    writeHealth(String(repeating: "b", count: 40), "matches_manifest")
+    precondition(release.hasOtherInstalledReleaseHint())
+    writeHealth("invalid", "matches_manifest")
+    precondition(!release.hasOtherInstalledReleaseHint())
+    writeHealth(String(repeating: "b", count: 40), "mismatch")
+    precondition(!release.hasOtherInstalledReleaseHint())
     precondition(!release.acceptsUpdatePlan([]))
     precondition(!release.acceptsUpdatePlan([release.plan, release.plan]))
     precondition(!release.acceptsUpdatePlan([home.appendingPathComponent("unreviewed.json")]))
