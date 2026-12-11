@@ -853,9 +853,9 @@ def model_profile_preview(home, cfg_path, cfg, action):
         need(bridge.local_model_service_identity(cfg) == service,
              "local model service changed during enrolment review")
         policy = local_model.ModelPolicy.parse({
-            "schema": 1, "models": models, "max_context": 16384,
+            "schema": 2, "models": models, "max_context": 16384,
             "max_output_tokens": 2048, "max_prompt_bytes": 65536, "max_seconds": 240,
-            "allow_explicit_thinking": True, "preapproved": True,
+            "allow_explicit_thinking": True, "preapproved": True, "allow_chat_messages": True,
         }).as_dict()
     record = {"schema": 1, "mailbox": local_model.mailbox_identity(cfg),
               "enabled": action == "enable",
@@ -949,9 +949,11 @@ def _model_reconciliation_report(home, cfg, directory, commit):
         result_raw = bridge._private_release_bytes(folder / "result.json", home, 64 << 20)
         result = json.loads(result_raw)
         result_hash = hashlib.sha256(result_raw).hexdigest()
-        terminal = (finished.get("status") == "completed"
+        status = result.get("status")
+        preflight = status == "rejected" and result.get("exit_code") == 2
+        terminal = (finished.get("status") == status
                     and finished.get("request_sha256") == record["request_sha256"]
-                    and result.get("status") == "completed" and result.get("exit_code") == 0
+                    and ((status == "completed" and result.get("exit_code") == 0) or preflight)
                     and result.get("id") == rid and result.get("request_sha256") == record["request_sha256"]
                     and result.get("local_model_receipt_verified") is True
                     and result.get("local_model_reconciliation_required") is False
@@ -961,12 +963,14 @@ def _model_reconciliation_report(home, cfg, directory, commit):
             try:
                 plan = result["write_scope"]
                 original = bridge.load_json_bytes(request)
-                stream = bridge.model_stream_evidence(folder / "model-stream.ndjson", plan, original)
+                stream = bridge.model_stream_evidence(folder / "model-stream.ndjson", plan, original,
+                                                      preflight=preflight)
+                verifier = bridge.local_model_preflight_result if preflight else bridge.local_model_worker_result
                 terminal = (plan["local_model_profile_sha256"] == record["profile_sha256"]
                             and plan["local_model_request_sha256"] == record["model_request_sha256"]
                             and plan["local_model_policy_sha256"] == record["model_policy_sha256"]
                             and all(result.get(key) == value for key, value in stream.items())
-                            and bridge.local_model_worker_result(result, plan, original) == result["local_model_result"])
+                            and verifier(result, plan, original) == result["local_model_result"])
             except (OSError, ValueError, KeyError, TypeError):
                 terminal = False
     service = None
@@ -1152,6 +1156,7 @@ def activation_review(home, cfg_path, cfg, plan, host):
                           "Initial legacy cutover requires separate fresh census review",
                           "Install only the exact qualified target",
                           "Verify sole target owner before opening admission",
+                          "After opening, submit one exact read-only mailbox health canary; verify its local and remote receipt",
                           "Retain durable evidence and hold on an uncertain transition"],
               "automatic_rollback": False}
     report["fingerprint"] = v6.sha256(_canonical_json(report))
@@ -1181,6 +1186,49 @@ def activate_reviewed(home, cfg_path, cfg, plan, host, fingerprint):
                                   qualified_identity=evidence["identity"], held_upgrade=hold)
 
 
+def project_model_native_review(home, cfg_path, cfg, action, spec, project_id, fingerprint=None):
+    import bridge
+    from local_model import mailbox_identity
+    from project_model_broker import release_context
+    from project_model_profiles import (storage, review_spec, pointer_digest, publish_review,
+                                        revoke_profile)
+    from project_model_protocol import canonical, sha, identifier
+    profile, commit = verify_local_model_release(home, cfg_path, cfg)
+    _, agent_root, _, _ = release_context(bridge, cfg, require_model=False)
+    with bridge._open_model_lock(profile.parent / ".local-model-profile.lock", shared=True):
+        if action == "enable":
+            need(spec is not None and project_id is None, "exact project spec required")
+            _, _, model, model_sha = release_context(bridge, cfg)
+            report, data = review_spec(spec, agent_root, model, model_sha, mailbox_identity(cfg))
+            project_id = report["record"]["policy"]["project_id"]
+            root = home / "Library/Application Support/llm-git-bridge/project-model-profiles"
+        elif action == "disable":
+            need(spec is None and project_id is not None, "exact project identifier required")
+            identifier(project_id)
+            root = storage(home, agent_root)
+            report, data = {}, None
+        else:
+            raise v6.Hold("unknown project profile action")
+        report.update({"kind": "project_model_native_review", "release_commit": commit,
+                       "action": action, "project_id": project_id,
+                       "previous_pointer_sha256": pointer_digest(root, project_id, home, agent_root)})
+        if action == "enable":
+            report["record"]["previous_pointer_sha256"] = report["previous_pointer_sha256"]
+        if action == "disable":
+            need(report["previous_pointer_sha256"] is not None, "project profile does not exist")
+        digest = sha(canonical(report))
+        if fingerprint is None:
+            return {**report, "fingerprint": digest}
+        need(fingerprint == digest, "project profile review changed; no change made")
+        if action == "enable":
+            record_sha = publish_review(root, report, data, digest, home, agent_root)
+        else:
+            record_sha = revoke_profile(root, project_id, report["previous_pointer_sha256"], home, agent_root)
+        return {"status": "project_model_profile_verified", "action": action,
+                "project_id": project_id, "profile_sha256": record_sha,
+                "release_commit": commit, "history_preserved": True}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed",
@@ -1188,6 +1236,7 @@ def main(argv: list[str] | None = None) -> int:
                                             "applications-entry-preview", "applications-entry-install", "open-staged",
                                             "prepare-preview", "prepare-reviewed",
                                             "local-model-profile-preview", "local-model-profile-apply",
+                                            "project-model-profile-preview", "project-model-profile-apply",
                                             "local-model-reconcile-preview", "local-model-reconcile-apply",
                                             "preview-update-proposal", "activation-preview", "activation-reviewed",
                                             "upgrade-reconcile-preview", "upgrade-reconcile-reviewed"])
@@ -1197,6 +1246,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--plan-sha256")
     parser.add_argument("--fingerprint")
     parser.add_argument("--profile-action", choices=("enable", "disable"))
+    parser.add_argument("--project-spec", type=Path)
+    parser.add_argument("--project-id")
     args = parser.parse_args(argv)
     need(sys.platform == "darwin", "operator staging requires macOS")
     need(not any(os.environ.get(k) for k in (
@@ -1221,6 +1272,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "local-model-reconcile-apply":
             need(bool(args.fingerprint), "exact native model reconciliation review required")
         print(json.dumps(model_reconcile(home, cfg_path, cfg, args.fingerprint), sort_keys=True))
+        return 0
+    if args.command in ("project-model-profile-preview", "project-model-profile-apply"):
+        need(args.profile_action is not None, "project profile action required")
+        applying = args.command.endswith("-apply")
+        need(bool(args.fingerprint) == applying, "exact native project profile review required")
+        result = project_model_native_review(home, cfg_path, cfg, args.profile_action,
+                                             args.project_spec, args.project_id, args.fingerprint)
+        print(json.dumps(result, sort_keys=True))
         return 0
     if args.command in ("local-model-profile-preview", "local-model-profile-apply"):
         need(args.profile_action is not None, "model profile action required")

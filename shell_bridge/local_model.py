@@ -67,12 +67,17 @@ class ModelPolicy:
     max_seconds: int
     allow_explicit_thinking: bool
     preapproved: bool
+    allow_chat_messages: bool = False
+    schema: int = 1
 
     @classmethod
     def parse(cls, raw):
-        exact_keys(raw, ("schema", "models", "max_context", "max_output_tokens",
-                         "max_prompt_bytes", "max_seconds", "allow_explicit_thinking", "preapproved"))
-        require(type(raw["schema"]) is int and raw["schema"] == 1, "unsupported policy schema")
+        require(type(raw) is dict and type(raw.get("schema")) is int and raw["schema"] in (1, 2),
+                "unsupported policy schema")
+        keys = ("schema", "models", "max_context", "max_output_tokens",
+                "max_prompt_bytes", "max_seconds", "allow_explicit_thinking", "preapproved")
+        exact_keys(raw, keys + (("allow_chat_messages",) if raw["schema"] == 2 else ()))
+        require(type(raw.get("allow_chat_messages", False)) is bool, "chat-message consent must be boolean")
         models = raw["models"]
         require(type(models) is dict and 1 <= len(models) <= 64, "invalid model allowlist")
         for key in ("allow_explicit_thinking", "preapproved"):
@@ -84,14 +89,16 @@ class ModelPolicy:
             bounded_int(raw["max_prompt_bytes"], 1, 131072),
             bounded_int(raw["max_seconds"], 1, 270),
             raw["allow_explicit_thinking"], raw["preapproved"],
+            raw.get("allow_chat_messages", False), raw["schema"],
         )
 
     def as_dict(self):
         return {
-            "schema": 1, "models": dict(self.models), "max_context": self.max_context,
+            "schema": self.schema, "models": dict(self.models), "max_context": self.max_context,
             "max_output_tokens": self.max_output_tokens, "max_prompt_bytes": self.max_prompt_bytes,
             "max_seconds": self.max_seconds, "allow_explicit_thinking": self.allow_explicit_thinking,
             "preapproved": self.preapproved,
+            **({"allow_chat_messages": self.allow_chat_messages} if self.schema == 2 else {}),
         }
 
     @property
@@ -164,27 +171,53 @@ def local_inventory_for_review(tags):
     return dict(sorted(result.items()))
 
 
+def validate_messages(messages, max_bytes):
+    require(type(messages) is list and 1 <= len(messages) <= 64, "invalid message count")
+    total = 0
+    for message in messages:
+        exact_keys(message, ("role", "content"))
+        require(message["role"] in ("system", "user", "assistant"), "unsupported message role")
+        text = message["content"]
+        require(type(text) is str and bool(text.strip()) and "\x00" not in text, "invalid message text")
+        try:
+            total += len(text.encode("utf-8"))
+        except UnicodeError as exc:
+            raise ModelPolicyError("invalid message encoding") from exc
+        require(total <= max_bytes, "message text exceeds policy")
+    require(messages[-1]["role"] == "user", "last message must be user text")
+
+
 def validate_request(raw, policy: ModelPolicy):
-    require(type(raw) is dict and type(raw.get("schema")) is int and raw["schema"] == 1,
+    require(type(raw) is dict and type(raw.get("schema")) is int and raw["schema"] in (1, 2),
             "unsupported model request schema")
     action = raw.get("action")
     if action == "status":
+        require(raw["schema"] == 1, "status uses schema 1")
         exact_keys(raw, ("schema", "action"))
         return dict(raw)
     require(action == "generate", "unknown model action")
-    exact_keys(raw, ("schema", "action", "model", "digest", "prompt", "context",
-                     "max_tokens", "thinking"))
+    keys = ("schema", "action", "model", "digest", "context", "max_tokens", "thinking")
+    if raw["schema"] == 1:
+        exact_keys(raw, keys + ("prompt",))
+    else:
+        require(policy.schema == 2 and policy.allow_chat_messages, "chat messages not enrolled")
+        exact_keys(raw, keys + ("messages", "response_format", "temperature_milli"))
+        validate_messages(raw["messages"], policy.max_prompt_bytes)
+        require(raw["response_format"] in (None, "json"), "unsupported response format")
+        if raw["temperature_milli"] is not None:
+            bounded_int(raw["temperature_milli"], 0, 2000)
     name = model_name(raw["model"])
     digest = model_digest(raw["digest"])
     require(dict(policy.models).get(name) == digest, "model or digest not enrolled")
-    prompt = raw["prompt"]
-    require(type(prompt) is str and bool(prompt.strip()) and "\x00" not in prompt,
-            "prompt must be nonempty text")
-    try:
-        length = len(prompt.encode("utf-8"))
-    except UnicodeError as exc:
-        raise ModelPolicyError("invalid prompt encoding") from exc
-    require(length <= policy.max_prompt_bytes, "prompt exceeds policy")
+    if raw["schema"] == 1:
+        prompt = raw["prompt"]
+        require(type(prompt) is str and bool(prompt.strip()) and "\x00" not in prompt,
+                "prompt must be nonempty text")
+        try:
+            length = len(prompt.encode("utf-8"))
+        except UnicodeError as exc:
+            raise ModelPolicyError("invalid prompt encoding") from exc
+        require(length <= policy.max_prompt_bytes, "prompt exceeds policy")
     context = bounded_int(raw["context"], 512, policy.max_context)
     tokens = bounded_int(raw["max_tokens"], 1, policy.max_output_tokens)
     require(tokens < context, "output limit must be below context")
@@ -347,10 +380,16 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json,
     version = transport("version", None, deadline).get("version")
     require(type(version) is str and 0 < len(version) <= 128, "invalid Ollama version")
     payload = {
-        "model": name, "messages": [{"role": "user", "content": request["prompt"]}],
+        "model": name, "messages": (request["messages"] if request["schema"] == 2
+                                    else [{"role": "user", "content": request["prompt"]}]),
         "stream": True, "options": {"num_ctx": request["context"], "num_predict": request["max_tokens"]},
         "keep_alive": 0,
     }
+    if request["schema"] == 2:
+        if request["response_format"] == "json":
+            payload["format"] = "json"
+        if request["temperature_milli"] is not None:
+            payload["options"]["temperature"] = request["temperature_milli"] / 1000
     if request["thinking"] is not None:
         payload["think"] = request["thinking"]
     if emit is not None:
@@ -417,6 +456,9 @@ def execute(raw, policy: ModelPolicy, *, transport=_ollama_json,
             "ollama_version": version, "cloud_disabled": True, "cloud_policy_source": cloud_source,
             "context": request["context"],
             "max_tokens": request["max_tokens"], "thinking_setting": request["thinking"],
+            **({"request_schema": 2, "response_format": request["response_format"],
+                "temperature_milli": request["temperature_milli"]}
+               if request["schema"] == 2 else {}),
             "content": content, "thinking": thinking, "metrics": metrics,
             "done_reason": response["done_reason"], "first_delta_seconds": first_delta,
             "elapsed_seconds": time.monotonic() - start}
@@ -430,6 +472,24 @@ def terminal_event(result):
             payload[field + "_bytes"] = len(raw)
             payload[field + "_sha256"] = hashlib.sha256(raw).hexdigest()
     return {"schema": 1, "event": "complete", "result": payload}
+
+
+def parse_preflight_refusal(raw, expected):
+    require(expected.get("action") == "generate", "only generation has a preflight hold")
+    require(type(raw) is bytes and raw.endswith(b"\n") and raw.count(b"\n") == 1
+            and len(raw) <= 4096, "invalid preflight refusal stream")
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "duplicate preflight field")
+            result[key] = value
+        return result
+    event = json.loads(raw, object_pairs_hook=unique)
+    want = {"schema": 1, "event": "preflight-refused", "inference_submitted": False, **expected}
+    require(type(event) is dict and type(event.get("schema")) is int
+            and event.get("inference_submitted") is False and event == want,
+            "preflight refusal identity mismatch")
+    return event
 
 
 def parse_worker_stream(raw, expected, *, partial=False):
@@ -520,15 +580,27 @@ def parse_worker_stream(raw, expected, *, partial=False):
 
 def main():
     import sys
+    expected = None
+    begun = False
+    def emit(event):
+        nonlocal begun
+        if event.get("event") == "begin":
+            begun = True
+        print(json.dumps(event, ensure_ascii=True, allow_nan=False,
+                         separators=(",", ":")), flush=True)
     try:
         raw = sys.stdin.buffer.read(1024 * 1024 + 1)
         require(len(raw) <= 1024 * 1024, "worker request exceeds limit")
         envelope = json.loads(raw)
         exact_keys(envelope, ("policy", "request"))
-        def emit(event):
-            print(json.dumps(event, ensure_ascii=True, allow_nan=False,
-                             separators=(",", ":")), flush=True)
-        result = execute(envelope["request"], ModelPolicy.parse(envelope["policy"]), emit=emit)
+        policy = ModelPolicy.parse(envelope["policy"])
+        request = validate_request(envelope["request"], policy)
+        if request["action"] == "generate":
+            expected = {"schema": 1, "event": "preflight-refused", "action": "generate",
+                        "request_sha256": request_identity(request, policy),
+                        "policy_sha256": policy.identity, "model": request["model"],
+                        "digest": request["digest"], "inference_submitted": False}
+        result = execute(request, policy, emit=emit)
         emit(terminal_event(result))
         return 0
     except ModelPolicyError as exc:
@@ -536,6 +608,8 @@ def main():
     except (OSError, ValueError, http.client.HTTPException):
         # Do not echo server content, prompts or credential-like diagnostics.
         print("local-model transport or response failed", file=sys.stderr)
+    if expected is not None and not begun:
+        emit(expected)
     return 2
 
 

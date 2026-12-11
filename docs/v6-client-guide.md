@@ -121,6 +121,42 @@ The release app is a locally launched, non-daemon frontend to the existing
 verified migration controller; it is not a remote trusted operation.
 Actual retirement remains independently operator-only. Do not prescribe a Terminal workaround when the required native capability is unavailable.
 
+## Typed local-model inference, project evaluation and advisory updates
+
+These extensions are discovered independently from protocol/version number.
+Only use a field when the installed, verified health catalogue advertises
+the corresponding capability and current action.
+
+- `local-model` is an owner-enrolled trusted operation. Use exact typed
+  `parameters`, an installed model tag and digest, explicit resource
+  ceilings and a durable operation ID. Status is available separately;
+  generation may be unavailable during a residual inference hold. Schema 2
+  generation (if advertised) preserves role-ordered messages, JSON response
+  format, and bounded temperature. Never use arbitrary URLs or raw shell
+  network as a substitute. Verify worker-stream receipts, not only exit code.
+  See [local-model protocol](V6_1_LOCAL_MODEL.md).
+- `local_model_controls` permits a typed cancellation bound to the target's
+  exact request ID, request SHA and logical operation ID. A successful
+  cancellation request is not proof that the model service has stopped.
+- `project_model_evaluations` lists independently reviewed project profile
+  identities. The offline driver advances one private job at a time and
+  returns exact pending request bytes. Decode and verify them, reconcile
+  the pinned mailbox before first upload, and retain the exact original
+  bytes, including the supplied UTF-8 BOM, without adding a newline. A missing receipt is not a licence
+  to replay. Only consume an exact verified receipt; see
+  [project evaluation](PROJECT_MODEL_EVALUATION.md).
+- `maintenance_proposals` can publish a typed advisory proposal naming
+  the installed and eligible target commits. It does not authorise service
+  mutation. The independent native controller validates the exact proposal,
+  qualification and permission changes, obtains local consent, drains and
+  verifies the new owner and real mailbox canary. See
+  [reviewed update proposals](V6_1_UPDATE_PROPOSALS.md).
+
+Local model enrolment and project review/revocation are native operator
+actions. Ordinary permitted inference does not require repeated clicks when
+the current owner policy explicitly preapproves it. Never infer enrollment,
+physical acceptance or permission from a repository commit or CI run.
+
 ## Modes and durable Git work
 
 - `read_only`: bounded filesystem reads, no persistent write or network.
