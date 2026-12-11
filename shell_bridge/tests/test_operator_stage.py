@@ -377,7 +377,7 @@ class OperatorStageTests(unittest.TestCase):
         self.assertIn("release.acceptsUpdatePlan(urls)", handoff)
         self.assertIn("!consumedUpdateHandoff", handoff)
         self.assertIn("NSApp.modalWindow == nil", handoff)
-        self.assertIn("prepareAndMigrate(stagedOnly: stagedOnly)", handoff)
+        self.assertIn("prepareReviewedJourney(stagedOnly: stagedOnly)", handoff)
         self.assertIn("locallyInitiated || !consumedUpdateHandoff", handoff)
         self.assertIn("hasOtherInstalledReleaseHint()", swift)
         self.assertIn('value["already_installed"] as? Bool == false', swift)
