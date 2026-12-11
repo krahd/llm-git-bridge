@@ -186,6 +186,14 @@ private struct ReleaseIdentity {
         return verified
     }
     func reverified() -> Bool { Self.verify(home: home, commit: commit, pinned: digest) != nil }
+    // Open-document events are advisory, never approval.
+    func acceptsUpdatePlan(_ urls: [URL]) -> Bool {
+        guard urls.count == 1, let url = urls.first, url.isFileURL,
+              url.host == nil || url.host == "",
+              url.query == nil, url.fragment == nil,
+              url.path == plan.path, Self.canonical(url.path) == plan.path else { return false }
+        return reverified() && planBytes() != nil
+    }
     func planBytes() -> Data? {
         guard Self.dirs(plan.deletingLastPathComponent(), anchor: home, privateLeaf: true),
               let bytes = Self.read(plan, anchor: home, limit: 64000, privateFile: true),
@@ -205,6 +213,8 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
     private var output: NSTextView!
     private var busy = false
     private var currentPlan: URL?
+    private var pendingUpdateURLs: [URL]?
+    private var consumedUpdateHandoff = false
 
     private var python: String { release.python }
     private var controller: String { release.base.appendingPathComponent("v6_consolidate.py").path }
@@ -245,6 +255,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         content.addSubview(explanation)
 
         let actions: [(String, Selector)] = [
+            ("Update Bridge", #selector(updateBridge)),
             ("Prepare and migrate release", #selector(prepareAndMigrate)),
             ("Read-only census", #selector(census)),
             ("Stage canonical GitHub release", #selector(stageRelease)),
@@ -268,7 +279,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
             let button = NSButton(title: item.0, target: self, action: item.1)
             button.bezelStyle = .rounded
             let col = i % 3, row = i / 3
-            button.frame = NSRect(x: 22 + col * 270, y: 548 - row * 45,
+            button.frame = NSRect(x: 22 + col * 270, y: 548 - row * 38,
                                   width: 255, height: 32)
             button.autoresizingMask = [.minYMargin]
             content.addSubview(button)
@@ -292,12 +303,44 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         if ReleaseIdentity.canonical(entry.path) != verified.bundle.path {
             append("Prepare and migrate release includes updating the single persistent Applications entry.")
         }
+        let earlyHandoff = pendingUpdateURLs
+        pendingUpdateURLs = nil
         if CommandLine.arguments.count == 3,
            CommandLine.arguments[1] == "--review-update-proposal",
            ReleaseIdentity.hex(CommandLine.arguments[2], 40) {
             let target = CommandLine.arguments[2]
-            DispatchQueue.main.async { self.reviewProposedUpdate(expectedCommit: target) }
+            if earlyHandoff != nil {
+                append("HOLD: competing update entry events; use Update Bridge to review explicitly.")
+            } else {
+                DispatchQueue.main.async { self.reviewProposedUpdate(expectedCommit: target) }
+            }
+        } else if let earlyHandoff {
+            DispatchQueue.main.async { self.continueStagedUpdate(earlyHandoff) }
         }
+    }
+
+    // Use an exact-plan open-document event, not a launch argument that
+    // may disappear when the candidate is already running.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if release == nil || output == nil {
+            pendingUpdateURLs = pendingUpdateURLs == nil ? urls : []
+            return
+        }
+        continueStagedUpdate(urls)
+    }
+
+    private func continueStagedUpdate(_ urls: [URL]) {
+        guard !busy, NSApp.modalWindow == nil, !consumedUpdateHandoff,
+              release.acceptsUpdatePlan(urls) else {
+            append("HOLD: update handoff refused, duplicate or busy; no action taken.")
+            return
+        }
+        consumedUpdateHandoff = true
+        currentPlan = release.plan
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        // Start the existing preparation review, never its approval.
+        prepareAndMigrate()
     }
 
     // Closing an idle window must terminate this release's UI, not leave a
@@ -387,13 +430,17 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
                 return
             }
             self.append("Verified advisory proposal; no production changes have been authorised.")
-            self.stageExactRelease(expectedCommit: target)
+            self.stageExactRelease(expectedCommit: target, continueUpgrade: true)
         }
+    }
+
+    @objc private func updateBridge() {
+        stageExactRelease(expectedCommit: nil, continueUpgrade: true)
     }
 
     @objc private func stageRelease() { stageExactRelease(expectedCommit: nil) }
 
-    private func stageExactRelease(expectedCommit: String?) {
+    private func stageExactRelease(expectedCommit: String?, continueUpgrade: Bool = false) {
         process(stageScript, ["preview"]) { code, response in
             guard code == 0,
                   let data = response.data(using: .utf8),
@@ -432,18 +479,31 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
                     self.append("Inert release staged. Opening independently verified maintenance app.")
                     if candidate.commit == self.release.commit {
                         self.append("This verified release is already open.")
+                        if continueUpgrade { self.continueStagedUpdate([candidate.plan]) }
                         return
                     }
                     let configuration = NSWorkspace.OpenConfiguration()
-                    NSWorkspace.shared.openApplication(at: candidate.bundle, configuration: configuration) { opened, error in
+                    let completed: (NSRunningApplication?, Error?) -> Void = { opened, error in
                         DispatchQueue.main.async {
                             guard error == nil, let opened = opened,
-                                  opened.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-                                self.append("HOLD: new maintenance window did not open; keep this window.")
+                                  opened.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                                  opened.bundleIdentifier == "net.laurenzo.local-executor-maintenance." + candidate.commit,
+                                  let bundle = opened.bundleURL,
+                                  ReleaseIdentity.canonical(bundle.path) == candidate.bundle.path else {
+                                self.append("HOLD: exact candidate application did not open; keep this window.")
                                 return
                             }
+                            // Launch acknowledgement is not evidence of handoff
+                            // delivery, preparation or activation.
                             if !self.busy { NSApp.terminate(nil) }
                         }
+                    }
+                    if continueUpgrade {
+                        NSWorkspace.shared.open([candidate.plan], withApplicationAt: candidate.bundle,
+                                                configuration: configuration, completionHandler: completed)
+                    } else {
+                        NSWorkspace.shared.openApplication(at: candidate.bundle,
+                                                           configuration: configuration, completionHandler: completed)
                     }
                 }
             }
