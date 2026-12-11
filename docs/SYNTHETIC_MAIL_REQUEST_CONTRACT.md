@@ -4,7 +4,7 @@ This bridge-owned, standalone experiment (`shell_bridge/mail_fixture.py`) tests 
 
 ## Interface
 
-The script accepts exactly one UTF-8 JSON object on stdin (maximum 4,096 bytes) and emits one JSON object on stdout. The independent fixture protocol version 1 (not the bridge mailbox protocol) requires `protocol` and `operation`; no account, path, URL, shell command, provider, attachment or source selector is accepted.
+The script accepts exactly one UTF-8 JSON object on stdin (maximum 4,096 bytes) and emits one JSON object on stdout. The legacy local test-harness protocol version 1 (not a mailbox protocol) requires `protocol` and `operation`; no account, path, URL, shell command, provider, attachment or source selector is accepted.
 
 | Operation | Additional fields | Output |
 | --- | --- | --- |
@@ -14,6 +14,8 @@ The script accepts exactly one UTF-8 JSON object on stdin (maximum 4,096 bytes) 
 | get_thread | thread_id (1–64 characters) | Fictional thread in fixture order, including bodies; explicit found flag |
 
 Every response labels its source synthetic. Search is a literal case-insensitive substring comparison over subject, sender and body; results do not disclose bodies. Missing matches are successful empty results. Unsupported requests, duplicate keys, malformed UTF-8/JSON, invalid limits and extra fields yield a fixed error and exit code 2. Successful CLI requests exit 0. No request-supplied query text is echoed in responses. No persistent state or network access is involved.
+
+The shared typed entry point `run_trusted` accepts the existing trusted-operation envelope: `name: mail-fixture`, `action: health|search|list-unread|get-thread`, and `parameters` with exact matching `schema: 1`, `action` and action-specific fields. The local harness translates old operation spellings into this entry point; it cannot override schema/action identity or select a live source. Both routes use the same implementation and bounds. Neither is installed or discoverable from the daemon.
 
 ## Validation
 
@@ -32,6 +34,6 @@ The 11 tests cover operation semantics, metadata-only search, thread ordering, e
 
 ## Ownership and integration status
 
-The bridge owns the request contract and capability lifecycle. `mail_summariser` is an optional future consumer, not a dependency. The fixture is intentionally not registered in the daemon, trusted helper catalogue, installer or deployment manifest. The current fixed-action trusted-operation ABI does not accept arbitrary request arguments; this independent fixture is not a mailbox request. No change to this ABI or installed authority is included. Real application access remains out of scope until supported access and applicable authorisation are established. The synthetic fixture is not a mechanism for avoiding an administrator restriction.
+The bridge owns the request contract and capability lifecycle. `mail_summariser` is an optional future consumer, not a dependency. The fixture is intentionally not registered in the daemon, trusted helper catalogue, installer or deployment manifest. The shared typed envelope matches the established local-model operation shape, but this fixture is not an installed mailbox capability. No daemon dispatcher or installed authority is changed. Real application access remains out of scope until supported access and applicable authorisation are established. The synthetic fixture is not a mechanism for avoiding an administrator restriction.
 
 Relocated from the unmerged `mail_summariser` prototype. No live source or application integration is implemented.

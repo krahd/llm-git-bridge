@@ -11,10 +11,10 @@ import math
 import socket
 import time
 
-try:
-    from .application_modules import Action, Module, ModuleError, Registry, exact_fields
-except ImportError:  # Direct installed-worker imports.
-    from application_modules import Action, Module, ModuleError, Registry, exact_fields
+if __package__:
+    from .application_modules import Action, Module, ModuleError, Registry, exact_fields, strict_json, text_field
+else:
+    from application_modules import Action, Module, ModuleError, Registry, exact_fields, strict_json, text_field
 
 _ENDPOINT = ("127.0.0.1", 9876)
 _MAX_WIRE = 256 * 1024
@@ -26,16 +26,7 @@ def _empty(value):
 
 def _object(value):
     value = exact_fields(value, {"name"})
-    name = value["name"]
-    if type(name) is not str or not name or "\x00" in name:
-        raise ModuleError("invalid object name")
-    try:
-        size = len(name.encode("utf-8"))
-    except UnicodeError as exc:
-        raise ModuleError("invalid object name") from exc
-    if size > 1024:
-        raise ModuleError("object name exceeds bound")
-    return {"name": name}
+    return {"name": text_field(value["name"], 1024)}
 
 
 BLENDER = Module("blender", 1, (
@@ -43,19 +34,6 @@ BLENDER = Module("blender", 1, (
     Action("inspect-object", "read", _object, 15, 64 * 1024),
 ))
 _REGISTRY = Registry((BLENDER,))
-
-
-def _unique(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ModuleError("duplicate response field")
-        value[key] = item
-    return value
-
-
-def _invalid_constant(_):
-    raise ModuleError("non-finite response number")
 
 
 def _remaining(deadline):
@@ -82,8 +60,7 @@ def _exchange(command, deadline):
                 if len(data) > _MAX_WIRE:
                     raise ModuleError("Blender response exceeds wire bound")
                 try:
-                    value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique,
-                                       parse_constant=_invalid_constant)
+                    value = strict_json(data)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     continue
                 _remaining(deadline)
@@ -93,13 +70,11 @@ def _exchange(command, deadline):
 
 
 def _text(value):
-    if type(value) is not str or not value or len(value) > 1024 or "\x00" in value:
-        raise ModuleError("invalid Blender text field")
-    return value
+    return text_field(value, 1024)
 
 
 def _count(value):
-    if type(value) is not int or value < 0:
+    if type(value) is not int or not 0 <= value <= 2**53 - 1:
         raise ModuleError("invalid Blender count")
     return value
 
@@ -119,7 +94,7 @@ def _basic_object(value):
 
 
 def _result(action, parameters, response):
-    if type(response) is not dict or response.get("status") != "success":
+    if type(response) is not dict or response.get("status") != "success" or "error" in response:
         raise ModuleError("Blender rejected inspection")
     result = response.get("result")
     if type(result) is not dict or "error" in result:
@@ -129,10 +104,12 @@ def _result(action, parameters, response):
         objects = result.get("objects")
         if type(objects) is not list or len(objects) > min(count, 100):
             raise ModuleError("invalid Blender scene objects")
+        projected = [_basic_object(obj) for obj in objects]
+        if len({obj["name"] for obj in projected}) != len(projected):
+            raise ModuleError("duplicate Blender object name")
         return {"name": _text(result.get("name")), "object_count": count,
                 "materials_count": _count(result.get("materials_count")),
-                "objects": [_basic_object(obj) for obj in objects],
-                "truncated": len(objects) < count}
+                "objects": projected, "truncated": len(objects) < count}
     obj = _basic_object(result)
     if obj["name"] != parameters["name"]:
         raise ModuleError("Blender object identity mismatch")
@@ -150,9 +127,7 @@ def _result(action, parameters, response):
     return obj
 
 
-def inspect(request: object, *, timeout: float = 15) -> bytes:
-    """Internal worker entry; does not perform policy or listener verification."""
-    prepared = _REGISTRY.prepare(request)
+def _inspect(prepared, timeout):
     if (type(timeout) not in (int, float) or not 0 < timeout <= prepared.action.max_seconds):
         raise ModuleError("invalid Blender timeout")
     deadline = time.monotonic() + timeout
@@ -164,3 +139,13 @@ def inspect(request: object, *, timeout: float = 15) -> bytes:
     raw = prepared.bound_result(result)
     _remaining(deadline)
     return raw
+
+
+def inspect(request: object, *, timeout: float = 15) -> bytes:
+    """Internal worker entry; does not perform policy or listener verification."""
+    return _inspect(_REGISTRY.prepare(request), timeout)
+
+
+def inspect_trusted(operation: object, *, timeout: float = 15) -> bytes:
+    """Same inspection using the existing typed trusted-operation envelope."""
+    return _inspect(_REGISTRY.prepare_trusted(operation), timeout)

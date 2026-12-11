@@ -13,7 +13,7 @@ effect classification, maximum duration and maximum result size. Preparing a
 request canonicalises validated parameters into immutable bytes. It does not
 execute code or establish operator consent.
 
-The worker-internal request shape is exactly:
+Both modules now also accept the existing typed trusted-operation envelope at their internal worker entry points. For example, `inspect_trusted` accepts `{"name":"blender","action":"inspect-object","parameters":{"schema":1,"action":"inspect-object","name":"Cube"}}`. This is an envelope adapter, not a new mailbox operation or admission decision. Multiple schema versions may coexist. The older worker-internal request shape remains supported:
 
 ```json
 {"module":"blender","schema":1,"action":"inspect-object","parameters":{"name":"Cube"}}
@@ -71,7 +71,7 @@ Run from a repository checkout:
 python3 -m unittest discover -s shell_bridge/tests -p test_application_modules.py -v
 ```
 
-Eight tests passed in an isolated Linux development environment using a
+All 25 focused tests (eight original module/socket, eleven mail and six shared-contract tests) passed in an isolated Linux development environment using a
 disposable real TCP listener. The test redirects only the fixed connection
 destination to that listener and checks the precise emitted wire request.
 It exercises fragmented UTF-8, timeouts, bounded reads, validation, no retry,
@@ -87,8 +87,9 @@ remain necessary before enabling the capability.
   upstreaming missing reusable mechanisms and proving parity; preserve both
   BatLLM interfaces. Keep bridge-only policy/approval, containment and durable
   execution evidence in the bridge.
-- Mail: the synthetic-only prototype in #119 remains a separate inert
-  checkpoint. Adapt it to this contract before any real source integration.
+- Mail: the synthetic-only prototype in #119 is preserved and now uses the same
+  typed validators, JSON decoder and bounds as Blender. Its old standalone CLI
+  is only a local compatibility harness; the module name is `mail-fixture`, not `mail`.
   Supported authorised local access and permitted disclosure are separate
   prerequisites for Outlook; no institutional restriction is bypassed.
 - Scene mutation/rendering: require a typed operation and a separately reviewed
