@@ -63,6 +63,27 @@ Blender executable, listener/process identity, protocol compatibility and
 approved data scope. A restricted worker must have only the approved endpoint
 available; do not modify the raw-shell network policy.
 
+## Scope-bound schema 2 (candidate)
+
+For native enrolment, prefer `inspect_scoped` with an independently reviewed
+`SceneScope(project_id, scene)`, passed by the local supervisor, never by the
+mailbox caller. Upstream `get_world_state_snapshot` reports a salted 16-hex
+project ID derived from the open .blend path, the active scene, explicit
+object inventory/truncation and a native-source marker. In one response,
+schema 2 verifies the scope and projects scene metadata or the exact named
+object from that same scene inventory. It never uses the global
+`bpy.data.objects` lookup, global material counts or project paths/hashes in
+external results. Unknown/unsaved/mismatched scope refuses disclosure; a
+missing object in a truncated snapshot is explicitly not a complete search.
+The schema-1 routes remain controlled-fixture compatibility only, not a safe
+native enrolment fallback.
+
+This is an upstream-reported project identity, not cryptographic server
+authentication or a file digest. Actual installed add-on/version/listener
+identity and native scope review are still mandatory. The wire cap may
+refuse large snapshots. The underlying protocol still lacks independent
+terminal framing, so this is not a mutation or rendering contract.
+
 ## Validation and scope
 
 Run from a repository checkout:
@@ -71,12 +92,12 @@ Run from a repository checkout:
 python3 -m unittest discover -s shell_bridge/tests -p test_application_modules.py -v
 ```
 
-All 25 focused tests (eight original module/socket, eleven mail and six shared-contract tests) passed in an isolated Linux development environment using a
+All 30 focused tests (eight original module/socket, eleven mail, six shared-contract and five scoped Blender tests) passed in an isolated Linux development environment using a
 disposable real TCP listener. The test redirects only the fixed connection
 destination to that listener and checks the precise emitted wire request.
 It exercises fragmented UTF-8, timeouts, bounded reads, validation, no retry,
 minimal projection and object identity. This is not an actual Blender
-process or physical Mac test. Complete repository regression, installed
+process or physical Mac test. Scoped projection tests substitute the response, not a real Blender session. Complete repository regression, installed
 worker isolation, service substitution/revocation tests and native acceptance
 remain necessary before enabling the capability.
 
