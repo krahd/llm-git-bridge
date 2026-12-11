@@ -55,6 +55,8 @@ class OwnerModelProfileTests(unittest.TestCase):
         record = json.loads(self.profile.read_bytes())
         policy = local_model.profile_policy(record, self.cfg)
         self.assertTrue(policy.preapproved)
+        self.assertEqual(policy.schema, 2)
+        self.assertTrue(policy.allow_chat_messages)
         self.assertEqual(result["status"], "local_model_profile_verified")
         history = self.profile.parent / "local-model-profile-history"
         self.assertEqual((history / (result["profile_sha256"] + ".json")).read_bytes(),

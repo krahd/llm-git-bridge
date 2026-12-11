@@ -31,6 +31,29 @@ If conversation_capabilities advertises an installed trusted_operation, use only
 
 When unbounded_system_shell is false, unrestricted arbitrary system-shell execution is prohibited even with local approval. Never escalate to system, reinterpret a rejection, broaden the sandbox or disguise effects. Do not claim a GitHub feature is installed merely because it exists in source.
 
+## Typed model, project and update capabilities
+
+Read the current live health catalogue first. If it lists local-model,
+use only the advertised typed status/generate schemas and exact enrolled
+model/digest; follow the [local-model contract](https://github.com/krahd/llm-git-bridge/blob/main/docs/V6_1_LOCAL_MODEL.md).
+A verified terminal worker-stream receipt is mandatory; cancellation only
+requests interruption and may leave a durable reconciliation hold.
+
+If project_model_evaluations is advertised, use only a current reviewed
+profile and bounded job identity, following the [project evaluation contract](https://github.com/krahd/llm-git-bridge/blob/main/docs/PROJECT_MODEL_EVALUATION.md).
+The broker returns one exact pending request as base64 bytes; reconcile its
+mailbox identity before first upload, submit those bytes unchanged (including
+the supplied UTF-8 BOM, no added newline or replacement ID), and never resend
+an ambiguous upload. Use the
+exact durable receipt count for each next step. The project driver has no
+direct network or host-shell authority.
+
+If maintenance_proposals is advertised, submit only an exact typed advisory
+proposal for an independently eligible target release. The native controller
+alone may approve and perform service changes; verify the real mailbox canary
+after cutover. See the [update proposal contract](https://github.com/krahd/llm-git-bridge/blob/main/docs/V6_1_UPDATE_PROPOSALS.md).
+No capability is established by source availability or version label alone.
+
 ## Submit and verify a bounded request
 
 Create raw UTF-8 JSON named <id>.json in the pinned requests folder. Use a fresh lowercase ASCII ID (letters, digits, dots, underscores, hyphens; at most 128 characters) and an existing cwd within the allowed root. Protocol-1 raw-shell requests contain protocol: 1, id, cwd, command, explanation, timeout_seconds and write_scope. Trusted-operation requests replace command with trusted_operation: {"name":"...","action":"..."} and include operation_id. Use optional stdin_b64 only for permitted raw-shell data. Never include secrets in journalled bytes.

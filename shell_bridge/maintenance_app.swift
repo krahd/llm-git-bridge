@@ -138,6 +138,16 @@ private struct ReleaseIdentity {
                   let data = read(base.appendingPathComponent("local_model.py"), anchor: home, limit: 1024 * 1024, report: report),
                   sha(data) == expected else { report("Local model artifact verification failed"); return nil }
         }
+        let projectAssets = ["project_model_protocol", "project_model_profiles", "project_model_broker"]
+        if projectAssets.contains(where: { manifest[$0 + "_sha256"] != nil }) {
+            for name in projectAssets {
+                guard let expected = manifest[name + "_sha256"] as? String, hex(expected, 64),
+                      let data = read(base.appendingPathComponent(name + ".py"), anchor: home,
+                                      limit: 1024 * 1024, report: report), sha(data) == expected else {
+                    report("Project model artifact verification failed: " + name); return nil
+                }
+            }
+        }
         guard let infoBytes = plists["Local Executor Maintenance.app/Contents/Info.plist"],
               let info = plist(infoBytes), let launchBytes = plists["launchagent.plist"], let launch = plist(launchBytes),
               let python = manifest["maintenance_python_path"] as? String, python.hasPrefix("/"),
@@ -251,7 +261,8 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
             ("Review maintenance pause", #selector(pauseMaintenance)),
             ("Cancel hold / restore service", #selector(resumeMaintenance)),
             ("Review proposed update", #selector(reviewLatestProposal)),
-            ("Reconcile interrupted upgrade", #selector(reconcileUpgrade))
+            ("Reconcile interrupted upgrade", #selector(reconcileUpgrade)),
+            ("Project model policy", #selector(projectModelPolicy))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
@@ -506,7 +517,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
                 return
             }
             let explanation = action == "enable" ?
-                "The exact local Ollama listener and disabled cloud policy were checked. Confirm the reviewed executable and that model tags will not be modified during inference. This authorises bounded requests for the listed models without repeated clicks. Prompts and results use the private bridge journal." :
+                "The exact local Ollama listener and disabled cloud policy were checked. Confirm the reviewed executable and that model tags will not be modified during inference. This authorises bounded text and multi-role chat messages (including JSON format and explicitly bounded temperature) for the listed models without repeated clicks. Prompts and results use the private bridge journal." :
                 "Disable future admissions. Existing admitted operations may finish; no model is removed."
             guard self.review("Apply exact local-model policy?", explanation + "\n\n" + report) else { return }
             self.process(self.stageScript, ["local-model-profile-apply"] + args + ["--fingerprint", fingerprint]) { code, response in
@@ -518,6 +529,56 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
                     return
                 }
                 self.append("Local-model policy verified. The bridge will advertise only the current enrolled policy.")
+            }
+        }
+    }
+
+    @objc private func projectModelPolicy() {
+        let choice = NSAlert()
+        choice.messageText = "Offline project model evaluation"
+        choice.informativeText = "Enrol an exact bundle specification or revoke a project. Reviewed driver bytes, runtime, source identity, model and budgets are pinned. No raw-shell network access."
+        choice.addButton(withTitle: "Review enrolment")
+        choice.addButton(withTitle: "Review revocation")
+        choice.addButton(withTitle: "Cancel")
+        let selection = choice.runModal()
+        var args: [String]
+        if selection == .alertFirstButtonReturn {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.directoryURL = URL(fileURLWithPath: release.root)
+            panel.allowedFileTypes = ["json"]
+            panel.message = "Choose the exact project evaluation bundle specification"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            args = ["--profile-action", "enable", "--project-spec", url.path]
+        } else if selection == .alertSecondButtonReturn {
+            let alert = NSAlert()
+            alert.messageText = "Exact project identifier to revoke"
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+            alert.accessoryView = field
+            alert.addButton(withTitle: "Review")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            args = ["--profile-action", "disable", "--project-id", field.stringValue]
+        } else { return }
+        process(stageScript, ["project-model-profile-preview"] + args) { status, report in
+            guard status == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "project_model_native_review",
+                  value["release_commit"] as? String == self.release.commit,
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no verified project profile review."); return
+            }
+            guard self.review("Apply exact project model policy?", report) else { return }
+            self.process(self.stageScript, ["project-model-profile-apply"] + args + ["--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let bytes = response.data(using: .utf8),
+                      let applied = ReleaseIdentity.json(bytes),
+                      applied["status"] as? String == "project_model_profile_verified" else {
+                    self.append("HOLD: project profile application requires reconciliation."); return
+                }
+                self.append("Project model policy verified. Existing journals are preserved.")
             }
         }
     }

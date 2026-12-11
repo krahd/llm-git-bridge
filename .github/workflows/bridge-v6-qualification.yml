@@ -16,6 +16,14 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Exercise exact offline project sandbox before full regression lanes
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s shell_bridge/tests -p test_project_model_sandbox.py -v
+      - name: Diagnose inert Node loader failure on disposable Mac
+        if: failure()
+        run: python3 shell_bridge/diagnose_project_sandbox.py
       - name: Validate all installer and migration shell syntax
         run: |
           # Validate every shell entrypoint, not only the historical shortlist.

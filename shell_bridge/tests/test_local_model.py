@@ -59,6 +59,37 @@ class LocalModelTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["eval_count"], 12)
         self.assertEqual(result["request_sha256"], lm.request_identity(self.request, self.policy))
 
+    def test_chat_schema_requires_independent_policy_and_preserves_roles_and_format(self):
+        messages = [{"role": "system", "content": "Return structured data"},
+                    {"role": "user", "content": "first"},
+                    {"role": "assistant", "content": "prior"},
+                    {"role": "user", "content": "next"}]
+        request = dict(self.request, schema=2, messages=messages, response_format="json", temperature_milli=700)
+        del request["prompt"]
+        with self.assertRaises(lm.ModelPolicyError):
+            self.execute(request)
+        self.assertEqual(self.calls, [])
+        legacy_identity = self.policy.identity
+        self.policy = lm.ModelPolicy.parse(dict(self.raw_policy, schema=2, allow_chat_messages=True))
+        self.assertNotEqual(self.policy.identity, legacy_identity)
+        result = self.execute(request)
+        self.assertEqual(self.calls[4][1]["messages"], messages)
+        self.assertEqual(self.calls[4][1]["format"], "json")
+        self.assertEqual(self.calls[4][1]["options"]["temperature"], 0.7)
+        self.assertEqual(result["temperature_milli"], 700)
+        self.assertEqual(result["request_schema"], 2)
+        self.assertEqual(result["response_format"], "json")
+        self.assertEqual(result["request_sha256"], lm.request_identity(request, self.policy))
+        for bad in (dict(request, response_format={"type": "object"}),
+                    dict(request, temperature_milli=True), dict(request, temperature_milli=2001),
+                    dict(request, messages=[{"role": "tool", "content": "bad"}]),
+                    dict(request, messages=[{"role": "user", "content": "x"*1025}]),
+                    dict(request, messages=[{"role": "user", "content": "x", "images": []}]),
+                    dict(request, messages=[{"role": "assistant", "content": "bad"}])):
+            with self.assertRaises(lm.ModelPolicyError):
+                lm.validate_request(bad, self.policy)
+        self.assertEqual(lm.ModelPolicy.parse(self.raw_policy).as_dict(), self.raw_policy)
+
     def test_status_only_lists_enrolled_models(self):
         self.assertEqual(self.execute({"schema": 1, "action": "status"},
                          transport=self.transport)["models"], [
@@ -198,6 +229,19 @@ class LocalModelTests(unittest.TestCase):
             with self.assertRaises(lm.ModelPolicyError):
                 lm.ModelPolicy.parse(dict(self.raw_policy, **delta))
 
+
+class PreflightReceiptTests(unittest.TestCase):
+    def test_no_begin_exact_preflight_only(self):
+        expected = {"action": "generate", "request_sha256": "a"*64,
+                    "policy_sha256": "b"*64, "model": "fixture:tag", "digest": "c"*64}
+        event = {"schema": 1, "event": "preflight-refused", "inference_submitted": False, **expected}
+        raw = lm.canonical(event) + b"\n"
+        self.assertEqual(lm.parse_preflight_refusal(raw, expected), event)
+        for invalid in (raw + raw, raw[:-1],
+                        lm.canonical(dict(event, inference_submitted=True)) + b"\n",
+                        lm.canonical(dict(event, request_sha256="d"*64)) + b"\n"):
+            with self.assertRaises(lm.ModelPolicyError):
+                lm.parse_preflight_refusal(invalid, expected)
 
 if __name__ == "__main__":
     unittest.main()
