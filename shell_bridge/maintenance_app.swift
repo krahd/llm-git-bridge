@@ -362,7 +362,7 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         // Start the existing preparation review, never its approval.
-        prepareAndMigrate(stagedOnly: stagedOnly)
+        prepareReviewedJourney(stagedOnly: stagedOnly)
     }
 
     // Closing an idle window must terminate this release's UI, not leave a
@@ -747,9 +747,9 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
         return release.base.appendingPathComponent(relative).path
     }
 
-    @objc private func prepareAndMigrate() { prepareAndMigrate(stagedOnly: false) }
+    @objc private func prepareAndMigrate() { prepareReviewedJourney(stagedOnly: false) }
 
-    private func prepareAndMigrate(stagedOnly: Bool) {
+    private func prepareReviewedJourney(stagedOnly: Bool) {
         guard let commit = selectedReleaseCommit(), let plan = currentPlan,
               let bytes = release.planBytes(),
               let exactPlan = String(data: bytes, encoding: .utf8) else {
