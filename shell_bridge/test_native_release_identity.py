@@ -53,6 +53,11 @@ class NativeIdentityTests(unittest.TestCase):
                     plistlib.dumps(launch) if key == "launchagent_plist_sha256" else b"fixture")
                 manifest[key] = put(base/relative, data)
             put(base/"install-manifest.json", json.dumps(manifest).encode())
+            plan = home / "Library/Application Support/llm-git-bridge/operator-plans" / (COMMIT + ".json")
+            put(plan, json.dumps({"release_commit": COMMIT, "release_dir": str(base),
+                                  "state_dir": str(state),
+                                  "keeper_label": "net.laurenzo.local-executor-bridge"}).encode())
+            plan.parent.chmod(0o700)
             driver = r'''
 func test() {
     let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -71,12 +76,42 @@ func test() {
     precondition(ReleaseIdentity.dirs(home, anchor: home))
     let verified = ReleaseIdentity.verify(home: home, commit: commit, report: { messages.append($0) })
     if verified == nil { fputs(messages.joined(separator: "\n") + "\n", stderr); exit(1) }
+    let release = verified!
+    precondition(release.acceptsUpdatePlan([release.plan]))
+    precondition(!release.hasOtherInstalledReleaseHint())
+    let health = URL(fileURLWithPath: release.state).appendingPathComponent("health.json")
+    func writeHealth(_ installed: String, _ integrity: String) {
+        let value = ["kind": "shell_bridge_health", "build_code_integrity": integrity,
+                     "build_source_commit": installed]
+        try! JSONSerialization.data(withJSONObject: value).write(to: health)
+    }
+    writeHealth(commit, "matches_manifest")
+    precondition(!release.hasOtherInstalledReleaseHint())
+    writeHealth(String(repeating: "b", count: 40), "matches_manifest")
+    precondition(release.hasOtherInstalledReleaseHint())
+    writeHealth("invalid", "matches_manifest")
+    precondition(!release.hasOtherInstalledReleaseHint())
+    writeHealth(String(repeating: "b", count: 40), "mismatch")
+    precondition(!release.hasOtherInstalledReleaseHint())
+    precondition(!release.acceptsUpdatePlan([]))
+    precondition(!release.acceptsUpdatePlan([release.plan, release.plan]))
+    precondition(!release.acceptsUpdatePlan([home.appendingPathComponent("unreviewed.json")]))
+    precondition(!release.acceptsUpdatePlan([URL(string: "https://example.invalid/plan.json")!]))
+    let planAlias = home.appendingPathComponent("plan-alias.json")
+    try! FileManager.default.createSymbolicLink(at: planAlias, withDestinationURL: release.plan)
+    precondition(!release.acceptsUpdatePlan([planAlias]))
+    let original = try! Data(contentsOf: release.plan)
+    try! Data("{}".utf8).write(to: release.plan)
+    precondition(!release.acceptsUpdatePlan([release.plan]))
+    try! original.write(to: release.plan)
+    precondition(release.acceptsUpdatePlan([release.plan]))
     let alias = home.appendingPathComponent("alias")
     try! FileManager.default.createSymbolicLink(at: alias, withDestinationURL: verified!.base)
     precondition(!ReleaseIdentity.dirs(alias, anchor: home))
     let artifact = verified!.base.appendingPathComponent("workspace.py")
     try! Data("tampered".utf8).write(to: artifact)
     precondition(ReleaseIdentity.verify(home: home, commit: commit) == nil)
+    precondition(!release.acceptsUpdatePlan([release.plan]))
 }
 test()
 '''
