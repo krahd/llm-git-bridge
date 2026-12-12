@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from collections.abc import Iterator
 import fcntl
 import datetime as dt
 import hashlib
@@ -61,10 +62,15 @@ MANIFEST_FILES = {
 }
 STOP_WAIT_SECONDS = 60
 HEALTH_WAIT_SECONDS = 120
+OPEN_FILE_QUERY = ("/usr/sbin/lsof", "-b", "-w", "-nP", "-F0pfnDi")
 
 
 class Hold(RuntimeError):
     """A fail-closed stop: nothing further may be changed automatically."""
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
 
 
 def sha256(raw: bytes) -> str:
@@ -73,6 +79,32 @@ def sha256(raw: bytes) -> str:
 
 def sha256_file(path: Path) -> str:
     return sha256(path.read_bytes())
+
+
+def parse_open_files(raw: str, pid: int | None = None) -> Iterator[tuple[int, str, tuple[int, int] | None]]:
+    if not raw.startswith("p") or not raw.endswith("\0\n"):
+        raise Hold("open-file census is missing or incomplete")
+    current_pid = None
+    saw_file = False
+    for record in raw[:-2].split("\0\n"):
+        fields = record.split("\0")
+        tag, value = fields[0][:1], fields[0][1:]
+        if tag == "p" and value.isdecimal() and int(value) > 0 and len(fields) == 1:
+            current_pid = int(value)
+            if pid is not None and current_pid != pid:
+                raise Hold("open-file census returned an unexpected process")
+            continue
+        if tag != "f" or not value or current_pid is None:
+            raise Hold("open-file census returned a malformed record")
+        saw_file = True
+        attributes = {field[0]: field[1:] for field in fields[1:] if field}
+        device, inode = attributes.get("D", ""), attributes.get("i", "")
+        identity = None
+        if re.fullmatch(r"0x[0-9a-fA-F]+", device) and inode.isdecimal():
+            identity = (int(device, 16), int(inode))
+        yield current_pid, attributes.get("n", ""), identity
+    if not saw_file:
+        raise Hold("open-file census returned no file records")
 
 
 class Host:
@@ -112,16 +144,32 @@ class Host:
                 out[int(parts[0])] = (int(parts[1]), int(parts[2]), parts[3])
         return out
 
+    def open_files(self, pid: int | None = None) -> Iterator[tuple[int, str, tuple[int, int] | None]]:
+        # On macOS ordinary lsof can block on stat of an unrelated SMB mount.
+        # Nonblocking mode still reports vnode names, device IDs and inodes.
+        argv = list(OPEN_FILE_QUERY)
+        if pid is not None:
+            argv += ["-p", str(pid)]
+        return parse_open_files(self.run(argv), pid)
+
     def open_lock_files(self, pid: int) -> list[str]:
-        raw = self.run(["/usr/sbin/lsof", "-nP", "-Fn", "-p", str(pid)], check=False)
-        return sorted({line[1:] for line in raw.splitlines()
-                       if line.startswith("n") and line.endswith(".lock")})
+        return sorted({name for _, name, _ in self.open_files(pid) if name.endswith(".lock")})
 
     def lock_holders(self, directory: Path) -> list[str]:
-        if not directory.is_dir():
-            return []
-        raw = self.run(["/usr/sbin/lsof", "-nP", "-Fpn", "+D", str(directory)], check=False)
-        return [line for line in raw.splitlines() if line.startswith("p")]
+        # +D performs its own blocking traversal. Match both the reported
+        # pathname and the local vnode identity to retain hard-link detection.
+        resolved = directory.resolve()
+        identities = set()
+        if resolved.exists():
+            for parent, dirs, files in os.walk(resolved, onerror=_raise_walk_error):
+                for path in (Path(parent), *(Path(parent) / name for name in dirs + files)):
+                    info = path.lstat()
+                    identities.add((info.st_dev, info.st_ino))
+        roots = (directory, resolved)
+        return sorted({f"p{pid}" for pid, name, identity in self.open_files()
+                       if identity in identities or (
+                           name.startswith("/") and any(Path(name).is_relative_to(root) for root in roots)
+                       )})
 
     def remote_queue(self, remote: str, requests_folder_id: str) -> list[str]:
         if not re.fullmatch(r"[A-Za-z0-9_-]+:", remote) or not ID_RE.fullmatch(requests_folder_id):

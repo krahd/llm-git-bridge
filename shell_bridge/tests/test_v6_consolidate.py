@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import v6_consolidate as vc
@@ -27,6 +28,40 @@ def write_private(path: Path, raw: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(raw)
     path.chmod(0o600)
+
+
+class OpenFileCensusTests(unittest.TestCase):
+    def test_keeper_uses_nonblocking_field_output(self):
+        host = vc.Host()
+        host.run = Mock(return_value="p123\0\nf3\0n/tmp/keeper.lock\0\nf4\0n/tmp/unrelated\0\n")
+        self.assertEqual(host.open_lock_files(123), ["/tmp/keeper.lock"])
+        host.run.assert_called_once_with(["/usr/sbin/lsof", "-b", "-w", "-nP", "-F0pfnDi", "-p", "123"])
+
+    def test_global_listing_detects_hard_link_and_unlinked_lock_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "locks"
+            directory.mkdir()
+            held = directory / "keeper.lock"
+            held.touch()
+            alias = Path(tmp) / "alias.lock"
+            os.link(held, alias)
+            identity = held.stat()
+            host = vc.Host()
+            host.run = Mock(return_value=(
+                f"p123\0\nf3\0D{identity.st_dev:#x}\0i{identity.st_ino}\0n{alias}\0\n"
+                f"p456\0\nf3\0n{directory}/unlinked.lock (deleted)\0\n"
+                f"p789\0\nf3\0n{directory}-foreign/another.lock\0\n"
+            ))
+            self.assertEqual(host.lock_holders(directory), ["p123", "p456"])
+            host.run.assert_called_once_with(["/usr/sbin/lsof", "-b", "-w", "-nP", "-F0pfnDi"])
+
+    def test_incomplete_listing_cannot_prove_absence(self):
+        host = vc.Host()
+        for raw in ("", "p123\0\n", "p123\0\nf3\0n/tmp/keeper.lock", "p456\0\nf3\0n/tmp/keeper.lock\0\n"):
+            with self.subTest(raw=raw):
+                host.run = Mock(return_value=raw)
+                with self.assertRaises(vc.Hold):
+                    host.open_lock_files(123)
 
 
 class FakeHost(vc.Host):
