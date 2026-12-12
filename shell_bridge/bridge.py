@@ -821,7 +821,7 @@ def _model_process_start(pid: int) -> str | None:
 
 
 def _model_listener():
-    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-iTCP:11434",
+    result = subprocess.run(["/usr/sbin/lsof", "-b", "-w", "-nP", "-a", "-iTCP:11434",
                              "-sTCP:LISTEN", "-Fpn"], capture_output=True,
                             text=True, timeout=5, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
     if result.returncode != 0 or len(result.stdout) > 16384 or result.stderr.strip():

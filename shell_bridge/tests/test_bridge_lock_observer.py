@@ -73,13 +73,16 @@ class LockDescriptorEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "lock"
             path.write_text("")
+            identity = path.stat()
             calls = []
             def runner(argv, **kw):
                 calls.append((argv, kw))
-                return types.SimpleNamespace(returncode=0, stdout="1786\n1738\n", stderr="")
+                fields = f"f3\0D{identity.st_dev:#x}\0i{identity.st_ino}\0\n"
+                return types.SimpleNamespace(returncode=0, stdout=f"p1786\0\n{fields}p1738\0\n{fields}",
+                                              stderr="")
             data = locks.open_lock_file_pids(path, runner=runner)
             self.assertEqual(data, {"state": "open_descriptors_observed", "pids": ["1738", "1786"]})
-            self.assertEqual(calls[0][0], ["/usr/sbin/lsof", "-w", "-t", str(path)])
+            self.assertEqual(calls[0][0], ["/usr/sbin/lsof", "-b", "-w", "-nP", "-F0pfnDi"])
             self.assertEqual(path.read_text(), "")
 
     def test_ambiguous_lsof_fails_closed(self):
