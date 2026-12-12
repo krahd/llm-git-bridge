@@ -3,6 +3,16 @@
 Tracking: [#121](https://github.com/krahd/llm-git-bridge/issues/121).
 This source checkpoint does not register an installed capability.
 
+Prove the first three workflows in order. Modelito must run a pinned local
+Qwen4 model and the Ursula/Kleguin A/C evaluation. Browser testing must exercise
+A Room Ahead and retain screenshots, traces and diagnostics. Blender must load
+an enrolled scene, apply one typed edit, render and verify the saved result.
+
+Desktop computer use, ComfyUI, video and Resolve, and audio/MIDI/Ableton follow
+those workflows. Remote compute and local documents/data are lower priority.
+Mail and communications require a supported authorized account interface.
+Sending requires a separate approval.
+
 ## Boundary
 
 The existing mailbox, single daemon, approval channel, journals and
@@ -30,6 +40,34 @@ approval and journalling systems for each application. Discovery must advertise
 only verified, installed and currently enrolled actions. Modules remain
 inert without an independently reviewed policy. Keep the existing protocol
 and deployment lifecycle compatible.
+
+## Permission scopes
+
+The module grant matcher uses identities resolved by the local supervisor.
+Every grant covers one enrolled resource and client, and binds the module
+schema, installed worker and reviewed profile. A changed identity requires a
+new review.
+
+| Choice | Authority |
+| --- | --- |
+| Allow once | The exact resolved operation digest and action. Durable admission owns consumption. |
+| Allow for this session | The displayed action set for the currently verified client session. |
+| Allow all reviewed actions | The explicitly displayed, recurring actions for this enrolled project until revocation or an identity change. |
+
+The profile must explicitly permit any action covered by a reusable grant.
+The mailbox message cannot establish a client or session identity. The
+approval UI, durable grant store, revocation and admission integration are
+required before any of these choices can authorize a live request.
+
+## Browser visual checks
+
+The browser declaration accepts one local relative path, exact accessible
+role interactions, a small set of keyboard actions and bounded screenshots.
+The project profile supplies the loopback origin. The Playwright worker
+creates a fresh context and refuses requests and HTTP redirects outside the
+enrolled origin. Its outputs are PNG bytes and bounded JavaScript diagnostics.
+The browser executable, process containment and artifact storage still need
+supervisor integration before the bridge can expose this module.
 
 ## Blender inspection
 
@@ -83,6 +121,17 @@ authentication or a file digest. Actual installed add-on/version/listener
 identity and native scope review are still mandatory. The wire cap may
 refuse large snapshots. The underlying protocol still lacks independent
 terminal framing, so this is not a mutation or rendering contract.
+
+## Blender edit and render
+
+The schema-3 worker changes one named object’s translation in the enrolled
+scene. It writes a new Blender file and a bounded PNG render into a new
+private artifact directory. It reopens the saved project, checks the
+translation and returns artifact sizes and SHA-256 digests. It uses fixed
+Blender operations rather than the add-on’s generic code endpoint. macOS
+qualification used an actual Blender 5.3.1 session with a disposable scene.
+The bridge supervisor still needs to bind the exact Blender executable,
+project bytes and artifact directory and establish process containment.
 
 ## Validation and scope
 

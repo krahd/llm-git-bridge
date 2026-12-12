@@ -53,6 +53,12 @@ class ScopedBlenderTests(unittest.TestCase):
                 with self.assertRaises(ModuleError):
                     blender.inspect_scoped(operation('inspect-scene'), scope=SCOPE)
 
+    def test_native_mesh_snapshot_uses_vertex_and_polygon_counts(self):
+        mesh = {'vertices': 8, 'polygons': 6}
+        snapshot = dict(SNAPSHOT, objects=[dict(OBJECT, mesh=mesh)])
+        inspected = self.inspect(operation('inspect-object', name='Cube'), snapshot)
+        self.assertEqual(inspected['object']['mesh'], mesh)
+
     def test_unreviewed_scope_and_other_routes_never_connect(self):
         with patch.object(blender, '_exchange') as exchange:
             for op in (operation('inspect-scene', project_id=SCOPE.project_id),
