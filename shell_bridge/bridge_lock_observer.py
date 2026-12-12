@@ -11,13 +11,14 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 from bridge_service_ownership import inspect_services
+from v6_consolidate import Hold, OPEN_FILE_QUERY, parse_open_files
 
 FOLDER = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
-PID = re.compile(r"[0-9]+\Z")
 
 
 def lock_path(mailbox_id: str, *, uid: int | None = None,
@@ -31,24 +32,29 @@ def lock_path(mailbox_id: str, *, uid: int | None = None,
 
 def open_lock_file_pids(path: Path, *, runner=subprocess.run) -> dict:
     """Inspect existing lock file without opening or locking it ourselves."""
-    if path.is_symlink():
-        return {"state": "unverified", "pids": [], "reason": "lock path is a symlink"}
-    if not path.is_file():
-        return {"state": "not_present", "pids": []}
     try:
-        result = runner(["/usr/sbin/lsof", "-w", "-t", str(path)],
+        target = path.lstat()
+    except FileNotFoundError:
+        return {"state": "not_present", "pids": []}
+    except OSError:
+        return {"state": "unverified", "pids": [], "reason": "cannot identify lock file"}
+    if not stat.S_ISREG(target.st_mode):
+        return {"state": "unverified", "pids": [], "reason": "lock path is not a regular file"}
+    try:
+        result = runner(list(OPEN_FILE_QUERY),
                         capture_output=True, text=True, timeout=8, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return {"state": "unverified", "pids": [], "reason": "cannot inspect open descriptors"}
     if result.returncode != 0 or result.stderr.strip():
         return {"state": "unverified", "pids": [], "reason": "lsof did not return verified evidence"}
-    rows = result.stdout.splitlines()
-    pids = set()
-    for row in rows:
-        m = PID.fullmatch(row)
-        if not m:
-            return {"state": "unverified", "pids": [], "reason": "unexpected lsof output"}
-        pids.add(row)
+    try:
+        identity = (target.st_dev, target.st_ino)
+        pids = {str(pid) for pid, _, observed in parse_open_files(result.stdout) if observed == identity}
+        current = path.lstat()
+        if (current.st_dev, current.st_ino) != identity:
+            raise Hold("lock changed during inspection")
+    except (Hold, OSError):
+        return {"state": "unverified", "pids": [], "reason": "unexpected lsof or lock evidence"}
     return {"state": "open_descriptors_observed" if pids else "no_open_descriptors_observed",
             "pids": sorted(pids, key=int)}
 
