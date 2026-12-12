@@ -50,7 +50,11 @@ Audit the final diff separately from its author's proposed acceptance claims.
 
 The hosted rehearsal deliberately does not perform a live LaunchAgent
 cutover, use real Drive credentials, or manufacture operator approval.
-Preserve the independent local approval, journal, single-owner, and
+The operator may explicitly delegate the native Maintenance app's preparation
+and activation clicks for one exact release commit to a local desktop automation
+session. The session must inspect each current native review, confirm the exact
+release and effects, and stop on a HOLD or changed review. The delegation is
+limited to that release and operation. Preserve the journal, single-owner, and
 no-automatic-replay boundaries. Real macOS GUI interaction, real prior
 installations and framework Python ownership, stale/partial handover,
 migration interruption at every durable boundary, and rollback/retirement

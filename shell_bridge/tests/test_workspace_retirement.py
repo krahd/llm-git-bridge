@@ -382,12 +382,35 @@ class RetireTests(unittest.TestCase):
         finder.write_bytes(b"\x00\x00\x00\x01Bud1old")
         def alter(*args):
             finder.write_bytes(b"\x00\x00\x00\x01Bud1new")
+        # LaunchServices can stamp com.apple.provenance on fixture files.
+        # Exercise the byte race after a successful metadata inspection.
         with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_safe_finder_xattrs") as inspect_attrs, \
              patch.object(ret, "_interactive_confirmation", side_effect=alter):
             with self.assertRaisesRegex(w.WorkspaceError, "preservation evidence changed"):
                 self.gc(interactive_confirm=True, confirm_job=None)
+        self.assertEqual(inspect_attrs.call_count, 2)
+        inspect_attrs.assert_called_with(w, finder)
         self.assertTrue(self.wt.exists())
         self.assertEqual(finder.read_bytes(), b"\x00\x00\x00\x01Bud1new")
+        self.assertFalse(w.load_job(self.state, self.job["job_id"]).get("retirement_intent"))
+
+    def test_unexpected_finder_attributes_refuse_retirement(self):
+        common = Path(w.git(self.wt, "rev-parse", "--git-common-dir").stdout.strip())
+        with (common / "info" / "exclude").open("a") as stream:
+            stream.write("\n.DS_Store\n")
+        finder = self.wt / ".DS_Store"
+        finder.write_bytes(b"\x00\x00\x00\x01Bud1data")
+        if sys.platform == "darwin":
+            run("/usr/bin/xattr", "-w", "org.example.retirement-test", "preserve", str(finder))
+        else:
+            os.setxattr(finder, "user.retirement-test", b"preserve")
+        with patch.object(ret, "_require_operator"), patch.object(ret, "_check_handles"), \
+             patch.object(ret, "_interactive_confirmation") as review:
+            with self.assertRaisesRegex(w.WorkspaceError, "unexpected Finder metadata attributes"):
+                self.gc(interactive_confirm=True, confirm_job=None)
+        review.assert_not_called()
+        self.assertEqual(finder.read_bytes(), b"\x00\x00\x00\x01Bud1data")
         self.assertFalse(w.load_job(self.state, self.job["job_id"]).get("retirement_intent"))
 
     def test_interactive_review_cannot_reuse_changed_receipt_bytes(self):
