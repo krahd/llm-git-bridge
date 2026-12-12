@@ -63,16 +63,25 @@ Mac qualification record. The existing controller remains responsible for proces
 one-owner exclusivity, journals and ambiguous-cutover HOLD semantics. No
 additional LaunchAgent or second mailbox consumer is installed.
 
-Until this UI has passed operator-Mac acceptance, use the Terminal procedure
-below. **Native exact-job retirement is separately locally reviewed** (the direct verified native child retains the full preservation and positive-quiescence gates; no mailbox invocation or service stop/start), change the retirement
-TTY guard, or prove a deployment successful on its own. Source code and CI
-alone do not authorise activating the app for production.
+The operator can delegate preparation and activation clicks for one exact
+release to a desktop automation session running on the Mac. The session
+inspects each native review and clicks only after confirming the release and
+effects covered by the operator's authorization. A HOLD or a changed review
+ends that attempt. The app still performs local qualification and independently
+rechecks the active owner and migration state before cutover.
+
+Use the native Maintenance app for routine operations. The Terminal procedure
+below is reserved for explicitly approved emergency recovery. Native exact-job
+retirement requires its own local review and retains the preservation and
+positive-quiescence gates. Source and CI evidence must be followed by
+operator-Mac qualification and production acceptance.
 
 ## Upgrade or consolidation procedure
 
-Run every step in an interactive Terminal on the Mac. **Never** submit any
-of these steps through a bridge mailbox; the controller refuses to run as a
-descendant of `bridge.py daemon`.
+For an explicitly approved emergency recovery using the legacy CLI, run these
+steps in an interactive Terminal on the Mac. **Never** submit them through a
+bridge mailbox. The controller refuses to run as a descendant of
+`bridge.py daemon`.
 
 1. **Source.** Use a clean worktree at the exact `origin/main` commit that
    passed CI on macOS and Linux. Run both suites locally:
