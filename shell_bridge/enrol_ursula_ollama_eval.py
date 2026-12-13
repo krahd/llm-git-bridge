@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -92,7 +93,9 @@ def main() -> None:
     if not health_path.is_file():
         die("current v6 health file absent")
     health = json.loads(health_path.read_text("utf-8"))
-    if health.get("bridge_version") != "6" or health.get("build_code_integrity") != "matches_manifest":
+    version = health.get("bridge_version")
+    if (not isinstance(version, str) or not re.fullmatch(r"6(?:\.[0-9]+)*", version)
+            or health.get("build_code_integrity") != "matches_manifest"):
         die("v6 runtime health/build integrity unverified")
     if health.get("active_requests") or health.get("state", {}).get("started_without_finished", 0):
         die("bridge has active or unfinished requests; defer enrollment")

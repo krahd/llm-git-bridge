@@ -36,7 +36,7 @@ class BootstrapTests(unittest.TestCase):
             with patch.object(bootstrap.subprocess, "check_output", return_value="a" * 40 + "\n"):
                 bootstrap.package("a" * 40, path)
             with zipfile.ZipFile(path) as z:
-                item = z.getinfo("Stage Bridge Maintenance.command")
+                item = z.getinfo("Stage Bridge Update.command")
                 self.assertEqual(item.create_system, 3)
                 self.assertEqual((item.external_attr >> 16) & 0o777, 0o700)
                 self.assertIn(b"a" * 40, z.read(item))
@@ -58,7 +58,7 @@ class BootstrapTests(unittest.TestCase):
             root.mkdir()
             with patch.object(bootstrap.sys, "platform", "darwin"), \
                  patch.object(bootstrap.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))), \
-                 patch.object(bootstrap, "preflight", return_value=root), \
+                 patch.object(bootstrap, "preflight", return_value=(root, Path("/usr/bin/python3"))), \
                  patch("builtins.open", mock_open(read_data="STAGE\n")), \
                  patch.object(bootstrap.subprocess, "run", side_effect=[
                      SimpleNamespace(returncode=0, stdout=""),

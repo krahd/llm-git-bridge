@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -53,7 +54,7 @@ def private_file(path: Path, home: Path, limit: int = 65536) -> bytes:
     return result
 
 
-def preflight(home: Path) -> Path:
+def preflight(home: Path) -> tuple[Path, Path]:
     registration = home / "Library/LaunchAgents" / (KEEPER + ".plist")
     plist = plistlib.loads(private_file(registration, home))
     args = plist.get("ProgramArguments")
@@ -73,13 +74,24 @@ def preflight(home: Path) -> Path:
     root = Path(cfg["allowed_root"])
     require(root.is_absolute() and root.is_dir() and root.resolve() == root,
             "allowed root is invalid")
-    for path in (Path(sys.executable).resolve(),
+    runtime = Path(args[0]).resolve(strict=True)
+    release = home / ".local/share/local-executor-bridge-releases" / cfg_path.parent.name
+    require(args[1:4] == [str(release / "bridge.py"), "daemon", "--config"] and
+            SHA.fullmatch(release.name), "expected a versioned production release")
+    manifest = json.loads(private_file(release / "install-manifest.json", home))
+    require(manifest["source_commit"] == release.name and
+            manifest["maintenance_python_path"] == str(runtime) and
+            runtime.is_file() and not runtime.is_relative_to(home) and
+            runtime.stat().st_size <= 128 * 1024 * 1024 and
+            hashlib.sha256(runtime.read_bytes()).hexdigest() == manifest["maintenance_python_sha256"],
+            "exact keeper interpreter could not be verified")
+    for path in (runtime,
                  home / "Library/Application Support/llm-git-bridge",
                  home / ".local/share/local-executor-bridge-releases",
                  home / ".config/local-executor-bridge-releases",
                  home / ".local/state/chatgpt-shell-bridge"):
         require(separate(root, path), "operator resources overlap agent-writable root")
-    return root
+    return root, runtime
 
 
 def execute(expected: str) -> None:
@@ -87,11 +99,11 @@ def execute(expected: str) -> None:
             "requires local macOS and Python 3.11+")
     require(SHA.fullmatch(expected) is not None, "invalid reviewed source identity")
     home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-    root = preflight(home)
+    root, runtime = preflight(home)
     # No approval is accepted from argv, stdin, mailbox, or environment.
     with open("/dev/tty", "w", encoding="utf-8", buffering=1) as output:
         output.write("\nSource: " + URL + "\nExact CI-qualified main: " + expected +
-                     "\nEffect: stage inert release and open independent operator app."
+                     "\nEffect: stage the inert release and open its bridge update review."
                      "\nNo daemon stop/start, migration, or deletion. Type STAGE: ")
         output.flush()
     with open("/dev/tty", "r", encoding="utf-8") as tty:
@@ -124,23 +136,26 @@ def execute(expected: str) -> None:
                     "sys.path.insert(0,str(Path(sys.argv[1]).parent)); "
                     "sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')")
         # The reviewed source's stage command rechecks live keeper and ancestry.
-        cp = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", launcher,
+        release = home / ".local/share/local-executor-bridge-releases" / expected
+        config = home / ".config/local-executor-bridge-releases" / expected
+        command = "open-staged" if os.path.lexists(release) or os.path.lexists(config) else "stage"
+        cp = subprocess.run([str(runtime), "-I", "-S", "-B", "-c", launcher,
                              str(source / "shell_bridge/operator_stage.py"),
-                             "stage", "--expected", expected],
+                             command, "--expected", expected],
                             env={"HOME": str(home), "PATH": PATH}, cwd=source,
                             stdout=subprocess.PIPE, text=True, timeout=1200)
         require(cp.returncode == 0 and len(cp.stdout) < 65536,
                 "staging incomplete; inspect partial release, do not retry blindly")
         value = json.loads(cp.stdout)
         plan = home / "Library/Application Support/llm-git-bridge/operator-plans" / (expected + ".json")
-        app = home / ".local/share/local-executor-bridge-releases" / expected / "Local Executor Maintenance.app"
+        app = release / "Local Executor Approval.app"
         require(value.get("status") == "staged_verified" and value.get("commit") == expected
                 and value.get("live_daemon_unchanged") is True and value.get("native_identity_verified") is True
                 and value.get("plan_path") == str(plan)
                 and app.is_dir() and app.resolve() == app and separate(app, root),
                 "staged receipt identity mismatch")
         print("Inert release staged. No service migrated.")
-        subprocess.run(["/usr/bin/open", "-n", str(app)], check=True, timeout=30,
+        subprocess.run(["/usr/bin/open", "-n", "-a", str(app), "--args", "--bootstrap-update"], check=True, timeout=30,
                        env={"HOME": str(home), "PATH": PATH})
 
 
@@ -185,12 +200,12 @@ def package(commit: str, dest: Path) -> None:
     require(head == commit, "artifact checkout does not match CI source")
     command = render_command(commit, Path(__file__).read_text("utf-8"))
     with zipfile.ZipFile(dest, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-        item = zipfile.ZipInfo("Stage Bridge Maintenance.command")
+        item = zipfile.ZipInfo("Stage Bridge Update.command")
         item.create_system = 3
         item.external_attr = (stat.S_IFREG | 0o700) << 16
         archive.writestr(item, command)
         archive.writestr("README.txt", "Exact source: " + commit + "\n"
-                         "Expand this inner ZIP and double-click Stage Bridge Maintenance.command.\n"
+                         "Expand this inner ZIP and double-click Stage Bridge Update.command.\n"
                          "Review the fixed effect and type STAGE locally. The daemon is unchanged.\n"
                          "If macOS refuses to open the file, stop; do not disable Gatekeeper.\n"
                          "No credentials are requested. The app verifies its staged release.\n")

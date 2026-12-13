@@ -200,10 +200,20 @@ exit 98
                         "unexpected native refusal")
             else:
                 raise RuntimeError("native startup accepted tampered artifact: "+artifact.name)
+            if artifact in (candidate_config, release / "operator_quiescence.py"):
+                try:
+                    stage.verify_bridge_menu(HOME, release, HEAD)
+                except stage.v6.Hold as exc:
+                    require("bridge menu verification failed" in str(exc), "unexpected bridge menu refusal")
+                else:
+                    raise RuntimeError("bridge menu accepted tampered artifact: " + artifact.name)
         finally:
             artifact.write_bytes(data)
         stage.verify_native_stage(HOME,release,HEAD)
     new_cfg = json.loads(candidate_config.read_bytes())
+    require(new_cfg["bridge_menu_schema"] == 1 and
+            new_cfg["operator_confirmation_mode"] == "reject",
+            "bridge menu did not retire command approval")
     operation = new_cfg["trusted_operations"]["conversation-workflows"]
     require(operation["executable"]==str(candidate_helper)
             and operation["executable_sha256"]==hashlib.sha256(candidate_helper.read_bytes()).hexdigest()
@@ -256,7 +266,8 @@ exit 98
     old_inventory["."] = (stat.S_IFDIR|0o700, uid, gid, payload)
     require(inventory(vault)==old_inventory,"permission repair changed historical evidence")
     installed.v6.require_reconciled_runs(HOME)
-    # Exercise actual native startup through the stable Applications entry.
+    # Exercise both startup verifiers. The historical app is inert during
+    # the integrated flow and remains available for legacy recovery evidence.
     app_review = installed.applications_entry_preview(HOME,root,plan)
     app_result = installed.install_applications_entry(HOME,root,plan,app_review["fingerprint"])
     stable = Path(app_result["path"])
@@ -267,6 +278,17 @@ exit 98
                              env=installed.git_env(HOME))
     require(startup.returncode==0 and startup.stdout.strip()=="NATIVE_STAGED_VERIFIED "+HEAD,
             "stable path native startup refused: "+startup.stderr[-2000:])
+    menu_review = installed.applications_entry_preview(HOME, root, plan, bridge_menu=True)
+    menu_result = installed.install_applications_entry(
+        HOME, root, plan, menu_review["fingerprint"], bridge_menu=True)
+    stable_menu = Path(menu_result["path"])
+    require(stable_menu.is_symlink() and stable_menu.resolve() == release / installed.BRIDGE_MENU_BUNDLE,
+            "stable bridge menu did not resolve to the exact release")
+    startup = subprocess.run([str(stable_menu/"Contents/MacOS/local-executor-approval"), "--verify-bridge-menu"],
+                             capture_output=True,text=True,timeout=45,cwd=release,
+                             env=installed.git_env(HOME))
+    require(startup.returncode == 0 and startup.stdout.strip() == "BRIDGE_MENU_VERIFIED " + HEAD,
+            "bridge menu startup refused: " + startup.stderr[-2000:])
     require(installed.existing_staged_receipt(HOME,cfg,HEAD)["already_staged"] is True,
             "verified stage could not be reopened")
     # Exercise actual failed-suite reporting and refusal before allowing any receipt.

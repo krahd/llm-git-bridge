@@ -181,7 +181,7 @@ class BridgeV6SecurityTests(unittest.TestCase):
                     self.assertFalse(available["unbounded_system_shell"])
 
     def test_version_and_product(self):
-        self.assertEqual(bridge.VERSION, "6")
+        self.assertEqual(bridge.VERSION, (ROOT / "VERSION").read_text().strip())
         self.assertEqual(bridge.PRODUCT_NAME, "Local Executor Bridge")
 
     def test_repository_shell_has_no_network_and_restricts_home_reads(self):

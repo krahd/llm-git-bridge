@@ -670,7 +670,7 @@ def verify_canary_receipt(hold, request, raw_request, raw_result):
          "canary stdout identity mismatch")
     health = v6._decode_recovery(stdout)
     owner = health.get("owner_census")
-    need(health.get("bridge_version") == "6" and
+    need(health.get("bridge_version") == ctl.release["manifest"].get("bridge_version", "6") and
          health.get("build_source_commit") == ctl.plan["release_commit"] and
          health.get("build_code_integrity") == "matches_manifest" and
          isinstance(owner, dict) and owner.get("status") == "observed" and
@@ -961,10 +961,13 @@ def upgrade_reconciliation_preview(hold):
     return result, ctl, run
 
 
-def reconcile_upgrade(home, expected, host, fingerprint=None):
+def reconcile_upgrade(home, expected, host, fingerprint=None, *, bridge_menu=False):
     with v6.operator_mutation_guard(home):
         hold = load_upgrade_hold(home, expected, host)
-        native_parent(hold.target)
+        if bridge_menu:
+            native_parent(hold.target, bridge_menu=True)
+        else:
+            native_parent(hold.target)
         review, ctl, run = upgrade_reconciliation_preview(hold)
         if fingerprint is None:
             return review
@@ -1053,7 +1056,7 @@ def installed_controller(home, commit, plan_path, plan_digest, host):
     return Controller(home, plan, cfg, release, host)
 
 
-def native_parent(controller):
+def native_parent(controller, *, bridge_menu=False):
     need(sys.platform == "darwin", "maintenance controller requires macOS")
     lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     getpath = lib.proc_pidpath
@@ -1062,14 +1065,18 @@ def native_parent(controller):
     buf = ctypes.create_string_buffer(4096)
     parent = os.getppid()
     n = getpath(parent, buf, len(buf))
-    expected = Path(controller.plan["release_dir"]) / (
-        "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance")
+    bundle, executable, digest_key = (
+        ("Local Executor Approval.app", "local-executor-approval", "approval_app_executable_sha256")
+        if bridge_menu else
+        ("Local Executor Maintenance.app", "local-executor-maintenance", "maintenance_app_executable_sha256")
+    )
+    expected = Path(controller.plan["release_dir"]) / bundle / "Contents/MacOS" / executable
     need(0 < n < len(buf) and os.getppid() == parent and
          Path(os.fsdecode(buf.value)) == expected and expected.resolve(strict=True) == expected,
-         "direct parent is not the exact native maintenance app")
+         "direct parent is not the exact release's native operator interface")
     stage._operator_owned_directory(controller.home, expected.parent, controller.root)
     need(v6.sha256(private_read(expected, 64 << 20)) ==
-         controller.release["manifest"].get("maintenance_app_executable_sha256"),
+         controller.release["manifest"].get(digest_key),
          "native parent executable differs from manifest")
 
 

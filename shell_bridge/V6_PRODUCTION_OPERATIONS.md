@@ -49,7 +49,35 @@ Why this is enforced in code, not just policy (issue #39):
 The daemon trusts only the `workspace.py` beside its own resolved
 `bridge.py`, so both client paths resolve to the running coordinator.
 
-## Independent native operator frontend (not a mailbox capability)
+## Routine updates in Bridge 6.1 and later
+
+Open **Check for Updates** in the Local Executor Bridge menu. The bridge
+verifies exact canonical main and required CI, stages it inertly, qualifies
+the exact release on this Mac, and presents one restart review. After
+approval, the local controller drains existing work, switches the single
+LaunchAgent, verifies the new owner, and checks the result of one read-only
+mailbox canary. A typed update proposal can point the menu at an exact
+version. It carries no staging or restart authority.
+
+**Use Automatic Updates** saves an opt-in policy for this mailbox on this
+Mac. It allows the same sequence without per-update approval while the
+bridge menu is running. A change to operator settings requires an exact
+manual review. A failed automatic attempt is recorded against the target
+commit and is eligible for manual inspection and retry only. **Switch to
+Review Every Update** revokes standing authority for future restarts.
+
+Bridge 6.1 rejects ordinary requests that require command approval.
+Repository and workspace scopes and explicitly preapproved fixed operations
+continue through their existing policy checks. Previous request journals,
+approval records, release bundles, and migration logs are preserved.
+
+For the first transition from a drain-capable 6.0 installation, use the
+exact-main bootstrap artifact to stage the candidate and open its bridge
+update review. The integrated menu is available for subsequent releases.
+The approved cutover pins **Local Executor Bridge** in user Applications
+to the verified bundle. An unresolved cutover retains its recorded hold.
+
+## Historical native operator frontend and emergency recovery
 
 Newer qualified releases include a separate `Local Executor Maintenance.app`
 bundled **inertly** under the release directory. Its actions are initiated by
@@ -70,8 +98,9 @@ effects covered by the operator's authorization. A HOLD or a changed review
 ends that attempt. The app still performs local qualification and independently
 rechecks the active owner and migration state before cutover.
 
-Use the native Maintenance app for routine operations. The Terminal procedure
-below is reserved for explicitly approved emergency recovery. Native exact-job
+These separate app procedures describe older releases and exceptional
+recovery workflows. The Terminal procedure below is reserved for explicitly
+approved emergency recovery. Native exact-job
 retirement requires its own local review and retains the preservation and
 positive-quiescence gates. Source and CI evidence must be followed by
 operator-Mac qualification and production acceptance.

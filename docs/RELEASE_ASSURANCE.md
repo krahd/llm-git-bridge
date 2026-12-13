@@ -79,7 +79,24 @@ Test initial stable user Applications entry, stale-review refusal, exact managed
 
 ## Persistent menu-bar acceptance
 
-Migration deliberately stops obsolete approval UI processes. The exact managed dialog-mode daemon must request launch of its own manifest-verified native app after positive mailbox lock ownership, even if no approval is pending. Source-tree and non-dialog runs must not open a UI. LaunchServices acknowledgement is not proof of a visible icon; physical acceptance includes menu-bar presence and one actual native approval exercise. Preserve the separate approval gates and do not create another daemon or launch agent.
+The Bridge 6.1 menu replaces the ordinary command approval queue for new
+installations. The local policy defaults to review of each exact release and
+can explicitly opt in to automatic updates. Verify default refusal of
+approval-required commands, preserved local records, automatic-policy
+revocation, failed-attempt refusal, changed configuration refusal, and stale
+restart-review refusal. Rehearse the packaged bootstrap and installed
+menu executable on both Python versions. Physical acceptance includes one
+exact menu review, survival of the fixed controller after its initiating
+menu is stopped, exact owner and canary receipts, the verified Applications
+entry, and the replacement menu's version display. Exercise automatic
+activation under explicitly selected local policy and verify its one-attempt
+receipt separately from manual activation.
+
+Migration deliberately stops obsolete menu-bar processes. The exact managed
+daemon requests launch of its own manifest-verified menu after positive
+mailbox lock ownership. Source-tree runs and non-Mac hosts skip the UI.
+LaunchServices acknowledgement is advisory. Physical acceptance includes
+menu-bar presence after cutover and after relaunch.
 
 ### Approval application activation policy
 
