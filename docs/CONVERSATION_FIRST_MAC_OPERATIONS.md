@@ -58,14 +58,28 @@ bytes):
 This is a schematic example, not a mailbox request. Do not reuse the
 placeholder path or ID.
 
-## Out-of-band operator app
+## Bridge updates
+
+Bridge 6.1 locates, stages, qualifies and installs updates from its own
+menu. **Check for Updates** presents one exact restart review. **Use
+Automatic Updates** authorizes the same checks and restart under a standing
+local policy. The request mailbox accepts advisory proposals only. See the
+[production runbook](../shell_bridge/V6_PRODUCTION_OPERATIONS.md) for the
+initial transition and interrupted-update recovery.
+
+The request approval queue is disabled for Bridge 6.1. The bridge continues
+to run activities already permitted by the configured repository and workspace
+scopes or by explicit local preapproval. Requests that need additional
+authority receive a rejection.
+
+## Historical standalone operator app
 
 The operator-owned v6 installer bundles **Local Executor Maintenance.app** in
 the inert release directory. It is not a daemon, never owns the mailbox, does
 not automatically start at login, and cannot be triggered as a remote
 `trusted_operation`.
 
-Routine upgrades begin with **Update Bridge** in the verified Maintenance app, or the existing native proposal review. After stage/reopen approval, the app hands the exact private plan to the verified candidate through a LaunchServices open-document event. The candidate checks bundle and plan identity, duplicate and busy/modal state, and opens the normal preparation review; the event cannot grant consent. The separate **Stage canonical GitHub release** and **Prepare and migrate release** buttons remain for older installations and recovery. An open acknowledgement is not proof of event delivery. Actual delivery to new and running apps needs physical acceptance. A newly launched verified staged candidate from an older stage-only app can also begin the read-only preparation preview automatically when local health indicates another installed release. This is an advisory hint only: the controller must independently verify the exact canonical target, CI, plan and live keeper, and confirm the candidate is not already installed before presenting its preparation review.
+Before Bridge 6.1, an upgrade began with **Update Bridge** in the verified Maintenance app. The app handed the exact private plan to the verified candidate through a LaunchServices open-document event. The candidate checked bundle and plan identity and obtained separate preparation and cutover reviews. The archived standalone app remains available for historical recovery workflows.
 
 The preparation sequence is unchanged. One exact preparation review covers the direct Mac qualification (or reuse of a matching receipt), the narrow recovery directory permission repair if needed, and the single managed Applications link update. The helper verifies the canonical revision, review fingerprint, live configuration, runtime identity, and recovery history before and after qualification. It does not mutate services or journals. The app then obtains a fresh exact census and offers one separate cutover review; migration itself verifies the installed single owner before returning. If the exact release is already installed, it verifies the owner instead of replaying migration. Failed or stale preparation requires reconciliation, not an automatic cutover. The individual inspection and recovery buttons remain available for exceptional cases.
 
@@ -130,9 +144,10 @@ No repo commit or PR completion should be described as installed on the Mac.
 
 Fixed test actions use a private receipt pipe and a supervisor that retains the test group's identity until residual same-group processes have been checked. Timeout or surviving same-group work fails the action and invokes bounded TERM/KILL cleanup. Observed live descendants that leave that group cause an operator hold, not permission to signal unrelated sessions. Process-table sampling cannot establish containment of arbitrary detached or reparented processes; no report asserts that guarantee. Conversation tests still execute only the fixed public canonical snapshot under inherited Seatbelt file/network restrictions. Full direct operator Mac qualification is a separate approved operation, and its test lanes require process-group evidence. Host process-census regressions are not represented as passing in the nested smoke lane.
 
-## Upgrade from an existing Mac checkout
+## Emergency upgrade from an existing Mac checkout
 
-From the repository root, run `git pull --ff-only` and then `./upgrade.sh`.
+The legacy checkout entrypoint is reserved for explicitly approved emergency
+recovery.
 The script checks canonical main, successful exact-commit push CI, local prerequisites,
 and the canonical bootstrap blob before asking for STAGE. All three required
 release jobs must have passed in the same successful push attempt; network

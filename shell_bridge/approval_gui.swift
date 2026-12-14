@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Darwin
 
@@ -24,7 +25,7 @@ struct ApprovalBuildReport {
               let commit = obj["build_source_commit"] as? String,
               commit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
               let version = obj["bridge_version"] as? String,
-              version.range(of: "^[0-9]+$", options: .regularExpression) != nil,
+              version.range(of: #"^[0-9]+(?:\.[0-9]+)*$"#, options: .regularExpression) != nil,
               let pid = obj["publisher_pid"] as? Int, pid > 0,
               let stamp = obj["updated_at"] as? String,
               let date = ISO8601DateFormatter().date(from: stamp)
@@ -67,6 +68,17 @@ struct ApprovalRequest: Codable {
     let created_at: Double?
 }
 
+private final class UpdateConsentButton: NSButton {
+    private(set) var trackingClick = false
+    override var acceptsFirstResponder: Bool { false }
+    override func mouseDown(with event: NSEvent) {
+        guard event.type == .leftMouseDown else { return }
+        trackingClick = true
+        defer { trackingClick = false }
+        super.mouseDown(with: event)
+    }
+}
+
 final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let approvalRoot: URL
     private let helperPath: String
@@ -75,6 +87,13 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let bridgeVersion: String
     private let bridgeSourceCommit: String
     private let bridgeSourceUpdatedAt: String
+    private let integratedMenu: Bool
+    private let bootstrapUpdate: Bool
+    private var updateBusy = false
+    private var updatePanel: NSPanel?
+    private var updateNotice: NSAlert?
+    private var approvedUpdate: (commit: String, fingerprint: String)?
+    private var updateMode: String?
     private var statusItem: NSStatusItem!
     private var lastDecisionError: String?
     // A summary cannot authorize. Exact payload must be inspected in this app session.
@@ -97,12 +116,18 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         bridgeVersion = info["BridgeVersion"] as? String ?? "Unknown"
         bridgeSourceCommit = info["BridgeSourceCommit"] as? String ?? "Unknown"
         bridgeSourceUpdatedAt = info["BridgeSourceUpdatedAt"] as? String ?? ""
+        integratedMenu = info["BridgeMenuSchema"] as? Int == 1
+        bootstrapUpdate = CommandLine.arguments.dropFirst().elementsEqual(["--bootstrap-update"])
         approvalRoot = URL(fileURLWithPath: root, isDirectory: true)
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        if integratedMenu && bootstrapUpdate {
+            DispatchQueue.main.async { self.prepareUpdate(expected: self.bridgeSourceCommit) }
+            return
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let iconURL = Bundle.main.url(forResource: "bridge-menubar", withExtension: "png"),
            let icon = NSImage(contentsOf: iconURL) {
@@ -114,10 +139,17 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         } else {
             statusItem.button?.title = "Bridge"
         }
-        statusItem.button?.toolTip = "Bridge approvals: " + instanceLabel
+        statusItem.button?.toolTip = "Local Executor Bridge v" + bridgeVersion
         menu.delegate = self
         statusItem.menu = menu
         refresh()
+        if integratedMenu {
+            timer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in
+                self?.checkAutomaticUpdates()
+            }
+            DispatchQueue.main.async { self.refreshUpdatePolicy() }
+            return
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.refresh()
         }
@@ -159,6 +191,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func pendingRequests() -> [ApprovalRequest] {
+        guard !integratedMenu else { return [] }
         let pending = approvalRoot.appendingPathComponent("pending", isDirectory: true)
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(at: pending, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) else { return [] }
@@ -322,6 +355,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func decideRequest(_ req: ApprovalRequest, _ decision: String) {
+        guard !integratedMenu else { return }
         guard pendingRequests().contains(where: {
             $0.request_id == req.request_id && $0.payload_sha256 == req.payload_sha256
         }) else {
@@ -409,7 +443,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func aboutDetails() -> String {
         """
-        Approval app: v\(bridgeVersion) · \(String(bridgeSourceCommit.prefix(12)))
+        Local Executor Bridge: v\(bridgeVersion) · \(String(bridgeSourceCommit.prefix(12)))
         Last updated (app source): \(aboutUpdateDate())
         App commit: \(bridgeSourceCommit)
 
@@ -420,7 +454,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         Email: tomas@laurenzo.net
 
         Approvals require explicit command inspection before Allow once.
-        No identity authentication. Use maintenance Verify installed owner for authoritative verification.
+        The heartbeat is advisory. The bridge update controller verifies the installed owner before any restart.
         """
     }
 
@@ -510,6 +544,10 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func openProposedUpdate(_ sender: NSMenuItem) {
         guard let target = sender.representedObject as? String,
               proposedUpdate() == target else { refresh(); return }
+        if integratedMenu {
+            prepareUpdate(expected: target)
+            return
+        }
         // A deliberate local click opens the fixed sibling app. The proposal
         // cannot supply an app path or invoke a maintenance operation.
         let bundle = Bundle.main.bundleURL.deletingLastPathComponent()
@@ -523,7 +561,334 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    fileprivate func verifiedUpdateInvocation(_ arguments: [String]) -> (URL, URL, [String])? {
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath()
+        let base = home.appendingPathComponent(".local/share/local-executor-bridge-releases/" + bridgeSourceCommit)
+        let bundle = base.appendingPathComponent("Local Executor Approval.app")
+        guard bridgeSourceCommit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
+              Bundle.main.bundleURL.resolvingSymlinksInPath().path == bundle.path,
+              base.resolvingSymlinksInPath().path == base.path else { return nil }
+        var node = base
+        while node.path != home.path {
+            var info = stat()
+            guard lstat(node.path, &info) == 0,
+                  info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+                  info.st_uid == getuid(), info.st_mode & 0o022 == 0 else { return nil }
+            node.deleteLastPathComponent()
+        }
+        func read(_ file: URL, limit: Int, privateFile: Bool = false, system: Bool = false) -> Data? {
+            guard file.resolvingSymlinksInPath().path == file.path else { return nil }
+            let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+            guard fd >= 0 else { return nil }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+                  info.st_size > 0, info.st_size < limit, info.st_mode & 0o002 == 0,
+                  system ? info.st_uid == 0 || info.st_uid == getuid()
+                         : info.st_uid == getuid() && info.st_nlink == 1 &&
+                           info.st_mode & (privateFile ? 0o077 : 0o022) == 0,
+                  let bytes = try? handle.read(upToCount: limit), bytes.count == info.st_size else { return nil }
+            return bytes
+        }
+        func sha(_ bytes: Data) -> String {
+            SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        }
+        let installManifest = base.appendingPathComponent("install-manifest.json")
+        let configFile = home.appendingPathComponent(".config/local-executor-bridge-releases/" +
+                                                     bridgeSourceCommit + "/config.json")
+        guard let bytes = read(installManifest, limit: 65536, privateFile: true),
+              let manifest = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+              manifest["source_commit"] as? String == bridgeSourceCommit,
+              let config = read(configFile, limit: 65536, privateFile: true),
+              sha(config) == manifest["config_sha256"] as? String,
+              let settings = try? JSONSerialization.jsonObject(with: config) as? [String: Any],
+              settings["bridge_menu_schema"] as? Int == 1,
+              settings["operator_confirmation_mode"] as? String == "reject",
+              settings["operator_approval_app"] as? String == bundle.path,
+              let root = settings["allowed_root"] as? String, root.hasPrefix("/"), root != "/",
+              !base.path.hasPrefix(root + "/"), !root.hasPrefix(base.path + "/"), root != base.path,
+              let info = read(bundle.appendingPathComponent("Contents/Info.plist"), limit: 65536),
+              sha(info) == manifest["approval_app_info_sha256"] as? String,
+              let executable = read(bundle.appendingPathComponent("Contents/MacOS/local-executor-approval"),
+                                    limit: 64 * 1024 * 1024),
+              sha(executable) == manifest["approval_app_executable_sha256"] as? String,
+              let python = manifest["maintenance_python_path"] as? String, python.hasPrefix("/"),
+              !python.hasPrefix(root + "/"), python != root,
+              URL(fileURLWithPath: pythonPath).resolvingSymlinksInPath().path == python,
+              let runtime = read(URL(fileURLWithPath: python), limit: 128 * 1024 * 1024, system: true),
+              sha(runtime) == manifest["maintenance_python_sha256"] as? String else { return nil }
+        for name in ["operator_stage", "operator_quiescence", "v6_consolidate", "bridge"] {
+            guard let asset = read(base.appendingPathComponent(name + ".py"), limit: 1 << 20),
+                  sha(asset) == manifest[name + "_sha256"] as? String else { return nil }
+        }
+        let launcher = "import runpy,sys; from pathlib import Path; sys.path.insert(0,str(Path(sys.argv[1]).parent)); sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')"
+        let script = base.appendingPathComponent("operator_stage.py").path
+        return (URL(fileURLWithPath: python), base, ["-I", "-S", "-B", "-c", launcher, script] + arguments)
+    }
+
+    private func runBridgeUpdate(_ arguments: [String], completion: @escaping (Bool, String) -> Void) {
+        guard !updateBusy, let (python, base, invocation) = verifiedUpdateInvocation(arguments) else {
+            completion(false, "The exact bridge update controller or interpreter could not be verified.")
+            return
+        }
+        updateBusy = true
+        if !bootstrapUpdate { refresh() }
+        let home = NSHomeDirectory()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let task = Process()
+            let pipe = Pipe()
+            task.executableURL = python
+            task.currentDirectoryURL = base
+            task.arguments = invocation
+            task.standardInput = FileHandle.nullDevice
+            task.standardOutput = pipe
+            task.standardError = pipe
+            task.environment = ["HOME": home, "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"]
+            var succeeded = false
+            var output = ""
+            do {
+                try task.run()
+                pipe.fileHandleForWriting.closeFile()
+                var data = Data()
+                var oversized = false
+                while true {
+                    let part = pipe.fileHandleForReading.availableData
+                    if part.isEmpty { break }
+                    if data.count + part.count <= 262144 { data.append(part) }
+                    else { oversized = true }
+                }
+                task.waitUntilExit()
+                succeeded = !oversized && task.terminationStatus == 0
+                output = oversized ? "Bridge controller returned oversized output." :
+                    String(decoding: data, as: UTF8.self)
+            } catch {
+                output = error.localizedDescription
+            }
+            let response = (succeeded, output)
+            DispatchQueue.main.async {
+                self.updateBusy = false
+                if !self.bootstrapUpdate { self.refresh() }
+                completion(response.0, response.1)
+            }
+        }
+    }
+
+    private func updateMessage(_ heading: String, _ body: String) {
+        updateNotice?.window.orderOut(nil)
+        let alert = NSAlert()
+        alert.messageText = heading
+        alert.informativeText = String(body.suffix(4000))
+        let dismiss = alert.addButton(withTitle: "OK")
+        dismiss.target = self
+        dismiss.action = #selector(dismissUpdateMessage)
+        alert.layout()
+        updateNotice = alert
+        NSApp.activate(ignoringOtherApps: true)
+        positionWindow(alert.window, at: menuOpeningPoint ?? NSEvent.mouseLocation)
+        alert.window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func dismissUpdateMessage() {
+        updateNotice?.window.orderOut(nil)
+        updateNotice = nil
+        if bootstrapUpdate { NSApp.terminate(nil) }
+    }
+
+    private func prepareUpdate(expected: String?) {
+        guard !updateBusy, updatePanel == nil else { return }
+        var args = ["bridge-update-preview"]
+        if let expected { args += ["--expected", expected] }
+        if bootstrapUpdate { args.append("--bootstrap") }
+        runBridgeUpdate(args) { success, output in
+            guard success, let value = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] else {
+                self.updateMessage("Bridge update paused", output)
+                return
+            }
+            if value["kind"] as? String == "bridge_update_current" {
+                self.updateMessage("Bridge is up to date", "The installed release matches canonical main.")
+                return
+            }
+            guard value["kind"] as? String == "maintenance_activation",
+                  let commit = value["commit"] as? String,
+                  commit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
+                  let fingerprint = value["fingerprint"] as? String,
+                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+                  let readable = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) else {
+                self.updateMessage("Bridge update paused", "The activation review could not be verified.")
+                return
+            }
+            self.approvedUpdate = (commit, fingerprint)
+            self.presentUpdateReview("Restart into the verified bridge release",
+                                     detail: String(decoding: readable, as: UTF8.self),
+                                     button: "Install and Restart", action: #selector(self.confirmUpdate(_:)))
+        }
+    }
+
+    private func presentUpdateReview(_ title: String, detail: String, button: String, action: Selector) {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 760, height: 485),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        panel.title = title
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 65, width: 728, height: 400))
+        scroll.hasVerticalScroller = true
+        let text = NSTextView(frame: scroll.bounds)
+        text.isEditable = false
+        text.isVerticallyResizable = true
+        text.autoresizingMask = [.width]
+        text.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        text.string = detail
+        scroll.documentView = text
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelUpdateReview))
+        cancel.frame = NSRect(x: 486, y: 16, width: 80, height: 36)
+        cancel.keyEquivalent = "\u{1b}"
+        let accept = UpdateConsentButton(frame: NSRect(x: 574, y: 16, width: 169, height: 36))
+        accept.title = button
+        accept.bezelStyle = .rounded
+        accept.target = self
+        accept.action = action
+        panel.contentView?.addSubview(scroll)
+        panel.contentView?.addSubview(cancel)
+        panel.contentView?.addSubview(accept)
+        updatePanel = panel
+        NSApp.activate(ignoringOtherApps: true)
+        positionWindow(panel, at: menuOpeningPoint ?? NSEvent.mouseLocation)
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(text)
+    }
+
+    @objc private func cancelUpdateReview() {
+        closeUpdateReview()
+        if bootstrapUpdate { NSApp.terminate(nil) }
+    }
+
+    private func closeUpdateReview() {
+        updatePanel?.orderOut(nil)
+        updatePanel = nil
+        approvedUpdate = nil
+    }
+
+    @objc private func confirmUpdate(_ button: UpdateConsentButton) {
+        guard button.trackingClick, let (commit, fingerprint) = approvedUpdate else { return }
+        closeUpdateReview()
+        var args = ["bridge-update-apply", "--expected", commit, "--fingerprint", fingerprint]
+        if bootstrapUpdate { args.append("--bootstrap") }
+        runBridgeUpdate(args) { success, output in
+            self.updateMessage(success ? "Bridge updated" : "Bridge update paused", output)
+        }
+    }
+
+    @objc private func checkForUpdates() { prepareUpdate(expected: nil) }
+
+    @objc private func reviewInterruptedUpdate() {
+        guard !updateBusy, updatePanel == nil else { return }
+        runBridgeUpdate(["bridge-update-reconcile", "--expected", bridgeSourceCommit]) { success, output in
+            guard success,
+                  let value = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
+                  value["kind"] as? String == "upgrade_reconciliation",
+                  let fingerprint = value["fingerprint"] as? String,
+                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+                  let readable = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
+            else {
+                self.updateMessage("No recovery step available", output)
+                return
+            }
+            self.approvedUpdate = (self.bridgeSourceCommit, fingerprint)
+            self.presentUpdateReview("Recover the interrupted bridge update",
+                                     detail: String(decoding: readable, as: UTF8.self),
+                                     button: "Apply Recovery Step", action: #selector(self.confirmRecovery(_:)))
+        }
+    }
+
+    @objc private func confirmRecovery(_ button: UpdateConsentButton) {
+        guard button.trackingClick, let (commit, fingerprint) = approvedUpdate else { return }
+        closeUpdateReview()
+        runBridgeUpdate(["bridge-update-reconcile", "--expected", commit, "--fingerprint", fingerprint]) { success, output in
+            self.updateMessage(success ? "Recovery step verified" : "Recovery paused", output)
+        }
+    }
+
+    private func refreshUpdatePolicy() {
+        runBridgeUpdate(["bridge-update-policy"]) { success, output in
+            if success, let value = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] {
+                self.updateMode = value["mode"] as? String
+                self.refresh()
+                self.checkAutomaticUpdates()
+            }
+        }
+    }
+
+    private func checkAutomaticUpdates() {
+        guard updateMode == "automatic", updatePanel == nil, !updateBusy else { return }
+        runBridgeUpdate(["bridge-update-auto"]) { success, output in
+            self.lastDecisionError = success ? nil : self.short(output, 180)
+            self.refresh()
+        }
+    }
+
+    @objc private func useAutomaticUpdates() {
+        guard !updateBusy, updatePanel == nil else { return }
+        presentUpdateReview("Use automatic bridge updates",
+                            detail: "The bridge will download and qualify exact canonical releases on this Mac. When all checks pass, it will drain work and restart without asking for each release. You can return to review mode from the bridge menu.",
+                            button: "Enable Automatic", action: #selector(confirmAutomatic(_:)))
+    }
+
+    @objc private func confirmAutomatic(_ button: UpdateConsentButton) {
+        guard button.trackingClick else { return }
+        closeUpdateReview()
+        setUpdateMode("automatic")
+    }
+
+    @objc private func reviewEveryUpdate() { setUpdateMode("review") }
+
+    private func setUpdateMode(_ mode: String) {
+        guard !updateBusy, updatePanel == nil else { return }
+        runBridgeUpdate(["bridge-update-policy", "--update-mode", mode]) { success, output in
+            if success {
+                self.updateMode = mode
+                self.refresh()
+            } else {
+                self.updateMessage("Update policy could not be saved", output)
+            }
+        }
+    }
+
+    private func refreshBridgeMenu() {
+        menu.autoenablesItems = false
+        menu.removeAllItems()
+        menu.addItem(disabledItem("Local Executor Bridge v" + bridgeVersion + " · " + String(bridgeSourceCommit.prefix(12))))
+        if let lastDecisionError { menu.addItem(disabledItem(lastDecisionError)) }
+        if updateBusy { menu.addItem(disabledItem("Checking or installing a bridge update…")) }
+        func add(_ title: String, _ action: Selector, enabled: Bool = true) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.isEnabled = enabled
+            menu.addItem(item)
+        }
+        add("Check for Updates…", #selector(checkForUpdates), enabled: !updateBusy)
+        add("Recover Interrupted Update…", #selector(reviewInterruptedUpdate), enabled: !updateBusy)
+        if updateMode == "automatic" {
+            add("Switch to Review Every Update", #selector(reviewEveryUpdate), enabled: !updateBusy)
+        } else {
+            add("Use Automatic Updates…", #selector(useAutomaticUpdates), enabled: !updateBusy)
+        }
+        if let target = proposedUpdate() {
+            let proposal = NSMenuItem(title: "Review Proposed Update " + String(target.prefix(12)) + "…",
+                                      action: #selector(openProposedUpdate(_:)), keyEquivalent: "")
+            proposal.target = self
+            proposal.representedObject = target
+            proposal.isEnabled = !updateBusy
+            menu.addItem(proposal)
+        }
+        menu.addItem(.separator())
+        add("About Local Executor Bridge", #selector(showAbout(_:)))
+        add("Quit Local Executor Bridge Menu", #selector(quit(_:)), enabled: !updateBusy)
+    }
+
     private func refresh() {
+        if integratedMenu {
+            refreshBridgeMenu()
+            return
+        }
         let records = pendingRequests()
         // Retire stale windows without recording a decision or replaying a request.
         if let req = activeRequest, !records.contains(where: {
@@ -594,8 +959,16 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 }
 
-let app = NSApplication.shared
 let delegate = ApprovalController()
+if CommandLine.arguments.dropFirst().elementsEqual(["--verify-bridge-menu"]) {
+    guard delegate.verifiedUpdateInvocation([]) != nil else {
+        fputs("Bridge menu controller identity verification failed\n", stderr)
+        exit(3)
+    }
+    print("BRIDGE_MENU_VERIFIED " + (Bundle.main.infoDictionary?["BridgeSourceCommit"] as? String ?? ""))
+    exit(0)
+}
+let app = NSApplication.shared
 app.delegate = delegate
 app.run()
 

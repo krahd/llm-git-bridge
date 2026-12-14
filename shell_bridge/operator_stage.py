@@ -251,6 +251,17 @@ def verify_native_stage(home: Path, release: Path, commit: str) -> None:
 
 
 APPLICATION_NAME = "Local Executor Maintenance.app"
+BRIDGE_MENU_NAME = "Local Executor Bridge.app"
+BRIDGE_MENU_BUNDLE = "Local Executor Approval.app"
+
+
+def verify_bridge_menu(home: Path, release: Path, commit: str) -> None:
+    executable = release / BRIDGE_MENU_BUNDLE / "Contents/MacOS/local-executor-approval"
+    result = subprocess.run([str(executable), "--verify-bridge-menu"], capture_output=True,
+                            text=True, timeout=45, cwd=release, env=git_env(home))
+    need(result.returncode == 0 and result.stdout.strip() == "BRIDGE_MENU_VERIFIED " + commit
+         and len(result.stdout) + len(result.stderr) < 16384,
+         "staged bridge menu verification failed: " + result.stderr.strip()[:4000])
 
 
 def _applications_directory(home: Path, root: Path, *, create=False):
@@ -274,17 +285,20 @@ def _applications_directory(home: Path, root: Path, *, create=False):
     return path, (info.st_dev, info.st_ino)
 
 
-def applications_entry_preview(home: Path, root: Path, plan: dict) -> dict:
+def applications_entry_preview(home: Path, root: Path, plan: dict, *, bridge_menu=False) -> dict:
     """Inspect one managed link; never adopt or overwrite a foreign app."""
     commit = plan["release_commit"]
     release = Path(plan["release_dir"])
     expected = home / ".local/share/local-executor-bridge-releases" / commit
     need(HASH.fullmatch(commit) is not None and release == expected,
          "Applications target is not an exact managed release")
-    verify_native_stage(home, release, commit)
+    verify = verify_bridge_menu if bridge_menu else verify_native_stage
+    name = BRIDGE_MENU_NAME if bridge_menu else APPLICATION_NAME
+    bundle = BRIDGE_MENU_BUNDLE if bridge_menu else APPLICATION_NAME
+    verify(home, release, commit)
     app_dir, identity = _applications_directory(home, root)
-    link = app_dir / APPLICATION_NAME
-    target = release / APPLICATION_NAME
+    link = app_dir / name
+    target = release / bundle
     old = None
     if os.path.lexists(link):
         info = link.lstat()
@@ -292,22 +306,23 @@ def applications_entry_preview(home: Path, root: Path, plan: dict) -> dict:
              "Applications name is occupied by an unmanaged item; it will not be replaced")
         previous = Path(os.readlink(link))
         base = previous.parent
-        need(previous.is_absolute() and previous.name == APPLICATION_NAME and
+        need(previous.is_absolute() and previous.name == bundle and
              base.parent == expected.parent and HASH.fullmatch(base.name) is not None and
              previous.resolve(strict=True) == previous,
              "Applications link is not an exact managed release; it will not be replaced")
-        verify_native_stage(home, base, base.name)
+        verify(home, base, base.name)
         old = {"target": str(previous), "device": info.st_dev, "inode": info.st_ino}
     report = {"kind": "maintenance_applications_entry", "path": str(link),
               "target": str(target), "commit": commit,
               "directory_identity": list(identity) if identity else None,
               "previous": old, "already_current": old is not None and old["target"] == str(target),
-              "effect": "Create or update one user Applications link to the verified maintenance app. No daemon, release or journal changes."}
+              "effect": "Create or update the user Applications link to the exact verified bundle."}
     report["fingerprint"] = hashlib.sha256(json.dumps(report, sort_keys=True).encode()).hexdigest()
     return report
 
 
-def install_applications_entry(home: Path, root: Path, plan: dict, fingerprint: str) -> dict:
+def install_applications_entry(home: Path, root: Path, plan: dict, fingerprint: str, *,
+                               bridge_menu=False) -> dict:
     """Serialize managed writers; atomically replace only a reviewed managed link."""
     parent = operator_parent(home)
     need(not parent.is_relative_to(root) and not root.is_relative_to(parent),
@@ -322,7 +337,9 @@ def install_applications_entry(home: Path, root: Path, plan: dict, fingerprint: 
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise v6.Hold("another Applications entry operation is running") from exc
-        report = applications_entry_preview(home, root, plan)
+        menu_options = {"bridge_menu": True} if bridge_menu else {}
+        report = applications_entry_preview(home, root, plan, **menu_options)
+        name = BRIDGE_MENU_NAME if bridge_menu else APPLICATION_NAME
         need(report["fingerprint"] == fingerprint, "Applications entry review changed; no change made")
         app_dir, identity = _applications_directory(home, root, create=True)
         need(report["directory_identity"] is None or list(identity) == report["directory_identity"],
@@ -336,19 +353,19 @@ def install_applications_entry(home: Path, root: Path, plan: dict, fingerprint: 
             def check_previous():
                 if old is None:
                     try:
-                        os.stat(APPLICATION_NAME, dir_fd=dirfd, follow_symlinks=False)
+                        os.stat(name, dir_fd=dirfd, follow_symlinks=False)
                     except FileNotFoundError:
                         return
                     raise v6.Hold("Applications name is no longer vacant")
-                st = os.stat(APPLICATION_NAME, dir_fd=dirfd, follow_symlinks=False)
+                st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
                 need(stat.S_ISLNK(st.st_mode) and st.st_uid == os.getuid() and
                      (st.st_dev, st.st_ino) == (old["device"], old["inode"]) and
-                     os.readlink(APPLICATION_NAME, dir_fd=dirfd) == old["target"],
+                     os.readlink(name, dir_fd=dirfd) == old["target"],
                      "Applications link changed after review")
             check_previous()
             if not report["already_current"]:
                 if old is None:
-                    os.symlink(target, APPLICATION_NAME, dir_fd=dirfd)
+                    os.symlink(target, name, dir_fd=dirfd)
                 else:
                     # The operator lock serializes managed writers; same-user
                     # processes outside the controller are not a security boundary.
@@ -356,7 +373,7 @@ def install_applications_entry(home: Path, root: Path, plan: dict, fingerprint: 
                     os.symlink(target, temp, dir_fd=dirfd)
                     try:
                         check_previous()
-                        os.replace(temp, APPLICATION_NAME, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                        os.replace(temp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
                     finally:
                         try:
                             st = os.stat(temp, dir_fd=dirfd, follow_symlinks=False)
@@ -367,13 +384,41 @@ def install_applications_entry(home: Path, root: Path, plan: dict, fingerprint: 
                 os.fsync(dirfd)
         finally:
             os.close(dirfd)
-        verified = applications_entry_preview(home, root, plan)
+        verified = applications_entry_preview(home, root, plan, **menu_options)
         need(verified["already_current"], "Applications entry did not verify")
         return {"status": "applications_entry_verified", "path": verified["path"],
                 "commit": verified["commit"], "target": verified["target"],
                 "changed": not report["already_current"]}
     finally:
         os.close(fd)
+
+
+def prior_maintenance_entry(home, root, old_plan):
+    directory, identity = _applications_directory(home, root)
+    link = directory / APPLICATION_NAME
+    expected = Path(old_plan["release_dir"]) / APPLICATION_NAME
+    if not link.is_symlink() or os.readlink(link) != str(expected):
+        return None
+    info = link.lstat()
+    need(info.st_uid == os.getuid() and expected.resolve(strict=True) == expected,
+         "legacy Applications entry changed or is unsafe")
+    return {"path": str(link), "target": str(expected), "directory": list(identity),
+            "device": info.st_dev, "inode": info.st_ino}
+
+
+def archive_prior_maintenance_entry(home, cfg, old_plan, reviewed):
+    if reviewed is None:
+        return
+    root = Path(cfg["allowed_root"])
+    need(prior_maintenance_entry(home, root, old_plan) == reviewed,
+         "legacy Applications entry changed after review")
+    vault = bridge_update_vault(home, cfg)
+    archive = Path(tempfile.mkdtemp(prefix="retired-applications-entry-", dir=vault))
+    v6._fsync_dir(vault)
+    link = Path(reviewed["path"])
+    os.rename(link, archive / APPLICATION_NAME)
+    v6._fsync_dir(archive)
+    v6._fsync_dir(link.parent)
 
 
 def existing_staged_receipt(home: Path, cfg: dict, commit: str) -> dict:
@@ -383,6 +428,9 @@ def existing_staged_receipt(home: Path, cfg: dict, commit: str) -> dict:
     raw = v6._owned_regular(path, 64000)
     reviewed_migration_plan(home, cfg, commit, path, hashlib.sha256(raw).hexdigest())
     verify_native_stage(home, Path(plan["release_dir"]), commit)
+    staged_config = home / ".config/local-executor-bridge-releases" / commit / "config.json"
+    if json.loads(v6._owned_regular(staged_config, 1 << 16)).get("bridge_menu_schema") == 1:
+        verify_bridge_menu(home, Path(plan["release_dir"]), commit)
     return {"status": "staged_verified", "commit": commit, "plan_path": str(path),
             "live_daemon_unchanged": True, "native_identity_verified": True,
             "native_approval_still_required": True, "already_staged": True}
@@ -419,7 +467,8 @@ def stage(home: Path, cfg_path: Path, cfg: dict, commit: str) -> dict:
         })
         run(["/bin/bash", str(source / "shell_bridge/install.sh"),
              "--upgrade-stage-only"], timeout=900, env=stage_env, cwd=source)
-    verify_python(v6.verify_release(plan), cfg)
+    verified_release = v6.verify_release(plan)
+    verify_python(verified_release, cfg)
     after_path, after_cfg = read_current_config(home)
     after = json.loads(v6._owned_regular(health_path, 1 << 20))
     need(after_path == cfg_path and after_cfg == cfg and
@@ -442,6 +491,8 @@ def stage(home: Path, cfg_path: Path, cfg: dict, commit: str) -> dict:
             os.fsync(out.fileno())
         v6._fsync_dir(vault)
     verify_native_stage(home, release, commit)
+    if verified_release["config"].get("bridge_menu_schema") == 1:
+        verify_bridge_menu(home, release, commit)
     return {"status": "staged_verified", "commit": commit, "plan_path": str(path),
             "live_daemon_unchanged": True, "native_identity_verified": True,
             "native_approval_still_required": True}
@@ -1084,6 +1135,7 @@ def preview_update_proposal(home, cfg_path, cfg, expected=None):
 ACTIVATION_CONFIG_KEYS = frozenset({
     "operator_approval_app", "operator_approval_public_key", "operator_approval_public_key_sha256",
     "operator_confirmation_mode", "operator_confirmation_timeout_seconds",
+    "bridge_menu_schema",
     "max_timeout_seconds", "rclone_timeout_seconds", "poll_seconds", "max_active_requests",
     "health_seconds", "max_request_bytes", "max_command_bytes", "max_stdin_bytes",
     "max_output_bytes", "wake_lease_enabled", "wake_grace_seconds", "trusted_operations",
@@ -1105,7 +1157,7 @@ def activation_config_delta(old, new):
     return delta
 
 
-def activation_review(home, cfg_path, cfg, plan, host):
+def activation_review(home, cfg_path, cfg, plan, host, *, bridge_menu=False):
     import operator_quiescence as q
     commit = plan["release_commit"]
     need(canonical_sha() == commit, "reviewed target is not canonical main")
@@ -1159,19 +1211,42 @@ def activation_review(home, cfg_path, cfg, plan, host):
                           "After opening, submit one exact read-only mailbox health canary; verify its local and remote receipt",
                           "Retain durable evidence and hold on an uncertain transition"],
               "automatic_rollback": False}
+    if bridge_menu:
+        need(target["config"].get("bridge_menu_schema") == 1 and
+             target["config"].get("operator_confirmation_mode") == "reject",
+             "target does not enforce bridge menu update authority and request scope")
+        report["applications"] = applications_entry_preview(home, Path(cfg["allowed_root"]), plan,
+                                                           bridge_menu=True)
+        report["retire_maintenance_applications_entry"] = prior_maintenance_entry(
+            home, Path(cfg["allowed_root"]), old_plan)
     report["fingerprint"] = v6.sha256(_canonical_json(report))
     return report, old_ctl, new_ctl
 
 
-def activate_reviewed(home, cfg_path, cfg, plan, host, fingerprint):
+def activate_reviewed(home, cfg_path, cfg, plan, host, fingerprint, *,
+                      bridge_menu=False, automatic=False, bootstrap=False):
     import operator_quiescence as q
     with v6.operator_mutation_guard(home):
         current_path, current = read_current_config(home, host)
         need(current_path == cfg_path and current == cfg, "live config changed before activation")
-        report, old, target = activation_review(home, cfg_path, cfg, plan, host)
-        q.native_parent(target)
+        report, old, target = activation_review(home, cfg_path, cfg, plan, host, bridge_menu=bridge_menu)
+        if bridge_menu:
+            require_bridge_menu(home, cfg_path, cfg, host,
+                                staged_commit=plan["release_commit"] if bootstrap else None)
+            if automatic:
+                need(bridge_update_policy(home, cfg) == "automatic",
+                     "automatic update consent changed")
+                need(automatic_config_unchanged(cfg, target.cfg),
+                     "target changes operator settings; exact manual review is required")
+        else:
+            q.native_parent(target)
         need(report["fingerprint"] == fingerprint, "exact activation review changed")
         need(report["drain_supported"], "initial legacy upgrade requires existing reviewed migration")
+        if bridge_menu:
+            install_applications_entry(home, Path(cfg["allowed_root"]), plan,
+                                       report["applications"]["fingerprint"], bridge_menu=True)
+            archive_prior_maintenance_entry(home, cfg, old.plan,
+                                            report["retire_maintenance_applications_entry"])
         hold = q.UpgradeHold(old, target, report)
         hold.begin()
         hold.drain()
@@ -1184,6 +1259,182 @@ def activate_reviewed(home, cfg_path, cfg, plan, host, fingerprint):
         report_now = hold.pre_stop()
         return v6._migrate_locked(plan, report_now["fingerprint"], home, host,
                                   qualified_identity=evidence["identity"], held_upgrade=hold)
+
+
+def require_bridge_menu(home, cfg_path, cfg, host, *, staged_commit=None):
+    import operator_quiescence as q
+    commit = staged_commit or cfg_path.parent.name
+    plan = plan_for(home, cfg, commit)
+    release = v6.verify_release(plan)
+    verify_python(release, cfg)
+    root = Path(cfg["allowed_root"])
+    base = Path(plan["release_dir"])
+    _operator_owned_directory(home, base, root)
+    script = base / "operator_stage.py"
+    need((staged_commit is not None or
+          (release["config_path"] == cfg_path and release["config"] == cfg)) and
+         release["config"].get("bridge_menu_schema") == 1 and
+         Path(__file__).resolve() == script and
+         v6.sha256(q.private_read(script, 1 << 20)) == release["manifest"].get("operator_stage_sha256"),
+         "bridge update controller differs from its installed release")
+    v6._require_independent_vault(home, release)
+    q.native_parent(q.Controller(home, plan, release["config"], release, host), bridge_menu=True)
+    return commit
+
+
+def bridge_update_plan(home, cfg, commit):
+    import operator_quiescence as q
+    path = home / "Library/Application Support/llm-git-bridge/operator-plans" / (commit + ".json")
+    digest = v6.sha256(q.private_read(path, 64000))
+    return reviewed_migration_plan(home, cfg, commit, path, digest)
+
+
+def automatic_config_unchanged(old, new):
+    ignored = {"operator_approval_app", "trusted_operations"}
+    if _canonical_json({k: v for k, v in old.items() if k not in ignored}) != \
+            _canonical_json({k: v for k, v in new.items() if k not in ignored}):
+        return False
+    old_ops, new_ops = old.get("trusted_operations", {}), new.get("trusted_operations", {})
+    if old_ops.keys() != new_ops.keys():
+        return False
+    old_base = Path(old["operator_approval_app"]).parent
+    new_base = Path(new["operator_approval_app"]).parent
+    for name, before in old_ops.items():
+        after = new_ops[name]
+        if _canonical_json(before) == _canonical_json(after):
+            continue
+        fields = {"executable", "executable_sha256"}
+        if _canonical_json({k: v for k, v in before.items() if k not in fields}) != \
+                _canonical_json({k: v for k, v in after.items() if k not in fields}):
+            return False
+        try:
+            old_path = Path(before["executable"]).relative_to(old_base)
+            new_path = Path(after["executable"]).relative_to(new_base)
+        except (KeyError, ValueError, TypeError):
+            return False
+        if old_path != new_path or ".." in new_path.parts:
+            return False
+    return True
+
+
+def bridge_update_vault(home, cfg):
+    vault = private_dir(operator_parent(home) / "bridge-update-attempts")
+    _operator_owned_directory(home, vault, Path(cfg["allowed_root"]), private_leaf=True)
+    return vault
+
+
+def bridge_update_policy(home, cfg, mode=None):
+    import operator_quiescence as q
+    root = bridge_update_vault(home, cfg)
+    path = root / "policy.json"
+    identity = {key: cfg[key] for key in IDENTITY}
+    if mode is not None:
+        need(mode in ("review", "automatic"), "unknown bridge update policy")
+        if os.path.lexists(path):
+            bridge_update_policy(home, cfg)
+        with tempfile.NamedTemporaryFile(dir=root) as candidate:
+            # Replacing an update preference is separate from preserving
+            # approval, admission and migration records.
+            q.create_private(Path(candidate.name + ".json"), _canonical_json({
+                "schema": 1, "identity": identity, "mode": mode,
+            }))
+            os.replace(candidate.name + ".json", path)
+            v6._fsync_dir(root)
+        return mode
+    try:
+        record = json.loads(q.private_read(path, 16384), object_pairs_hook=_unique_object)
+    except FileNotFoundError:
+        return "review"
+    need(type(record) is dict and set(record) == {"schema", "identity", "mode"}
+         and type(record["schema"]) is int and record["schema"] == 1
+         and record["identity"] == identity and record["mode"] in ("review", "automatic"),
+         "invalid or mismatched bridge update policy")
+    return record["mode"]
+
+
+def prepare_bridge_update(home, cfg_path, cfg, host, expected, *, automatic=False, bootstrap=False):
+    """Prepare a qualified candidate without stopping admission or modifying the service."""
+    import operator_quiescence as q
+    if bootstrap:
+        need(isinstance(expected, str) and HASH.fullmatch(expected) and
+             cfg.get("bridge_menu_schema") != 1 and not automatic,
+             "bootstrap requires an exact first integrated release")
+    require_bridge_menu(home, cfg_path, cfg, host, staged_commit=expected if bootstrap else None)
+    if automatic and bridge_update_policy(home, cfg) != "automatic":
+        return {"kind": "bridge_update_disabled"}
+    installed = cfg_path.parent.name
+    commit = canonical_sha()
+    need((commit == expected if bootstrap else expected is None or
+          preview_update_proposal(home, cfg_path, cfg, expected)["target_commit"] == commit),
+         "update proposal changed")
+    if commit == installed:
+        return {"kind": "bridge_update_current", "commit": commit}
+    require_deployment_ci(commit)
+    with v6.operator_mutation_guard(home):
+        v6.require_no_quiescence(home)
+        v6.require_reconciled_runs(home)
+        source_plan = plan_for(home, cfg, installed)
+        v6.verify_single_owner(source_plan, home, host)
+        if automatic:
+            need(bridge_update_policy(home, cfg) == "automatic", "automatic update consent changed")
+            attempt = bridge_update_vault(home, cfg) / ("auto-" + commit + ".json")
+            if os.path.lexists(attempt):
+                return {"kind": "bridge_update_attempted", "commit": commit}
+            q.create_private(attempt, _canonical_json({"source_commit": installed, "target_commit": commit}))
+        plan = plan_for(home, cfg, commit)
+        config_path = home / ".config/local-executor-bridge-releases" / commit
+        if bootstrap or os.path.lexists(plan["release_dir"]) or os.path.lexists(config_path):
+            existing_staged_receipt(home, cfg, commit)
+        else:
+            stage(home, cfg_path, cfg, commit)
+        plan = bridge_update_plan(home, cfg, commit)
+        qualify_reviewed(home, cfg, plan)
+        need(read_current_config(home, host) == (cfg_path, cfg),
+             "live configuration changed during bridge update preparation")
+        report, _, target = activation_review(home, cfg_path, cfg, plan, host, bridge_menu=True)
+        need(report["drain_supported"], "installed keeper does not support a verified admission drain")
+        if automatic:
+            need(automatic_config_unchanged(cfg, target.cfg),
+                 "target changes operator settings; exact manual review is required")
+        return report
+
+
+def apply_bridge_update(home, cfg_path, cfg, host, commit, fingerprint, *, automatic=False, bootstrap=False):
+    installed = cfg_path.parent.name
+    need(isinstance(commit, str) and HASH.fullmatch(commit) and commit != installed and
+         isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint),
+         "exact bridge update review is required")
+    if bootstrap:
+        need(cfg.get("bridge_menu_schema") != 1 and not automatic,
+             "bootstrap requires a previously installed legacy menu")
+    require_bridge_menu(home, cfg_path, cfg, host, staged_commit=commit if bootstrap else None)
+    plan = bridge_update_plan(home, cfg, commit)
+    # The reviewed cutover deliberately terminates the old menu-bar process.
+    # Preserve the outcome independently of its pipes and response handling.
+    vault = bridge_update_vault(home, cfg)
+    with tempfile.NamedTemporaryFile(prefix=commit + "-", suffix=".log", dir=vault,
+                                     delete=False) as log:
+        v6._fsync_dir(vault)
+        print("Bridge update log: " + log.name, flush=True)
+        saved = [os.dup(fd) for fd in (1, 2)]
+        try:
+            for fd in (1, 2):
+                os.dup2(log.fileno(), fd)
+            print(json.dumps({"source_commit": installed, "target_commit": commit,
+                              "fingerprint": fingerprint}), flush=True)
+            try:
+                result = activate_reviewed(home, cfg_path, cfg, plan, host, fingerprint,
+                                           bridge_menu=True, automatic=automatic, bootstrap=bootstrap)
+            except (v6.Hold, OSError, ValueError, subprocess.SubprocessError) as exc:
+                print("BRIDGE_UPDATE_HOLD: " + str(exc), flush=True)
+                raise
+            print(json.dumps(result, sort_keys=True), flush=True)
+        finally:
+            os.fsync(log.fileno())
+            for fd, original in zip((1, 2), saved):
+                os.dup2(original, fd)
+                os.close(original)
+    return result
 
 
 def project_model_native_review(home, cfg_path, cfg, action, spec, project_id, fingerprint=None):
@@ -1239,7 +1490,10 @@ def main(argv: list[str] | None = None) -> int:
                                             "project-model-profile-preview", "project-model-profile-apply",
                                             "local-model-reconcile-preview", "local-model-reconcile-apply",
                                             "preview-update-proposal", "activation-preview", "activation-reviewed",
-                                            "upgrade-reconcile-preview", "upgrade-reconcile-reviewed"])
+                                            "upgrade-reconcile-preview", "upgrade-reconcile-reviewed",
+                                            "bridge-update-preview", "bridge-update-apply",
+                                            "bridge-update-auto", "bridge-update-policy",
+                                            "bridge-update-reconcile"])
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
@@ -1248,6 +1502,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile-action", choices=("enable", "disable"))
     parser.add_argument("--project-spec", type=Path)
     parser.add_argument("--project-id")
+    parser.add_argument("--bootstrap", action="store_true")
+    parser.add_argument("--update-mode", choices=("review", "automatic"))
     args = parser.parse_args(argv)
     need(sys.platform == "darwin", "operator staging requires macOS")
     need(not any(os.environ.get(k) for k in (
@@ -1255,6 +1511,16 @@ def main(argv: list[str] | None = None) -> int:
         "_LOCAL_EXECUTOR_NESTED_VALIDATION")), "mailbox or nested validation context refused")
     v6.verify_operator_context(v6.Host())
     home = Path.home().resolve()
+    if args.command == "bridge-update-reconcile":
+        import operator_quiescence as q
+        need(isinstance(args.expected, str) and HASH.fullmatch(args.expected),
+             "exact staged target required for reconciliation")
+        target = home / ".local/share/local-executor-bridge-releases" / args.expected
+        need(Path(__file__).resolve() == target / "operator_stage.py",
+             "reconciliation must use the reviewed target release")
+        result = q.reconcile_upgrade(home, args.expected, v6.Host(), args.fingerprint, bridge_menu=True)
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.command in ("upgrade-reconcile-preview", "upgrade-reconcile-reviewed"):
         import operator_quiescence as q
         need(isinstance(args.expected, str) and HASH.fullmatch(args.expected), "exact target required")
@@ -1265,6 +1531,32 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(q.reconcile_upgrade(home, args.expected, v6.Host(), args.fingerprint), sort_keys=True))
         return 0
     cfg_path, cfg = read_current_config(home)
+    if args.command == "bridge-update-policy":
+        host = v6.Host()
+        require_bridge_menu(home, cfg_path, cfg, host)
+        with v6.operator_mutation_guard(home):
+            need(read_current_config(home, host) == (cfg_path, cfg), "live configuration changed")
+            mode = bridge_update_policy(home, cfg, args.update_mode)
+        print(json.dumps({"kind": "bridge_update_policy", "mode": mode}))
+        return 0
+    if args.command == "bridge-update-auto":
+        host = v6.Host()
+        report = prepare_bridge_update(home, cfg_path, cfg, host, None, automatic=True)
+        if report["kind"] == "maintenance_activation":
+            apply_bridge_update(home, cfg_path, cfg, host, report["commit"], report["fingerprint"],
+                                automatic=True)
+        else:
+            print(json.dumps(report, sort_keys=True))
+        return 0
+    if args.command == "bridge-update-preview":
+        need(args.fingerprint is None, "unexpected update preview fingerprint")
+        print(json.dumps(prepare_bridge_update(home, cfg_path, cfg, v6.Host(), args.expected,
+                                               bootstrap=args.bootstrap), sort_keys=True))
+        return 0
+    if args.command == "bridge-update-apply":
+        apply_bridge_update(home, cfg_path, cfg, v6.Host(), args.expected, args.fingerprint,
+                            bootstrap=args.bootstrap)
+        return 0
     if args.command == "preview-update-proposal":
         print(json.dumps(preview_update_proposal(home, cfg_path, cfg, args.expected), sort_keys=True))
         return 0

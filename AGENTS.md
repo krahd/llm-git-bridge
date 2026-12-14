@@ -14,10 +14,12 @@ using `shell_bridge/v6_consolidate.py`. v5 is retired, not a fallback.
   staging, verify or rollback labels) and never place a candidate plist in
   `~/Library/LaunchAgents`; stage releases inertly under
   `~/.local/share/local-executor-bridge-releases/<commit>/`.
-- Never run service-management, install or migration commands through a
-  bridge mailbox; use the independent native maintenance application on the Mac.
-  Do not prescribe pasted Terminal commands as a normal operator workflow.
-  Retain documented legacy CLI only for explicitly approved emergency recovery.
+- Bridge-owned updates start from the local bridge menu or its explicitly
+  selected standing update policy. A typed mailbox proposal is advisory.
+  Never execute service-management, install or migration commands as mailbox
+  work. The exact-release controller must survive the keeper restart and
+  preserve interrupted cutover evidence. Keep the legacy CLI for explicitly
+  approved emergency recovery.
 - Never weaken the mailbox lock union, the per-request claim, the
   no-replace STARTED marker or their regression tests
   (`shell_bridge/tests/test_mailbox_exclusivity_v6.py`): their absence let v5
@@ -48,4 +50,8 @@ known reproducible defects.
 
 ## Operator discoverability
 
-Provide one stable user Applications entry, explicitly reviewed and pinned to an exact verified maintenance release. Do not instruct the operator to browse hidden release directories or paste shell commands for routine maintenance. Preserve immutable release bundles, refuse foreign items at the stable name, and make reopening an existing verified stage distinct from retrying a partial stage.
+Provide a stable Local Executor Bridge entry in user Applications, pinned
+to the exact verified release and covered by the upgrade review or standing
+update policy. Keep immutable release bundles, refuse foreign items at the
+stable name, and distinguish reopening a fully verified stage from retrying
+a partial stage. Routine maintenance uses the bridge menu.

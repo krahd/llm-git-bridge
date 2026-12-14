@@ -25,7 +25,7 @@ from trusted_operations import registered_operation_from_config, TrustedOperatio
 from ssh_pinned_helper import load_policy as load_pinned_ssh_policy, SSHPolicyError
 
 PROTOCOL = 1
-VERSION = "6"
+VERSION = "6.1"
 DEFAULT_MAX_TIMEOUT = 300
 DEFAULT_POLL_SECONDS = 2.0
 DEFAULT_RCLONE_TIMEOUT = 30
@@ -1472,6 +1472,8 @@ def operator_confirmation_mode(cfg: dict) -> str:
     configured = cfg.get("operator_confirmation_mode", "auto")
     if configured not in {"auto", "dialog", "reject", "off"}:
         raise ValueError("operator_confirmation_mode must be auto, dialog, reject, or off")
+    if cfg.get("bridge_menu_schema") == 1:
+        return "reject"
     if configured == "auto":
         return "dialog" if sys.platform == "darwin" else "reject"
     return configured
@@ -1539,10 +1541,11 @@ def launch_idle_approval_app(cfg: dict) -> str:
     """Restore the persistent native menu bar after an installed daemon starts.
 
     No request or approval is created; no service is registered. Source-tree
-    tests, non-Mac hosts and non-dialog policies must never launch a UI.
+    tests and non-Mac hosts never launch a UI. Older releases use dialog mode.
     An accepted LaunchServices open is not proof of a visible status item.
     """
-    if sys.platform != "darwin" or operator_confirmation_mode(cfg) != "dialog":
+    if sys.platform != "darwin" or not (
+            cfg.get("bridge_menu_schema") == 1 or operator_confirmation_mode(cfg) == "dialog"):
         return "not_applicable"
     install = Path(__file__).resolve().parent
     releases = Path.home().resolve() / ".local/share/local-executor-bridge-releases"

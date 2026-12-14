@@ -11,7 +11,8 @@ INSTALLER = (ROOT / "install.sh").read_text(encoding="utf-8")
 GUI = (ROOT / "approval_gui.swift").read_text(encoding="utf-8")
 
 
-def generate_plist(version="6", commit="a" * 40, updated="2026-10-30T09:45:00-06:00"):
+def generate_plist(version=(ROOT / "VERSION").read_text().strip(), commit="a" * 40,
+                   updated="2026-10-30T09:45:00-06:00"):
     fragment = INSTALLER.split("<<'PYAPPPLIST'\n", 1)[1].split("\nPYAPPPLIST", 1)[0]
     with tempfile.TemporaryDirectory() as temp:
         info = Path(temp) / "Info.plist"
@@ -30,8 +31,8 @@ class AboutDialogMetadataTests(unittest.TestCase):
     def test_embeds_installed_provenance_not_latest_remote(self):
         obj, error = generate_plist()
         self.assertFalse(error)
-        self.assertEqual(obj["BridgeVersion"], "6")
-        self.assertEqual(obj["CFBundleShortVersionString"], "6.0")
+        self.assertEqual(obj["BridgeVersion"], "6.1")
+        self.assertEqual(obj["CFBundleShortVersionString"], "6.1")
         self.assertEqual(obj["BridgeSourceCommit"], "a" * 40)
         self.assertEqual(obj["BridgeSourceUpdatedAt"], "2026-10-30T15:45:00Z")
 

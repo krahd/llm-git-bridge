@@ -17,12 +17,13 @@ let app = String(repeating: "a", count: 40)
 let other = String(repeating: "b", count: 40)
 let now = ISO8601DateFormatter().date(from: "2026-12-04T19:13:17Z")!
 func report(_ commit: String, _ stamp: String, _ integrity: String) -> String {
-    let obj: [String: Any] = ["kind": "shell_bridge_health", "bridge_version": "6",
+    let obj: [String: Any] = ["kind": "shell_bridge_health", "bridge_version": "6.1",
         "build_source_commit": commit, "publisher_pid": 123, "updated_at": stamp,
         "build_code_integrity": integrity]
     return ApprovalBuildReport.describe(try! JSONSerialization.data(withJSONObject: obj), appCommit: app, now: now)
 }
 precondition(report(app, "2026-12-04T19:13:00Z", "matches_manifest").contains("Matching fresh heartbeat"))
+precondition(report(app, "2026-12-04T19:13:00Z", "matches_manifest").contains("v6.1"))
 precondition(report(other, "2026-12-04T19:13:00Z", "matches_manifest").contains("BUILD MISMATCH"))
 precondition(report(app, "2026-12-04T19:00:00Z", "matches_manifest").contains("STALE"))
 precondition(report(app, "2026-12-04T19:13:00Z", "bad").contains("Integrity unconfirmed"))

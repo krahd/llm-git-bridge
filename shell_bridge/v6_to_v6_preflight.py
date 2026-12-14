@@ -79,7 +79,7 @@ def assess(inventory: dict, source_label: str, candidate_label: str,
                 blockers.add("other_loaded_mailbox_or_state_claimant")
     if not isinstance(health, dict):
         health = {}
-    if (str(health.get("bridge_version")) != "6" or
+    if (not re.fullmatch(r"6(?:\.[0-9]+)*", str(health.get("bridge_version"))) or
             health.get("bridge_instance_id") != source_config.get("bridge_instance_id") or
             any(health.get(k) != source_config.get(k) for k in
                 ("drive_root_folder_id", "requests_folder_id", "results_folder_id"))):

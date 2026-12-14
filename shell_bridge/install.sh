@@ -396,7 +396,8 @@ cfg.update({
  'max_active_requests':cfg.get('max_active_requests','auto'),'health_seconds':60.0,
  'max_request_bytes':2*1024*1024,'max_command_bytes':256*1024,
  'max_stdin_bytes':1024*1024,'max_output_bytes':16*1024*1024,
- 'operator_confirmation_mode':cfg.get('operator_confirmation_mode','auto'),
+ 'operator_confirmation_mode':'reject',
+ 'bridge_menu_schema':1,
  'operator_confirmation_timeout_seconds':cfg.get('operator_confirmation_timeout_seconds',300),
  'operator_approval_app': str(Path(install_dir)/'Local Executor Approval.app'),
  'wake_lease_enabled':cfg.get('wake_lease_enabled',True),
@@ -600,10 +601,10 @@ source_updated_at=source_updated_at.astimezone(datetime.timezone.utc).isoformat(
 # Each installed LaunchAgent must have a distinct native approval app identity.
 # Otherwise Launch Services can activate an older staging app for production.
 bundle_id='net.laurenzo.local-executor-approval.'+hashlib.sha256(label.encode('utf-8')).hexdigest()[:16]
-obj={'CFBundleIdentifier':bundle_id,'CFBundleName':'Local Executor Approval','CFBundleDisplayName':'Local Executor Approval','CFBundlePackageType':'APPL','CFBundleExecutable':'local-executor-approval','CFBundleVersion':version.split('.')[0],'CFBundleShortVersionString':version if '.' in version else version+'.0','BridgeVersion':version,'BridgeSourceCommit':source_commit,'BridgeSourceUpdatedAt':source_updated_at,'LSUIElement':True,'NSHighResolutionCapable':True,'ApprovalRoot':approval_root,'ApprovalHelperPath':helper_path,'ApprovalPythonPath':python_path,'ApprovalInstanceLabel':label}
+obj={'CFBundleIdentifier':bundle_id,'CFBundleName':'Local Executor Bridge','CFBundleDisplayName':'Local Executor Bridge','CFBundlePackageType':'APPL','CFBundleExecutable':'local-executor-approval','CFBundleVersion':version,'CFBundleShortVersionString':version if '.' in version else version+'.0','BridgeVersion':version,'BridgeSourceCommit':source_commit,'BridgeSourceUpdatedAt':source_updated_at,'BridgeMenuSchema':1,'LSUIElement':True,'NSHighResolutionCapable':True,'ApprovalRoot':approval_root,'ApprovalHelperPath':helper_path,'ApprovalPythonPath':python_path,'ApprovalInstanceLabel':label}
 with open(path,'wb') as f: plistlib.dump(obj,f,fmt=plistlib.FMT_XML,sort_keys=True)
 PYAPPPLIST
-"$SWIFTC_BIN" -sdk "$SWIFT_SDK" "$SCRIPT_DIR/approval_gui.swift" -framework AppKit -framework Foundation -o "$APP_BUNDLE/Contents/MacOS/local-executor-approval"
+"$SWIFTC_BIN" -sdk "$SWIFT_SDK" "$SCRIPT_DIR/approval_gui.swift" -framework AppKit -framework Foundation -framework CryptoKit -o "$APP_BUNDLE/Contents/MacOS/local-executor-approval"
 chmod 700 "$APP_BUNDLE/Contents/MacOS/local-executor-approval"
 
 # A separate local operator app, never a second daemon or mailbox consumer.
@@ -675,15 +676,16 @@ with open(plist,'wb') as f: plistlib.dump(obj,f,fmt=plistlib.FMT_XML,sort_keys=T
 PY
 chmod 600 "$PLIST"
 
-python3 - "$INSTALL_DIR/install-manifest.json" "$CONFIG_DIR/config.json" "$PLIST" "$APP_BUNDLE/Contents/Info.plist" "$APP_BUNDLE/Contents/MacOS/local-executor-approval" "$PYTHON_BIN" <<'PYGENERATED'
+python3 - "$INSTALL_DIR/install-manifest.json" "$CONFIG_DIR/config.json" "$PLIST" "$APP_BUNDLE/Contents/Info.plist" "$APP_BUNDLE/Contents/MacOS/local-executor-approval" "$PYTHON_BIN" "$BRIDGE_VERSION" <<'PYGENERATED'
 import hashlib,json,os,sys,tempfile
-manifest_path,config_path,plist_path,app_info_path,app_exec_path,python=sys.argv[1:]
+manifest_path,config_path,plist_path,app_info_path,app_exec_path,python,version=sys.argv[1:]
 def sha256(path):
     with open(path,'rb') as f:
         return hashlib.sha256(f.read()).hexdigest()
 with open(manifest_path,encoding='utf-8') as f:
     manifest=json.load(f)
 manifest.update({
+    'bridge_version':version,
     'config_sha256':sha256(config_path),
     'launchagent_plist_sha256':sha256(plist_path),
     'approval_app_info_sha256':sha256(app_info_path),

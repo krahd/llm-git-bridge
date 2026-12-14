@@ -399,7 +399,7 @@ def check_result(path, request_path):
 
 def check_health(path):
     d, _ = _load(path)
-    if str(d.get("bridge_version")) != "6":
+    if not re.fullmatch(r"6(?:\.[0-9]+)*", str(d.get("bridge_version"))):
         raise CheckError("not a v6 daemon")
     if d.get("build_code_integrity") != "matches_manifest":
         raise CheckError("installed build manifest is not verified")

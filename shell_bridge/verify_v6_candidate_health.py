@@ -26,7 +26,6 @@ def verify(config: dict, health: dict, source_commit: str, label: str,
         "requests_folder_id": config.get("requests_folder_id"),
         "results_folder_id": config.get("results_folder_id"),
         "build_source_commit": source_commit,
-        "bridge_version": "6",
         "build_code_integrity": "matches_manifest",
     }
     if len(source_commit) != 40 or any(c not in "0123456789abcdef" for c in source_commit):
@@ -34,6 +33,9 @@ def verify(config: dict, health: dict, source_commit: str, label: str,
     for key, value in expected.items():
         if not isinstance(value, str) or not value or health.get(key) != value:
             raise HealthVerificationError("candidate identity/integrity mismatch: " + key)
+    version = health.get("bridge_version")
+    if not isinstance(version, str) or not re.fullmatch(r"6(?:\.[0-9]+)*", version):
+        raise HealthVerificationError("candidate identity/integrity mismatch: bridge_version")
     pid = health.get("publisher_pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         raise HealthVerificationError("candidate health contains no valid daemon PID")

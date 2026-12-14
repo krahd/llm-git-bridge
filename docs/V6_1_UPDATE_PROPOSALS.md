@@ -7,22 +7,19 @@ changes or service-management actions. The existing logical operation and
 STARTED/FINISHED journal protects the publication. Immutable proposal bytes and
 the latest convenience pointer live in private bridge state.
 
-Health advertises advisory proposals only from a verified versioned release.
-Production maintenance remains operator_only. The native approval menu displays
-a non-authorizing hint; a deliberate local click opens the fixed sibling
-Maintenance app. Its independent controller verifies the exact completed
-receipt, proposal digest, installed manifest, mailbox, expiry, exact canonical
-main and required hosted CI before showing the normal inert-stage review. The
-target cannot silently move after review. No proposal invokes launchctl,
-changes configuration, installs anything, stages a release, or approves itself.
+Health advertises advisory proposals from verified versioned releases.
+The bridge menu displays the proposed commit. Selecting it locally makes the
+integrated controller verify the terminal receipt, proposal digest, installed
+manifest, mailbox, expiry, exact canonical main and required hosted CI. The
+bridge stages and qualifies the exact candidate before presenting a restart
+review. A changed commit or review requires a fresh check.
 
-This is a bounded implementation of the proposal-to-native-review path, not
-a replacement for the independent qualification and cutover procedure. The
-currently installed app must first be upgraded using the existing independent
-operator path. A proposal does not constitute an authorisation to bypass
-staging, preparation, fresh census or activation review. The final v6.1 gate
-still requires the independently controlled draining, one meaningful activation
-approval, verified recovery and physical acceptance. The reviewed stage/reopen now hands the exact private plan to the candidate app as an open-document event rather than requiring a manual preparation-button click. A new candidate launched normally by an older stage-only app can also open the preparation review using the different-installed-release hint; the independent controller must confirm the actual state. The proposal-to-current-app launch argument, actual candidate document delivery and legacy startup hint remain physical UX acceptance items. The handoff opens a review only; it never grants consent. Preauthorised staging/qualification and one final activation approval still require independently reviewed release-trust policy, not merely green CI. No second mailbox consumer is introduced.
+The proposal carries no staging or restart authority. Automatic updates are
+a distinct, locally enabled policy that checks canonical main independently
+of proposals. Both modes require the same qualification, single-owner drain,
+verified restart, and mailbox canary. See the
+[production runbook](../shell_bridge/V6_PRODUCTION_OPERATIONS.md) for the
+first transition and recovery.
 
 ## End-to-end activation canary
 
