@@ -23,7 +23,7 @@ else:
     from mail_fixture import run_trusted
 
 _RELEASE_FILES = (
-    "application_modules.py", "application_module_profiles.py",
+    "application_modules.py", "module_catalog.py", "module_permissions.py", "application_module_profiles.py",
     "application_module_dispatch.py", "browser_visual.py",
     "browser_visual_worker.mjs", "blender_inspection.py", "blender_edit.py",
     "mail_fixture.py",
