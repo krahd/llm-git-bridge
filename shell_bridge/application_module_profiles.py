@@ -20,13 +20,15 @@ if __package__:
     from .blender_inspection import BLENDER_SCOPED
     from .blender_edit import BLENDER_EDIT
     from .browser_visual import BROWSER_VISUAL
+    from .mail_fixture import MAIL_FIXTURE
 else:
     from application_modules import ModuleError, Registry, canonical, exact_fields, strict_json, text_field
     from blender_inspection import BLENDER_SCOPED
     from blender_edit import BLENDER_EDIT
     from browser_visual import BROWSER_VISUAL
+    from mail_fixture import MAIL_FIXTURE
 
-REGISTRY = Registry((BROWSER_VISUAL, BLENDER_SCOPED, BLENDER_EDIT))
+REGISTRY = Registry((BROWSER_VISUAL, BLENDER_SCOPED, BLENDER_EDIT, MAIL_FIXTURE))
 PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z", re.ASCII)
 SHA = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 PROJECT = re.compile(r"[0-9a-f]{16}\Z", re.ASCII)
@@ -68,6 +70,11 @@ def _origin(value: object) -> str:
 
 
 def _scope(module: str, schema: int, value: object) -> dict:
+    if module == "mail-fixture" and schema == 1:
+        scope = exact_fields(value, {"synthetic"})
+        if scope["synthetic"] is not True:
+            raise ModuleError("mail fixture scope must remain synthetic")
+        return {"synthetic": True}
     if module == "browser" and schema == 1:
         scope = exact_fields(value, {"origin", "project_sha256", "runtime_sha256"})
         return {"origin": _origin(scope["origin"]),
@@ -177,7 +184,11 @@ def parse_record(value: object) -> dict:
                    for m, s, a in (("browser", 1, "run-visual-check"),
                                    ("blender", 2, "inspect-scene"),
                                    ("blender", 2, "inspect-object"),
-                                   ("blender", 3, "transform-and-render"))):
+                                   ("blender", 3, "transform-and-render"),
+                                   ("mail-fixture", 1, "health"),
+                                   ("mail-fixture", 1, "search"),
+                                   ("mail-fixture", 1, "list-unread"),
+                                   ("mail-fixture", 1, "get-thread"))):
             raise ModuleError("unknown module action in enrolled profile")
     if (p["approval"] != "operator-reviewed-project" or
             type(p["source_commit"]) is not str or not COMMIT.fullmatch(p["source_commit"])):
