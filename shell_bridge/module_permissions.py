@@ -11,7 +11,10 @@ from dataclasses import dataclass
 from enum import Enum
 import re
 
-from application_modules import ModuleError, Prepared
+if __package__:
+    from .application_modules import ModuleError, Prepared
+else:
+    from application_modules import ModuleError, Prepared
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
