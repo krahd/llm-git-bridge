@@ -10,12 +10,20 @@ from dataclasses import dataclass
 import hashlib
 import re
 
-from application_modules import ModuleError, Registry, canonical
-from blender_edit import BLENDER_EDIT
-from blender_inspection import BLENDER_SCOPED
-from browser_visual import BROWSER_VISUAL
-from mail_fixture import MAIL_FIXTURE
-from module_permissions import ModuleIdentity, Operation
+if __package__:
+    from .application_modules import ModuleError, Registry, canonical
+    from .blender_edit import BLENDER_EDIT
+    from .blender_inspection import BLENDER_SCOPED
+    from .browser_visual import BROWSER_VISUAL
+    from .mail_fixture import MAIL_FIXTURE
+    from .module_permissions import ModuleIdentity, Operation
+else:
+    from application_modules import ModuleError, Registry, canonical
+    from blender_edit import BLENDER_EDIT
+    from blender_inspection import BLENDER_SCOPED
+    from browser_visual import BROWSER_VISUAL
+    from mail_fixture import MAIL_FIXTURE
+    from module_permissions import ModuleIdentity, Operation
 
 
 APPLICATIONS = Registry((BLENDER_SCOPED, BLENDER_EDIT, BROWSER_VISUAL, MAIL_FIXTURE))
