@@ -3418,6 +3418,7 @@ def installed_build_identity() -> dict:
             "application_modules_py_sha256": install / "application_modules.py",
             "application_module_profiles_py_sha256": install / "application_module_profiles.py",
             "application_module_dispatch_py_sha256": install / "application_module_dispatch.py",
+            "application_module_native_py_sha256": install / "application_module_native.py",
             "browser_visual_py_sha256": install / "browser_visual.py",
             "browser_visual_worker_mjs_sha256": install / "browser_visual_worker.mjs",
             "blender_inspection_py_sha256": install / "blender_inspection.py",
