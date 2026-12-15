@@ -21,14 +21,18 @@ if __package__:
     from .blender_edit import BLENDER_EDIT
     from .browser_visual import BROWSER_VISUAL
     from .mail_fixture import MAIL_FIXTURE
+    from .module_catalog import APPLICATIONS, ReviewedProfile, prepare_module_operation
+    from .module_permissions import ModuleIdentity, Choice, grant_reviewed
 else:
     from application_modules import ModuleError, Registry, canonical, exact_fields, strict_json, text_field
     from blender_inspection import BLENDER_SCOPED
     from blender_edit import BLENDER_EDIT
     from browser_visual import BROWSER_VISUAL
     from mail_fixture import MAIL_FIXTURE
+    from module_catalog import APPLICATIONS, ReviewedProfile, prepare_module_operation
+    from module_permissions import ModuleIdentity, Choice, grant_reviewed
 
-REGISTRY = Registry((BROWSER_VISUAL, BLENDER_SCOPED, BLENDER_EDIT, MAIL_FIXTURE))
+REGISTRY = APPLICATIONS
 PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z", re.ASCII)
 SHA = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 PROJECT = re.compile(r"[0-9a-f]{16}\Z", re.ASCII)
@@ -121,6 +125,7 @@ class GrantedModule:
     max_seconds: int
     output_bytes: int
     normalised_sha256: str
+    reviewed_grant: object
 
 
 def _directory(directory: Path, home: Path, allowed_root: Path) -> None:
@@ -206,7 +211,8 @@ def parse_record(value: object) -> dict:
 
 def admit(operation: object, *, directory: Path, home: Path, allowed_root: Path,
           release_commit: str, release_worker_sha256: str,
-          bridge_instance_id: str, drive_root_folder_id: str) -> GrantedModule:
+          bridge_instance_id: str, drive_root_folder_id: str,
+          operation_id: str, effective_timeout: int) -> GrantedModule:
     """Validate an exact independent owner record and current release identity.
 
     This is solely admission. The actual listener/executable/runtime, effect,
@@ -231,11 +237,28 @@ def admit(operation: object, *, directory: Path, home: Path, allowed_root: Path,
             record["bridge_instance_id"] != bridge_instance_id or
             record["drive_root_folder_id"] != drive_root_folder_id):
         raise ModuleError("module grant does not match the live source, mailbox or action")
-    prepared = REGISTRY.prepare({"module": parsed["module"],
-                                 "schema": parsed["module_schema"],
-                                 "action": parsed["module_action"],
-                                 "parameters": parsed["parameters"]})
+    source_digest = _sha(canonical(parsed))
+    resolved_identity = ModuleIdentity(
+        record["module"], record["module_schema"], release_worker_sha256,
+        parsed["profile_sha256"], _sha(canonical(record["scope"])),
+        _sha(canonical({"bridge_instance_id": bridge_instance_id,
+                        "drive_root_folder_id": drive_root_folder_id})))
+    reviewed = frozenset(record["permitted_actions"])
+    profile = ReviewedProfile(resolved_identity, reviewed, reviewed)
+    prepared_operation = prepare_module_operation(
+        {"name": parsed["module"], "action": parsed["module_action"],
+         "parameters": {"schema": parsed["module_schema"],
+                        "action": parsed["module_action"], **parsed["parameters"]}},
+        profile, operation_id=operation_id,
+        effective_timeout=effective_timeout,
+        source_request_sha256=source_digest)
+    reviewed_grant = grant_reviewed(
+        prepared_operation, Choice.ALL_REVIEWED,
+        recurring_actions=profile.recurring_actions, reviewed_actions=reviewed)
+    if not reviewed_grant.matches(prepared_operation):
+        raise ModuleError("current operation no longer matches its reviewed grant")
+    prepared = prepared_operation.prepared
     return GrantedModule(record["profile_id"], parsed["profile_sha256"],
                          record, parsed, prepared.action.effect,
                          prepared.action.max_seconds, prepared.action.max_result_bytes,
-                         _sha(canonical({"operation": parsed, "profile": record})))
+                         prepared_operation.request_sha256, reviewed_grant)
