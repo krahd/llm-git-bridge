@@ -60,7 +60,8 @@ class ModuleProfileTests(unittest.TestCase):
         return admit(self.operation, directory=self.private, home=self.home,
                      allowed_root=self.agent_root, release_commit=COMMIT,
                      release_worker_sha256=WORKER,
-                     bridge_instance_id=INSTANCE, drive_root_folder_id=DRIVE)
+                     bridge_instance_id=INSTANCE, drive_root_folder_id=DRIVE,
+                     operation_id="module-op-alpha", effective_timeout=5)
 
     def test_accepted_bound_to_operator_not_mailbox_claim(self):
         prepared = self.accepted()
@@ -150,7 +151,8 @@ class ModuleProfileTests(unittest.TestCase):
             admit(self.operation, directory=self.agent_root, home=self.home,
                   allowed_root=self.agent_root, release_commit=COMMIT,
                   release_worker_sha256=WORKER,
-                  bridge_instance_id=INSTANCE, drive_root_folder_id=DRIVE)
+                  bridge_instance_id=INSTANCE, drive_root_folder_id=DRIVE,
+                  operation_id="module-op-alpha", effective_timeout=5)
 
     def test_unknown_profile_field_and_duplicate_json(self):
         self.record["secret"] = "surprise"
