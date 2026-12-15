@@ -136,7 +136,8 @@ def _directory(directory: Path, home: Path, allowed_root: Path) -> None:
         current = current / part
         info = current.lstat()
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o077 or current.is_symlink()):
+                or info.st_mode & 0o022 or current.is_symlink()
+                or (current == directory and info.st_mode & 0o077)):
             raise ModuleError("module profile directory is not owner-private")
 
 
