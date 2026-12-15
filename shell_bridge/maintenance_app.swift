@@ -148,6 +148,26 @@ private struct ReleaseIdentity {
                 }
             }
         }
+        // An opt-in application module installer must be bound to the
+        // complete reviewed source set before native enrolment becomes visible.
+        let moduleAssets = [
+            "application_modules.py", "module_catalog.py", "module_permissions.py",
+            "application_module_profiles.py", "application_module_native.py",
+            "application_module_dispatch.py", "browser_visual.py",
+            "browser_visual_worker.mjs", "blender_inspection.py",
+            "blender_edit.py", "mail_fixture.py"
+        ]
+        if moduleAssets.contains(where: { manifest[$0.replacingOccurrences(of: ".", with: "_") + "_sha256"] != nil }) {
+            for file in moduleAssets {
+                let key = file.replacingOccurrences(of: ".", with: "_") + "_sha256"
+                guard let digest = manifest[key] as? String, hex(digest, 64),
+                      let bytes = read(base.appendingPathComponent(file), anchor: home,
+                                       limit: 1024 * 1024, report: report), sha(bytes) == digest else {
+                    report("Application-module release identity could not be verified: " + file)
+                    return nil
+                }
+            }
+        }
         guard let infoBytes = plists["Local Executor Maintenance.app/Contents/Info.plist"],
               let info = plist(infoBytes), let launchBytes = plists["launchagent.plist"], let launch = plist(launchBytes),
               let python = manifest["maintenance_python_path"] as? String, python.hasPrefix("/"),
