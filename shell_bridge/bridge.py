@@ -1222,7 +1222,7 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
     if request.get("application_module") is not None:
         from application_module_dispatch import preview
         approval = preview(sys.modules[__name__], cfg,
-                           request["application_module"], request["timeout"])
+                           request["application_module"], request["timeout"], request["operation_id"])
         return {"requested": requested, "effective": "application_module",
                 "write_roots": None, "read_roots": None, "allow_network": False,
                 "confirmation_category": None, "application_module_plan": approval}
@@ -2498,7 +2498,7 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 from application_module_dispatch import execute
                 exec_result = execute(sys.modules[__name__], cfg,
                                       v["application_module"], write_plan["application_module_plan"],
-                                      v["timeout"])
+                                      v["timeout"], v["operation_id"])
             elif write_plan.get("effective") == "project_model_evaluation":
                 from project_model_broker import advance
                 project_plan = {key: write_plan[key] for key in
