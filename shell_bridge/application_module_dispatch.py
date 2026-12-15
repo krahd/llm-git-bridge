@@ -65,7 +65,7 @@ def release_evidence(bridge, cfg) -> dict:
             "worker_sha256": manifest["application_module_dispatch_py_sha256"]}
 
 
-def _admit_for_release(bridge, cfg, operation):
+def _admit_for_release(bridge, cfg, operation, operation_id, timeout):
     proof = release_evidence(bridge, cfg)
     home = Path.home().resolve()
     directory = home / ".config/local-executor-bridge/module-profiles"
@@ -74,7 +74,8 @@ def _admit_for_release(bridge, cfg, operation):
                  release_commit=proof["commit"],
                  release_worker_sha256=proof["worker_sha256"],
                  bridge_instance_id=cfg["bridge_instance_id"],
-                 drive_root_folder_id=cfg["drive_root_folder_id"])
+                 drive_root_folder_id=cfg["drive_root_folder_id"],
+                 operation_id=operation_id, effective_timeout=timeout)
 
 
 def discover_profiles(bridge, cfg) -> dict | None:
@@ -119,9 +120,9 @@ def discover_profiles(bridge, cfg) -> dict | None:
             "resource_checks": "at_admission"} if advertised else None
 
 
-def preview(bridge, cfg, operation, timeout: int) -> dict:
+def preview(bridge, cfg, operation, timeout: int, operation_id: str) -> dict:
     """Admission plan for a typed module operation, before STARTED."""
-    grant = _admit_for_release(bridge, cfg, operation)
+    grant = _admit_for_release(bridge, cfg, operation, operation_id, timeout)
     if timeout > grant.max_seconds:
         raise ModuleError("module request exceeds enrolled action deadline")
     # Never confuse a static schema with an authorised live Blender/Chromium
@@ -130,6 +131,7 @@ def preview(bridge, cfg, operation, timeout: int) -> dict:
         raise ModuleError("module worker needs independent runtime and containment enrolment")
     return {
         "module_profile_sha256": grant.sha256,
+        "module_operation_id": operation_id,
         "module_request_sha256": grant.normalised_sha256,
         "module_name": grant.record["module"],
         "module_schema": grant.record["module_schema"],
@@ -141,13 +143,13 @@ def preview(bridge, cfg, operation, timeout: int) -> dict:
     }
 
 
-def execute(bridge, cfg, operation, expected_plan, timeout: int) -> dict:
+def execute(bridge, cfg, operation, expected_plan, timeout: int, operation_id: str) -> dict:
     """One known-effect action after durable STARTED, no second journal.
 
     Caller must have admitted and journalled the request through bridge.py.
     The same owner profile and installed code are rechecked here.
     """
-    before = preview(bridge, cfg, operation, timeout)
+    before = preview(bridge, cfg, operation, timeout, operation_id)
     if before != expected_plan:
         raise ModuleError("module profile or worker changed since admission")
     parsed = parse_operation(operation)
