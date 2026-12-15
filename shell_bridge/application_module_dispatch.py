@@ -56,8 +56,10 @@ def release_evidence(bridge, cfg) -> dict:
         if (manifest.get(filename.replace(".", "_") + "_sha256") !=
                 _sha(bridge._private_release_bytes(module_path, home, 1 << 20))):
             raise ModuleError("installed module worker differs from manifest: " + filename)
-    if manifest.get("config_sha256") != _sha(bridge._private_release_bytes(
-            Path(cfg["config_path"]), home, 1 << 20)):
+    active_config = home / ".config/local-executor-bridge-releases" / install.name / "config.json"
+    raw_config = bridge._private_release_bytes(active_config, home, 1 << 20)
+    if (manifest.get("config_sha256") != _sha(raw_config)
+            or json.loads(raw_config) != cfg):
         raise ModuleError("active module config differs from installed release")
     return {"commit": install.name,
             "worker_sha256": manifest["application_module_dispatch_py_sha256"]}
