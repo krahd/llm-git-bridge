@@ -41,6 +41,72 @@ only verified, installed and currently enrolled actions. Modules remain
 inert without an independently reviewed policy. Keep the existing protocol
 and deployment lifecycle compatible.
 
+## Native admission and initial executable canary (candidate)
+
+The first bridge integration is **additive, release-bound and fail-closed**.
+A new protocol-1 `application_module` field contains one typed action,
+a fixed profile identifier and its current private profile SHA-256. It cannot
+be combined with `command`, `trusted_operation`, project-model evaluation,
+maintenance proposals, local-model control, raw stdin, a non-`auto` write
+scope, or an absent durable `operation_id`. Requests use the **existing**
+STARTED/FINISHED journal, result publication, deduplication and exact
+operation hash. Validation, private profile admission, worker hash and
+resource identity are rechecked at execution; the module registry alone
+never grants execution.
+
+The immutable release carries and SHA-pins the reviewed typed validators
+and worker sources. The **independent native Maintenance app** includes
+`Application modules`, which can review and enable/revoke the
+`synthetic-mail` fixture profile by one exact fingerprinted local approval.
+Records live in an owner-private profile directory, outside the agent root;
+changes are atomic and prior bytes retained in private history. Revocation
+changes the enabled profile to a disabled one rather than deleting journal
+or historical evidence. All recurring grants are restricted to the exact
+displayed actions and modelled with the existing `module_permissions` and
+`module_catalog` contracts.
+
+The first executable action is intentionally **synthetic-only**. It contains
+three fictional fixture messages, cannot access Outlook, macOS mail, accounts
+or networking and produces bounded read results. For example, after a
+separately reviewed enablement, a conversation may send this full request:
+
+```json
+{
+  "protocol": 1,
+  "id": "module-check-unique-id",
+  "operation_id": "module-check-unique-id",
+  "cwd": "/operator/enrolled/root",
+  "explanation": "Read only the reviewed fictional mail fixture",
+  "write_scope": "auto",
+  "timeout_seconds": 1,
+  "application_module": {
+    "schema": 1,
+    "action": "dispatch",
+    "profile_id": "synthetic-mail",
+    "profile_sha256": "<exact private installed profile digest>",
+    "module": "mail-fixture",
+    "module_schema": 1,
+    "module_action": "health",
+    "parameters": {}
+  }
+}
+```
+
+The example is illustrative, not a submitted request. The profile digest
+must come from **live health discovery** after real native enrolment. The
+user does not enter arbitrary helper paths, selected network hosts or shell
+commands. No use of the raw repository shell to gain local-network
+privilege is permitted.
+
+**Not yet activated by merging source:** the current deployed release must
+be replaced only through the independent native approved update, and its
+installed profile must be reviewed locally. Until then, the capability is
+absent from the live catalogue and cannot be invoked. The private browser
+and Blender schema declarations deliberately refuse *execution* even when
+a syntactically valid profile is present: there is no independent native
+process/listener/sandbox/artifact proof yet. Do not claim this first
+synthetic dispatch establishes live Blender, browser or real-mail execution.
+
 ## Permission scopes
 
 The module grant matcher uses identities resolved by the local supervisor.
