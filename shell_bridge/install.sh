@@ -347,6 +347,13 @@ cp "$SCRIPT_DIR/project_model_profiles.py" "$INSTALL_DIR/project_model_profiles.
 chmod 700 "$INSTALL_DIR/project_model_profiles.py"
 cp "$SCRIPT_DIR/project_model_broker.py" "$INSTALL_DIR/project_model_broker.py"
 chmod 700 "$INSTALL_DIR/project_model_broker.py"
+# Code alone is not a grant. Independent native review must first create
+# private profile records; no network, Blender or browser privilege is enabled
+# by copying these schema validators and the synthetic-only canary dispatcher.
+for module_file in application_modules.py module_catalog.py module_permissions.py application_module_profiles.py application_module_native.py application_module_dispatch.py browser_visual.py browser_visual_worker.mjs blender_inspection.py blender_edit.py mail_fixture.py; do
+  cp "$SCRIPT_DIR/$module_file" "$INSTALL_DIR/$module_file"
+  chmod 700 "$INSTALL_DIR/$module_file"
+done
 cp "$SCRIPT_DIR/v6_consolidate.py" "$INSTALL_DIR/v6_consolidate.py"
 cp "$SCRIPT_DIR/operator_stage.py" "$INSTALL_DIR/operator_stage.py"
 cp "$SCRIPT_DIR/operator_quiescence.py" "$INSTALL_DIR/operator_quiescence.py"
@@ -699,6 +706,12 @@ manifest.update({
     'project_model_protocol_sha256':sha256(os.path.join(install_dir,'project_model_protocol.py')),
     'project_model_profiles_sha256':sha256(os.path.join(install_dir,'project_model_profiles.py')),
     'project_model_broker_sha256':sha256(os.path.join(install_dir,'project_model_broker.py')),
+    **{name.replace('.','_')+'_sha256': sha256(os.path.join(install_dir,name)) for name in (
+      'application_modules.py', 'module_catalog.py', 'module_permissions.py', 'application_module_profiles.py', 'application_module_native.py',
+      'application_module_dispatch.py', 'browser_visual.py',
+      'browser_visual_worker.mjs', 'blender_inspection.py',
+      'blender_edit.py', 'mail_fixture.py'
+    )},
     'v6_consolidate_sha256':sha256(os.path.join(install_dir,'v6_consolidate.py')),
     'operator_stage_sha256':sha256(os.path.join(install_dir,'operator_stage.py')),
     'operator_quiescence_sha256':sha256(os.path.join(install_dir,'operator_quiescence.py')),

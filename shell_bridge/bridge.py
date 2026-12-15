@@ -270,31 +270,43 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
     model_control = req.get("local_model_control")
     evaluation = req.get("project_model_evaluation")
     binding = req.get("project_model_binding")
+    application = req.get("application_module")
     command = req.get("command")
     if binding is not None:
         from project_model_broker import validate_binding
         validate_binding(binding)
         if (type(trusted) is not dict or trusted.get("name") != "local-model"
                 or trusted.get("action") != "generate" or evaluation is not None
-                or proposal is not None or model_control is not None):
+                or proposal is not None or model_control is not None or application is not None):
             raise ValueError("project binding requires one exact local-model generation")
     if evaluation is not None:
         from project_model_broker import validate_evaluation
         if (proposal is not None or trusted is not None or command is not None
-                or model_control is not None or "stdin_b64" in req):
+                or model_control is not None or application is not None or "stdin_b64" in req):
             raise ValueError("project evaluation cannot contain executable instructions")
         validate_evaluation(evaluation)
         command = "advance reviewed offline project evaluation"
     elif model_control is not None:
-        if proposal is not None or trusted is not None or command is not None or "stdin_b64" in req:
+        if proposal is not None or trusted is not None or command is not None or application is not None or "stdin_b64" in req:
             raise ValueError("local-model control cannot contain executable instructions")
         validate_local_model_control(model_control)
         command = "request cancellation of exact local inference"
     elif proposal is not None:
-        if trusted is not None or command is not None or "stdin_b64" in req:
+        if trusted is not None or command is not None or application is not None or "stdin_b64" in req:
             raise ValueError("maintenance proposal cannot contain executable instructions")
         validate_maintenance_proposal(proposal)
         command = "advisory bridge update proposal"
+    elif application is not None:
+        from application_module_profiles import parse_operation
+        allowed_fields = {"protocol", "id", "cwd", "explanation",
+                          "timeout_seconds", "operation_id", "write_scope",
+                          "application_module"}
+        if set(req) - allowed_fields:
+            raise ValueError("application module request contains unexpected authority fields")
+        if trusted is not None or command is not None or "stdin_b64" in req:
+            raise ValueError("application module cannot contain executable instructions")
+        parse_operation(application)
+        command = "dispatch operator-reviewed typed application module"
     elif trusted is not None:
         if command is not None:
             raise ValueError("cannot combine trusted_operation with shell command")
@@ -336,14 +348,14 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
     if len(stdin) > max_stdin_bytes:
         raise ValueError("stdin is too large")
     write_scope = req.get("write_scope", "auto")
-    if (trusted is not None or proposal is not None or model_control is not None or evaluation is not None) and (write_scope != "auto" or stdin):
+    if (trusted is not None or proposal is not None or model_control is not None or evaluation is not None or application is not None) and (write_scope != "auto" or stdin):
         raise ValueError("trusted operations require auto scope and no arbitrary stdin")
     if write_scope not in WRITE_SCOPES:
         raise ValueError("write_scope must be auto, read_only, repository, or system")
     operation_id = req.get("operation_id")
     if operation_id is not None and (not isinstance(operation_id, str) or not ID_RE.fullmatch(operation_id)):
         raise ValueError("operation_id must be a stable lowercase ASCII identifier")
-    if (trusted is not None or proposal is not None or model_control is not None or evaluation is not None) and operation_id is None:
+    if (trusted is not None or proposal is not None or model_control is not None or evaluation is not None or application is not None) and operation_id is None:
         raise ValueError("trusted operations require a durable logical operation_id")
     return {
         "id": rid, "cwd": cwd, "command": command, "timeout": timeout, "stdin": stdin,
@@ -353,6 +365,7 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
         **({"local_model_control": model_control} if model_control is not None else {}),
         **({"project_model_evaluation": evaluation} if evaluation is not None else {}),
         **({"project_model_binding": binding} if binding is not None else {}),
+        **({"application_module": application} if application is not None else {}),
     }
 
 
@@ -1211,6 +1224,13 @@ def resolve_write_plan(request: dict, cfg: dict) -> dict:
     allowed_root = Path(cfg["allowed_root"]).expanduser().resolve()
     state_dir = Path(cfg["state_dir"]).expanduser().resolve()
     requested = request.get("write_scope", "auto")
+    if request.get("application_module") is not None:
+        from application_module_dispatch import preview
+        approval = preview(sys.modules[__name__], cfg,
+                           request["application_module"], request["timeout"], request["operation_id"])
+        return {"requested": requested, "effective": "application_module",
+                "write_roots": None, "read_roots": None, "allow_network": False,
+                "confirmation_category": None, "application_module_plan": approval}
     if request.get("project_model_evaluation") is not None:
         from project_model_broker import evaluation_plan
         return {"requested": requested, "effective": "project_model_evaluation",
@@ -2479,7 +2499,12 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 from local_model import MAX_CAPTURE_BYTES
                 model_capture = LocalModelStreamCapture(
                     request_dir / "model-stream.ndjson", min(max_output_bytes, MAX_CAPTURE_BYTES))
-            if write_plan.get("effective") == "project_model_evaluation":
+            if write_plan.get("effective") == "application_module":
+                from application_module_dispatch import execute
+                exec_result = execute(sys.modules[__name__], cfg,
+                                      v["application_module"], write_plan["application_module_plan"],
+                                      v["timeout"], v["operation_id"])
+            elif write_plan.get("effective") == "project_model_evaluation":
                 from project_model_broker import advance
                 project_plan = {key: write_plan[key] for key in
                                 ("project_model_evaluation", "project_policy_sha256",
@@ -3393,6 +3418,17 @@ def installed_build_identity() -> dict:
             "project_model_protocol_sha256": install / "project_model_protocol.py",
             "project_model_profiles_sha256": install / "project_model_profiles.py",
             "project_model_broker_sha256": install / "project_model_broker.py",
+            "module_catalog_py_sha256": install / "module_catalog.py",
+            "module_permissions_py_sha256": install / "module_permissions.py",
+            "application_modules_py_sha256": install / "application_modules.py",
+            "application_module_profiles_py_sha256": install / "application_module_profiles.py",
+            "application_module_dispatch_py_sha256": install / "application_module_dispatch.py",
+            "application_module_native_py_sha256": install / "application_module_native.py",
+            "browser_visual_py_sha256": install / "browser_visual.py",
+            "browser_visual_worker_mjs_sha256": install / "browser_visual_worker.mjs",
+            "blender_inspection_py_sha256": install / "blender_inspection.py",
+            "blender_edit_py_sha256": install / "blender_edit.py",
+            "mail_fixture_py_sha256": install / "mail_fixture.py",
             "v6_consolidate_sha256": install / "v6_consolidate.py",
             "operator_stage_sha256": install / "operator_stage.py",
             "operator_quiescence_sha256": install / "operator_quiescence.py",
@@ -3483,6 +3519,11 @@ def conversation_capabilities(cfg: dict) -> dict:
                     entry["preapproved_actions"] = list(entry["actions"])
             advertised.append(entry)
     try:
+        from application_module_dispatch import discover_profiles
+        module_capability = discover_profiles(sys.modules[__name__], cfg)
+    except (OSError, ValueError, TypeError, KeyError, ImportError):
+        module_capability = None
+    try:
         local_model_control_context(cfg)
         model_control_capability = {"schema": 1, "actions": ["cancel"],
                                     "exact_target_required": True, "server_stop_not_guaranteed": True}
@@ -3503,6 +3544,7 @@ def conversation_capabilities(cfg: dict) -> dict:
         "schema": 1,
         "advisory_only": True,
         **({"project_model_evaluations": project_capability} if project_capability else {}),
+        **({"application_modules": module_capability} if module_capability else {}),
         **({"maintenance_proposals": proposal_capability} if proposal_capability else {}),
         **({"local_model_controls": model_control_capability} if model_control_capability else {}),
         "raw_shell": ["read_only", "repository"],

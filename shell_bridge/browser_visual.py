@@ -6,7 +6,10 @@ command, browser options, executable path, credential or output path.
 """
 from __future__ import annotations
 
-from application_modules import Action, Module, ModuleError, exact_fields, text_field
+if __package__:
+    from .application_modules import Action, Module, ModuleError, exact_fields, text_field
+else:
+    from application_modules import Action, Module, ModuleError, exact_fields, text_field
 
 
 _ROLES = frozenset({"button", "checkbox", "link", "tab", "textbox"})

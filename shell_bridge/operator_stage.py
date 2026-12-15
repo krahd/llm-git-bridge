@@ -1480,6 +1480,19 @@ def project_model_native_review(home, cfg_path, cfg, action, spec, project_id, f
                 "release_commit": commit, "history_preserved": True}
 
 
+def application_module_native_review(home, cfg, action, fingerprint=None):
+    """Operator-only fixed synthetic canary profile, not agent enrolment."""
+    import bridge
+    from application_module_native import preview, apply
+    release = bridge.installed_build_identity()
+    need(release.get("build_code_integrity") == "matches_manifest",
+         "module profile review requires an intact running release")
+    if fingerprint is None:
+        return preview(bridge, cfg, home, action)
+    with v6.operator_mutation_guard(home):
+        return apply(bridge, cfg, home, action, fingerprint)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["preview", "stage", "qualify", "qualify-reviewed", "migrate-reviewed", "verify-reviewed",
@@ -1488,6 +1501,7 @@ def main(argv: list[str] | None = None) -> int:
                                             "prepare-preview", "prepare-reviewed",
                                             "local-model-profile-preview", "local-model-profile-apply",
                                             "project-model-profile-preview", "project-model-profile-apply",
+                                            "application-module-profile-preview", "application-module-profile-apply",
                                             "local-model-reconcile-preview", "local-model-reconcile-apply",
                                             "preview-update-proposal", "activation-preview", "activation-reviewed",
                                             "upgrade-reconcile-preview", "upgrade-reconcile-reviewed",
@@ -1571,6 +1585,15 @@ def main(argv: list[str] | None = None) -> int:
         need(bool(args.fingerprint) == applying, "exact native project profile review required")
         result = project_model_native_review(home, cfg_path, cfg, args.profile_action,
                                              args.project_spec, args.project_id, args.fingerprint)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    if args.command in ("application-module-profile-preview", "application-module-profile-apply"):
+        need(args.profile_action in ("enable", "disable"),
+             "exact native module action required")
+        applying = args.command.endswith("-apply")
+        need(bool(args.fingerprint) == applying,
+             "native application-module review fingerprint required")
+        result = application_module_native_review(home, cfg, args.profile_action, args.fingerprint)
         print(json.dumps(result, sort_keys=True))
         return 0
     if args.command in ("local-model-profile-preview", "local-model-profile-apply"):
