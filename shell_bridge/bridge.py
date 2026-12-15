@@ -298,6 +298,11 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
         command = "advisory bridge update proposal"
     elif application is not None:
         from application_module_profiles import parse_operation
+        allowed_fields = {"protocol", "id", "cwd", "explanation",
+                          "timeout_seconds", "operation_id", "write_scope",
+                          "application_module"}
+        if set(req) - allowed_fields:
+            raise ValueError("application module request contains unexpected authority fields")
         if trusted is not None or command is not None or "stdin_b64" in req:
             raise ValueError("application module cannot contain executable instructions")
         parse_operation(application)
