@@ -14,10 +14,11 @@ from application_modules import ModuleError, Registry, canonical
 from blender_edit import BLENDER_EDIT
 from blender_inspection import BLENDER_SCOPED
 from browser_visual import BROWSER_VISUAL
+from mail_fixture import MAIL_FIXTURE
 from module_permissions import ModuleIdentity, Operation
 
 
-APPLICATIONS = Registry((BLENDER_SCOPED, BLENDER_EDIT, BROWSER_VISUAL))
+APPLICATIONS = Registry((BLENDER_SCOPED, BLENDER_EDIT, BROWSER_VISUAL, MAIL_FIXTURE))
 _OPERATION_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
