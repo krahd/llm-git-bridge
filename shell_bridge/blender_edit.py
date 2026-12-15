@@ -12,7 +12,10 @@ import os
 from pathlib import Path
 import stat
 
-from application_modules import Action, Module, ModuleError, exact_fields, text_field
+if __package__:
+    from .application_modules import Action, Module, ModuleError, exact_fields, text_field
+else:
+    from application_modules import Action, Module, ModuleError, exact_fields, text_field
 
 
 def _transform(value: object) -> dict:
