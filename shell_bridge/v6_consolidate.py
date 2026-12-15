@@ -499,6 +499,7 @@ def verify_release(plan: dict) -> dict:
         "application_modules_py_sha256": "application_modules.py",
         "application_module_profiles_py_sha256": "application_module_profiles.py",
         "application_module_dispatch_py_sha256": "application_module_dispatch.py",
+        "application_module_native_py_sha256": "application_module_native.py",
         "browser_visual_py_sha256": "browser_visual.py",
         "browser_visual_worker_mjs_sha256": "browser_visual_worker.mjs",
         "blender_inspection_py_sha256": "blender_inspection.py",
