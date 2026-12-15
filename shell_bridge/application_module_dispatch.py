@@ -14,11 +14,11 @@ import json
 from pathlib import Path
 
 if __package__:
-    from .application_module_profiles import ModuleError, admit, parse_operation
+    from .application_module_profiles import ModuleError, admit, parse_operation, parse_record, _private_bytes, _directory, MAX_PROFILE
     from .application_modules import canonical
     from .mail_fixture import run_trusted
 else:
-    from application_module_profiles import ModuleError, admit, parse_operation
+    from application_module_profiles import ModuleError, admit, parse_operation, parse_record, _private_bytes, _directory, MAX_PROFILE
     from application_modules import canonical
     from mail_fixture import run_trusted
 
@@ -75,6 +75,48 @@ def _admit_for_release(bridge, cfg, operation):
                  release_worker_sha256=proof["worker_sha256"],
                  bridge_instance_id=cfg["bridge_instance_id"],
                  drive_root_folder_id=cfg["drive_root_folder_id"])
+
+
+def discover_profiles(bridge, cfg) -> dict | None:
+    """Advertise only independently enrolled, verified, executable actions.
+
+    Never expose the profile filename, loopback origin, scene identity, worker
+    path, process token, installed hash or a private resource root.
+    """
+    proof = release_evidence(bridge, cfg)
+    home = Path.home().resolve()
+    directory = home / ".config/local-executor-bridge/module-profiles"
+    if not directory.is_dir():
+        return None
+    _directory(directory, home, Path(cfg["allowed_root"]))
+    entries = sorted(directory.glob("*.json"))
+    if len(entries) > 16:
+        return None
+    advertised = []
+    for path in entries:
+        try:
+            raw = _private_bytes(path, MAX_PROFILE)
+            profile = parse_record(json.loads(raw))
+            if (path.name != profile["profile_id"] + ".json"
+                    or profile["source_commit"] != proof["commit"]
+                    or profile["worker_sha256"] != proof["worker_sha256"]
+                    or profile["bridge_instance_id"] != cfg["bridge_instance_id"]
+                    or profile["drive_root_folder_id"] != cfg["drive_root_folder_id"]
+                    or profile["module"] != "mail-fixture"):
+                continue
+            advertised.append({
+                "profile_id": profile["profile_id"],
+                "profile_sha256": _sha(raw),
+                "module": profile["module"],
+                "module_schema": profile["module_schema"],
+                "actions": list(profile["permitted_actions"]),
+                "approval": "operator-reviewed-project",
+                "effects": ["read"],
+            })
+        except (OSError, ModuleError, ValueError, TypeError, RecursionError):
+            continue
+    return {"schema": 1, "profiles": advertised,
+            "resource_checks": "at_admission"} if advertised else None
 
 
 def preview(bridge, cfg, operation, timeout: int) -> dict:
