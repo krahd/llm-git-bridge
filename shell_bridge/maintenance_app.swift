@@ -286,7 +286,8 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
             ("Cancel hold / restore service", #selector(resumeMaintenance)),
             ("Review proposed update", #selector(reviewLatestProposal)),
             ("Reconcile interrupted upgrade", #selector(reconcileUpgrade)),
-            ("Project model policy", #selector(projectModelPolicy))
+            ("Project model policy", #selector(projectModelPolicy)),
+            ("Application modules", #selector(applicationModules))
         ]
         for (i, item) in actions.enumerated() {
             let button = NSButton(title: item.0, target: self, action: item.1)
@@ -612,6 +613,46 @@ final class MaintenanceController: NSObject, NSApplicationDelegate, NSWindowDele
                     return
                 }
                 self.append("Local-model policy verified. The bridge will advertise only the current enrolled policy.")
+            }
+        }
+    }
+
+    @objc private func applicationModules() {
+        let choice = NSAlert()
+        choice.messageText = "Reviewed application-module enrolment"
+        choice.informativeText = "Enable or revoke only the built-in synthetic-mail test profile. This grants no real mail, browser, Blender, network or host access. Production modules require separately qualified workers and service identity."
+        choice.addButton(withTitle: "Review synthetic enrolment")
+        choice.addButton(withTitle: "Review revocation")
+        choice.addButton(withTitle: "Cancel")
+        let selection = choice.runModal()
+        let action: String
+        if selection == .alertFirstButtonReturn { action = "enable" }
+        else if selection == .alertSecondButtonReturn { action = "disable" }
+        else { return }
+        let args = ["--profile-action", action]
+        process(stageScript, ["application-module-profile-preview"] + args) { status, report in
+            guard status == 0, let data = report.data(using: .utf8),
+                  let value = ReleaseIdentity.json(data),
+                  value["kind"] as? String == "application_module_native_review",
+                  value["release_commit"] as? String == self.release.commit,
+                  value["action"] as? String == action,
+                  value["profile_id"] as? String == "synthetic-mail",
+                  let fingerprint = value["fingerprint"] as? String,
+                  ReleaseIdentity.hex(fingerprint, 64) else {
+                self.append("HOLD: no verified application module profile review.")
+                return
+            }
+            guard self.review("Apply exact synthetic application module policy?", report) else { return }
+            self.process(self.stageScript, ["application-module-profile-apply"] + args + ["--fingerprint", fingerprint]) { code, response in
+                guard code == 0, let bytes = response.data(using: .utf8),
+                      let applied = ReleaseIdentity.json(bytes),
+                      applied["status"] as? String == "application_module_profile_verified",
+                      applied["action"] as? String == action,
+                      applied["profile_id"] as? String == "synthetic-mail" else {
+                    self.append("HOLD: native module review could not be verified; reconcile before retry.")
+                    return
+                }
+                self.append("Synthetic module policy verified; existing request journals were preserved.")
             }
         }
     }
