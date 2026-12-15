@@ -91,6 +91,7 @@ class SyntheticModuleTests(unittest.TestCase):
     def test_no_mixed_authority_or_unkeyed_action(self):
         for extra in (
             {"command": "echo unsafe"}, {"stdin_b64": "YQ=="},
+            {"endpoint": "http://127.0.0.1:11434"},
             {"write_scope": "repository"}, {"write_scope": "system"},
             {"operation_id": None}, {"trusted_operation": {"name": "audit-helper", "action": "test"}},
             {"maintenance_proposal": {"schema": 1, "action": "propose-update"}},
