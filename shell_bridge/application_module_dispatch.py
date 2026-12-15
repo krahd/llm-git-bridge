@@ -15,11 +15,11 @@ from pathlib import Path
 
 if __package__:
     from .application_module_profiles import ModuleError, admit, parse_operation, parse_record, _private_bytes, _directory, MAX_PROFILE
-    from .application_modules import canonical
+    from .application_modules import canonical, strict_json
     from .mail_fixture import run_trusted
 else:
     from application_module_profiles import ModuleError, admit, parse_operation, parse_record, _private_bytes, _directory, MAX_PROFILE
-    from application_modules import canonical
+    from application_modules import canonical, strict_json
     from mail_fixture import run_trusted
 
 _RELEASE_FILES = (
@@ -97,7 +97,7 @@ def discover_profiles(bridge, cfg) -> dict | None:
     for path in entries:
         try:
             raw = _private_bytes(path, MAX_PROFILE)
-            profile = parse_record(json.loads(raw))
+            profile = parse_record(strict_json(raw))
             if (path.name != profile["profile_id"] + ".json"
                     or profile["source_commit"] != proof["commit"]
                     or profile["worker_sha256"] != proof["worker_sha256"]
