@@ -3413,6 +3413,8 @@ def installed_build_identity() -> dict:
             "project_model_protocol_sha256": install / "project_model_protocol.py",
             "project_model_profiles_sha256": install / "project_model_profiles.py",
             "project_model_broker_sha256": install / "project_model_broker.py",
+            "module_catalog_py_sha256": install / "module_catalog.py",
+            "module_permissions_py_sha256": install / "module_permissions.py",
             "application_modules_py_sha256": install / "application_modules.py",
             "application_module_profiles_py_sha256": install / "application_module_profiles.py",
             "application_module_dispatch_py_sha256": install / "application_module_dispatch.py",
