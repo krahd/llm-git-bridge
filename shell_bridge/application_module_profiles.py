@@ -129,15 +129,23 @@ class GrantedModule:
 
 
 def _directory(directory: Path, home: Path, allowed_root: Path) -> None:
-    directory = Path(directory)
-    home = Path(home).resolve()
+    # macOS temp homes may be provided through /var while resolve() yields
+    # /private/var. Accept that system-level alias, NEVER a symlink inside the
+    # reviewed owner's home directory.
+    original_home, original_directory = Path(home), Path(directory)
+    if (not original_home.is_absolute() or not original_directory.is_absolute()
+            or not original_directory.is_relative_to(original_home)):
+        raise ModuleError("module records are outside the agent-controlled root")
+    relative = original_directory.relative_to(original_home)
+    home = original_home.resolve()
+    directory = home.joinpath(relative)
     allowed_root = Path(allowed_root).resolve()
-    if (not directory.is_absolute() or not directory.is_relative_to(home)
+    if (directory != original_directory.resolve()
             or directory.is_relative_to(allowed_root)
             or allowed_root.is_relative_to(directory)):
         raise ModuleError("module records are outside the agent-controlled root")
     current = home
-    for part in directory.relative_to(home).parts:
+    for part in relative.parts:
         current = current / part
         info = current.lstat()
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
