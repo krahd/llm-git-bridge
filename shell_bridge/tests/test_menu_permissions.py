@@ -39,6 +39,8 @@ class PermissionTests(unittest.TestCase):
             self.assertIsNotNone(choice)
             pending = json.loads((self.root / 'pending' / (identifier + '.json')).read_bytes())
             self.assertIn(identifier, v6_consolidate.approval_activity(self.state, time.time())['unexpired'])
+            if choice == 'unavailable':
+                return 'launch_failed'
             bridge.menu_decide(self.root, identifier, pending['payload_sha256'], choice)
             with self.assertRaises(ValueError):
                 bridge.menu_decide(self.root, identifier, pending['payload_sha256'], 'allow')
@@ -87,6 +89,13 @@ class PermissionTests(unittest.TestCase):
         approvals = v6_consolidate.approval_activity(self.state, time.time())
         self.assertEqual(approvals['pending'], 1)
         self.assertEqual(approvals['unexpired'], [])
+
+    def test_closed_request_cannot_create_a_standing_rule(self):
+        self.assertFalse(self.submit(self.request('closed'), 'unavailable'))
+        pending = json.loads((self.root / 'pending/closed.json').read_bytes())
+        with self.assertRaisesRegex(ValueError, 'review changed or expired'):
+            bridge.menu_decide(self.root, 'closed', pending['payload_sha256'], 'temporary')
+        self.assertEqual(bridge.permission_rules(self.root), [])
 
     def test_trusted_actions_and_roots_are_distinct(self):
         request = dict(conversation_key='key', cwd=self.cwd, stdin=b'')

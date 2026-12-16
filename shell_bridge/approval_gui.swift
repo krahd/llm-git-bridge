@@ -247,6 +247,10 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
                   url.lastPathComponent == req.request_id + ".json"
             else { return nil }
             let decision = approvalRoot.appendingPathComponent("decisions/" + req.request_id + ".json")
+            if integratedMenu,
+               fm.fileExists(atPath: stateRoot.appendingPathComponent("requests/" + req.request_id + "/finished.json").path) {
+                return nil
+            }
             if let scope = req.scope_id,
                fm.fileExists(atPath: approvalRoot.appendingPathComponent("rules/" + scope + "/" + req.payload_sha256 + ".json").path) { return nil }
             return fm.fileExists(atPath: decision.path) ? nil : req

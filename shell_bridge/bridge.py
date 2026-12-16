@@ -1674,8 +1674,10 @@ def menu_decide(root, request_id, fingerprint, choice):
         raise ValueError('invalid decision')
     pending = load_json_bytes((root / 'pending' / (request_id + '.json')).read_bytes())
     now = time.time()
+    finished = root.parent.parent / 'requests' / request_id / 'finished.json'
     if (pending['payload_sha256'] != fingerprint or pending['request_id'] != request_id or
             not pending['created_at'] <= now < pending['expires_at'] or
+            os.path.lexists(finished) or
             (choice == 'temporary' and not pending['scope']['conversation'])):
         raise ValueError('review changed or expired')
     record = {key: pending[key] for key in ('request_id', 'payload_sha256', 'nonce', 'scope', 'scope_id')}
