@@ -200,7 +200,8 @@ exit 98
                         "unexpected native refusal")
             else:
                 raise RuntimeError("native startup accepted tampered artifact: "+artifact.name)
-            if artifact in (candidate_config, release / "operator_quiescence.py"):
+            if artifact in (candidate_config, release / "operator_quiescence.py", release / "project_model_protocol.py",
+                            release / "project_model_profiles.py", release / "project_model_broker.py"):
                 try:
                     stage.verify_bridge_menu(HOME, release, HEAD)
                 except stage.v6.Hold as exc:
@@ -212,8 +213,9 @@ exit 98
         stage.verify_native_stage(HOME,release,HEAD)
     new_cfg = json.loads(candidate_config.read_bytes())
     require(new_cfg["bridge_menu_schema"] == 1 and
+            new_cfg["conversation_permission_schema"] == 1 and
             new_cfg["operator_confirmation_mode"] == "reject",
-            "bridge menu did not retire command approval")
+            "integrated permissions or legacy rejection policy missing")
     operation = new_cfg["trusted_operations"]["conversation-workflows"]
     require(operation["executable"]==str(candidate_helper)
             and operation["executable_sha256"]==hashlib.sha256(candidate_helper.read_bytes()).hexdigest()

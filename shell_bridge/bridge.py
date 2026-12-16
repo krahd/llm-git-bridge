@@ -245,6 +245,30 @@ def validate_request_name(name: str) -> str:
     return rid
 
 
+def conversation_identity(req):
+    proof = req.get('conversation_proof')
+    if 'conversation_proof' not in req:
+        return None
+    if (not isinstance(proof, dict) or set(proof) != {'key', 'signature'} or
+            not isinstance(proof['key'], str) or not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/]{68}', proof['key']) or
+            not isinstance(proof['signature'], str) or len(proof['signature']) > 2048):
+        raise ValueError('invalid conversation proof')
+    payload = {key: value for key, value in req.items() if key != 'conversation_proof'}
+    with tempfile.TemporaryDirectory() as folder:
+        signers = Path(folder) / 'signers'
+        signature = Path(folder) / 'signature'
+        signers.write_text('conversation ' + proof['key'] + '\n', encoding='ascii')
+        signature.write_text(proof['signature'], encoding='ascii')
+        try:
+            subprocess.run(['/usr/bin/ssh-keygen', '-Y', 'verify', '-f', str(signers),
+                            '-I', 'conversation', '-n', 'bridge-request-v1', '-s', str(signature)],
+                           input=json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False).encode(),
+                           capture_output=True, timeout=5, check=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError('conversation signature verification failed') from exc
+    return sha256_bytes(proof['key'].encode())
+
+
 def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeout: int,
                      max_command_bytes: int = DEFAULT_MAX_COMMAND_BYTES,
                      max_stdin_bytes: int = DEFAULT_MAX_STDIN_BYTES) -> dict:
@@ -357,7 +381,13 @@ def validate_request(req: dict, request_name: str, allowed_root: Path, max_timeo
         raise ValueError("operation_id must be a stable lowercase ASCII identifier")
     if (trusted is not None or proposal is not None or model_control is not None or evaluation is not None or application is not None) and operation_id is None:
         raise ValueError("trusted operations require a durable logical operation_id")
+    identity = conversation_identity(req)
+    permission_requested = req.get("permission_requested", False)
+    if type(permission_requested) is not bool:
+        raise ValueError("permission_requested must be a boolean")
     return {
+        **({'conversation_key': identity} if identity else {}),
+        **({"permission_requested": True} if permission_requested else {}),
         "id": rid, "cwd": cwd, "command": command, "timeout": timeout, "stdin": stdin,
         "write_scope": write_scope, "explanation": explanation, "operation_id": operation_id,
         "trusted_operation": trusted,
@@ -928,7 +958,7 @@ def _model_gate_directory(cfg, *, create=True):
     return directory
 
 
-def _open_model_lock(path, *, create=False, shared=False):
+def _open_model_lock(path, *, create=False, shared=False, blocking=False):
     fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK |
                  (os.O_CREAT if create else 0), 0o600)
     try:
@@ -938,7 +968,8 @@ def _open_model_lock(path, *, create=False, shared=False):
                 or st.st_mode & 0o077 or st.st_nlink != 1
                 or (st.st_dev, st.st_ino) != (current.st_dev, current.st_ino)):
             raise ValueError("model operation lock is unsafe")
-        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        fcntl.flock(fd, flags if blocking else flags | fcntl.LOCK_NB)
         return os.fdopen(fd, "r+b")
     except BaseException:
         os.close(fd)
@@ -1493,7 +1524,8 @@ def operator_confirmation_mode(cfg: dict) -> str:
     if configured not in {"auto", "dialog", "reject", "off"}:
         raise ValueError("operator_confirmation_mode must be auto, dialog, reject, or off")
     if cfg.get("bridge_menu_schema") == 1:
-        return "reject"
+        return ("menu" if configured == "reject" and cfg.get("conversation_permission_schema") == 1
+                and sys.platform == "darwin" else "reject")
     if configured == "auto":
         return "dialog" if sys.platform == "darwin" else "reject"
     return configured
@@ -1589,8 +1621,77 @@ def launch_idle_approval_app(cfg: dict) -> str:
         return "launch_failed"
 
 
+def permission_context(request, plan, category, command):
+    key = request.get('conversation_key')
+    scope = {'conversation': key, 'directory': str(request['cwd']), 'category': category,
+             'effective': plan['effective'], 'roots': sorted(map(str, plan.get('write_roots') or [])),
+             'reads': sorted(map(str, plan.get('read_roots') or [])), 'network': plan.get('allow_network')}
+    if not key or plan.get('trusted_coordinator') or plan['effective'] == 'trusted_operation':
+        scope['exact_action'] = command
+        scope['input_sha256'] = sha256_bytes(request['stdin'])
+    return {'scope': scope, 'scope_id': sha256_bytes(json.dumps(scope, sort_keys=True).encode())}
+
+
+def menu_permission_root(cfg):
+    state = Path(cfg["state_dir"]).expanduser().resolve(strict=True)
+    allowed = Path(cfg["allowed_root"]).resolve(strict=True)
+    if state.is_relative_to(allowed) or allowed.is_relative_to(state):
+        raise ValueError("permission state overlaps the agent workspace")
+    root = state / "approvals/menu-v1"
+    if root.resolve() != root:
+        raise ValueError("permission directory is redirected")
+    ensure_directory_durable(root, mode=0o700, sync_existing=False)
+    info = root.lstat()
+    if root.resolve(strict=True) != root or not stat.S_ISDIR(info.st_mode) or (
+            info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise ValueError("permission directory is unsafe")
+    return root
+
+
+def permission_rules(root, scope_id=None):
+    now = time.time()
+    rules = []
+    directory = root / 'rules'
+    if scope_id:
+        directory = directory / scope_id
+    if not directory.exists():
+        return rules
+    paths = directory.glob('*.json') if scope_id else directory.glob('*/*.json')
+    for path in paths:
+        if (root / 'revoked' / path.name).exists():
+            continue
+        rule = load_json_bytes(path.read_bytes())
+        if (rule['scope_id'] != path.parent.name or rule['payload_sha256'] != path.stem or
+                rule['decision'] not in ('temporary', 'forever')):
+            raise ValueError('invalid saved permission')
+        if rule['decision'] == 'forever' or rule['decided_at'] <= now < rule['decided_at'] + 900:
+            rules.append(rule)
+    return sorted(rules, key=lambda rule: rule['decision'])
+
+
+def menu_decide(root, request_id, fingerprint, choice):
+    if not ID_RE.fullmatch(request_id) or choice not in ('allow', 'cancel', 'temporary', 'forever'):
+        raise ValueError('invalid decision')
+    pending = load_json_bytes((root / 'pending' / (request_id + '.json')).read_bytes())
+    now = time.time()
+    if (pending['payload_sha256'] != fingerprint or pending['request_id'] != request_id or
+            not pending['created_at'] <= now < pending['expires_at'] or
+            (choice == 'temporary' and not pending['scope']['conversation'])):
+        raise ValueError('review changed or expired')
+    record = {key: pending[key] for key in ('request_id', 'payload_sha256', 'nonce', 'scope', 'scope_id')}
+    record.update(protocol=1, kind='operator_approval_decision', decision=choice, decided_at=now)
+    data = json.dumps(record, sort_keys=True).encode()
+    path = root / 'decisions' / (request_id + '.json')
+    rule = root / 'rules' / pending['scope_id'] / (fingerprint + '.json')
+    if path.exists() or rule.exists():
+        raise ValueError('request already decided')
+    if choice in ('temporary', 'forever'):
+        path = rule
+    atomic_create(path, data)
+
+
 def request_operator_confirmation(*, request_id: str, cwd: Path, command: str, category: str,
-                                  cfg: dict, explanation: str) -> dict:
+                                  cfg: dict, explanation: str, context=None) -> dict:
     mode = operator_confirmation_mode(cfg)
     record = {"required": True, "category": category, "mode": mode, "approved": False}
     if mode == "off":
@@ -1606,11 +1707,22 @@ def request_operator_confirmation(*, request_id: str, cwd: Path, command: str, c
         return {**record, "message": "operator confirmation state directory is unavailable"}
     app_path = Path(cfg.get("operator_approval_app", Path(__file__).resolve().parent / "Local Executor Approval.app"))
     approval_root = state_dir / "approvals"
+    if mode == 'menu':
+        if not context:
+            return {**record, 'message': 'missing permission scope'}
+        approval_root = menu_permission_root(cfg)
+        rules = permission_rules(approval_root, context['scope_id'])
+        if rules:
+            rule = rules[0]
+            return {**record, 'approved': rule['decision'] == 'temporary',
+                    'permission_id': rule['payload_sha256'], 'message': 'Saved decision: ' + rule['decision']}
     pending_path = approval_root / "pending" / f"{request_id}.json"
     decision_path = approval_root / "decisions" / f"{request_id}.json"
     payload_hash = _approval_payload_hash(
         request_id=request_id, cwd=cwd, command=command, category=category, explanation=explanation
     )
+    if mode == 'menu':
+        payload_hash = sha256_bytes((payload_hash + context['scope_id'] + context['request_sha256']).encode())
     now = time.time()
     pending = _read_json_file(pending_path)
     if pending is not None:
@@ -1631,10 +1743,16 @@ def request_operator_confirmation(*, request_id: str, cwd: Path, command: str, c
             "cwd": str(cwd), "command": command,
             "explanation": explanation, "created_at": now, "expires_at": expires_at,
         }
-        _atomic_json(pending_path, pending)
+        if mode == 'menu':
+            pending.update(context)
+            atomic_create(pending_path, json.dumps(pending).encode())
+        else:
+            _atomic_json(pending_path, pending)
 
     def consume_decision() -> dict | None:
         decision = _read_json_file(decision_path)
+        if mode == 'menu' and decision is None:
+            decision = _read_json_file(approval_root / 'rules' / context['scope_id'] / (payload_hash + '.json'))
         if decision is None:
             return None
         if (decision.get("protocol") != 1 or decision.get("kind") != "operator_approval_decision" or
@@ -1642,6 +1760,11 @@ def request_operator_confirmation(*, request_id: str, cwd: Path, command: str, c
             decision.get("payload_sha256") != payload_hash):
             return {**record, "message": "operator approval decision failed request binding; request was not started"}
         value = decision.get("decision")
+        if mode == 'menu' and value == 'temporary':
+            return {**record, 'approved': True, 'permission_id': payload_hash,
+                    'message': 'operator approved this scope for 15 minutes'}
+        if mode == 'menu' and value == 'forever':
+            return {**record, 'message': 'operator denied this scope until revoked'}
         if value == "allow":
             return {**record, "approved": True, "message": "operator approved elevated request"}
         if value == "cancel":
@@ -1651,7 +1774,11 @@ def request_operator_confirmation(*, request_id: str, cwd: Path, command: str, c
     existing = consume_decision()
     if existing is not None:
         return existing
-    launched, message = _launch_operator_approval_helper(app_path, pending_path, decision_path)
+    if mode == 'menu':
+        launched = launch_idle_approval_app(cfg) == 'launch_requested'
+        message = 'verified bridge menu unavailable'
+    else:
+        launched, message = _launch_operator_approval_helper(app_path, pending_path, decision_path)
     if not launched:
         return {**record, "message": message}
     deadline = min(float(expires_at), time.time() + timeout)
@@ -2370,11 +2497,27 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
             "mode": "operator_installed_capability", "approved": True,
             "message": "exact non-mutating action preapproved by local operator",
         }
+    if (operator_confirmation_mode(cfg) == 'menu' and (v.get('conversation_key') or v.get('permission_requested'))
+            and write_plan['effective'] in ('repository', 'read_only')):
+        category = category or 'conversation_' + write_plan['effective']
+    permission = None
     if category is not None:
-        confirmation = request_operator_confirmation(
-            request_id=v["id"], cwd=v["cwd"], command=approval_command, category=category, cfg=cfg,
-            explanation=v.get("explanation"),
-        )
+        if operator_confirmation_mode(cfg) == 'menu':
+            permission = permission_context(v, write_plan, category, approval_command)
+            permission['request_sha256'] = request_sha
+            if v['stdin']:
+                approval_command += '\nStandard input (base64): ' + base64.b64encode(v['stdin']).decode()
+        try:
+            confirmation = request_operator_confirmation(
+                request_id=v["id"], cwd=v["cwd"], command=approval_command, category=category, cfg=cfg,
+                explanation=v.get("explanation"),
+                **({'context': permission} if permission else {}),
+            )
+        except (OSError, ValueError, KeyError):
+            if permission is None:
+                raise
+            confirmation = {"approved": False, "required": True, "mode": "menu",
+                            "category": category, "message": "Local permission state could not be verified"}
         if not confirmation["approved"]:
             result = result_envelope(v["id"], request_sha, "rejected", {
                 "cwd": str(v["cwd"]),
@@ -2464,10 +2607,22 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                 _persist_then_publish(result, local_result, finished_marker, name, cfg)
                 return
         try:
-            atomic_create(started_marker, json.dumps({
-                "request_sha256": request_sha,
-                "started_at": time.time(),
-            }, sort_keys=True).encode("utf-8"))
+            with ExitStack() as admission:
+                if permission:
+                    root = menu_permission_root(cfg)
+                    admission.enter_context(_open_model_lock(root / 'policy.lock', create=True, shared=True, blocking=True))
+                    rules = permission_rules(root, permission['scope_id'])
+                    grant = confirmation.get('permission_id')
+                    if ((rules and rules[0]['decision'] == 'forever') or
+                            (grant and not any(rule['payload_sha256'] == grant for rule in rules))):
+                        result = result_envelope(v['id'], request_sha, 'rejected', {
+                            'message': 'Permission denied, expired or revoked before admission'})
+                        _persist_then_publish(result, local_result, finished_marker, name, cfg)
+                        return
+                atomic_create(started_marker, json.dumps({
+                    "request_sha256": request_sha,
+                    "started_at": time.time(),
+                }, sort_keys=True).encode("utf-8"))
         except FileExistsError:
             # STARTED appeared after the earlier check: some other executor
             # admitted this request. Never run it a second time here.
@@ -2632,6 +2787,7 @@ def canonical_operation_payload(v: dict, cfg: dict) -> str:
     public = public_write_plan(plan)
     payload = {
         "cwd": str(v["cwd"]), "command": v["command"],
+        **({"conversation_key": v["conversation_key"]} if v.get("conversation_key") else {}),
         "stdin_sha256": sha256_bytes(v["stdin"]),
         "timeout": v["timeout"], "explanation": v["explanation"],
         "requested_scope": v["write_scope"], "effective_scope": public,

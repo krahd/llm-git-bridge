@@ -844,6 +844,9 @@ def verify_local_model_release(home, cfg_path, cfg):
          "current installed model capability differs from release")
     operation = bridge.registered_operation_from_config(cfg, "local-model", "status", root)
     _, profile, manifest = bridge.local_model_release_evidence(operation, cfg)
+    if cfg.get('bridge_menu_schema') == 1:
+        require_bridge_menu(home, cfg_path, cfg, v6.Host())
+        return profile, commit
     expected = Path(plan["release_dir"]) / (
         "Local Executor Maintenance.app/Contents/MacOS/local-executor-maintenance")
     lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
@@ -1136,6 +1139,7 @@ ACTIVATION_CONFIG_KEYS = frozenset({
     "operator_approval_app", "operator_approval_public_key", "operator_approval_public_key_sha256",
     "operator_confirmation_mode", "operator_confirmation_timeout_seconds",
     "bridge_menu_schema",
+    "conversation_permission_schema",
     "max_timeout_seconds", "rclone_timeout_seconds", "poll_seconds", "max_active_requests",
     "health_seconds", "max_request_bytes", "max_command_bytes", "max_stdin_bytes",
     "max_output_bytes", "wake_lease_enabled", "wake_grace_seconds", "trusted_operations",
@@ -1507,7 +1511,9 @@ def main(argv: list[str] | None = None) -> int:
                                             "upgrade-reconcile-preview", "upgrade-reconcile-reviewed",
                                             "bridge-update-preview", "bridge-update-apply",
                                             "bridge-update-auto", "bridge-update-policy",
-                                            "bridge-update-reconcile"])
+                                            "bridge-update-reconcile", "menu-permission"])
+    parser.add_argument('--request-id')
+    parser.add_argument('--decision', choices=('allow', 'cancel', 'temporary', 'forever', 'revoke'))
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
@@ -1545,6 +1551,21 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(q.reconcile_upgrade(home, args.expected, v6.Host(), args.fingerprint), sort_keys=True))
         return 0
     cfg_path, cfg = read_current_config(home)
+    if args.command == 'menu-permission':
+        import bridge
+        require_bridge_menu(home, cfg_path, cfg, v6.Host())
+        root = bridge.menu_permission_root(cfg)
+        need(args.fingerprint and re.fullmatch('[a-f0-9]{64}', args.fingerprint), 'missing review')
+        with bridge._open_model_lock(root / 'policy.lock', create=True):
+            if args.decision == 'revoke':
+                need(any(rule['payload_sha256'] == args.fingerprint for rule in bridge.permission_rules(root)),
+                     'permission has already expired or been lifted')
+                bridge.atomic_create(root / 'revoked' / (args.fingerprint + '.json'),
+                                     _canonical_json({'revoked': args.fingerprint}))
+            else:
+                need(args.request_id and args.decision, 'missing decision')
+                bridge.menu_decide(root, args.request_id, args.fingerprint, args.decision)
+        return 0
     if args.command == "bridge-update-policy":
         host = v6.Host()
         require_bridge_menu(home, cfg_path, cfg, host)

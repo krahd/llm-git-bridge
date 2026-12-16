@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -12,6 +13,45 @@ import operator_stage as stage
 
 
 class BridgeUpdateMenuTests(unittest.TestCase):
+    def test_reviewed_and_automatic_preparation_use_qualified_target(self):
+        self.cfg['operator_approval_app'] = str(self.home / 'installed/Local Executor Approval.app')
+        plan = {'release_dir': str(self.home / self.commit), 'release_commit': self.commit}
+        report = {'kind': 'maintenance_activation', 'commit': self.commit,
+                  'fingerprint': 'c' * 64, 'drain_supported': True}
+        target = SimpleNamespace(cfg=self.cfg)
+        with patch.object(stage, 'require_bridge_menu'), \
+             patch.object(stage, 'bridge_update_vault', return_value=self.vault), \
+             patch.object(stage, 'canonical_sha', return_value=self.commit), \
+             patch.object(stage, 'require_deployment_ci') as ci, \
+             patch.object(stage, 'bridge_update_plan', return_value=plan), \
+             patch.object(stage.v6, 'require_reconciled_runs'), \
+             patch.object(stage.v6, 'verify_single_owner'), \
+             patch.object(stage, 'stage'), patch.object(stage, 'qualify_reviewed') as qualify, \
+             patch.object(stage, 'read_current_config', return_value=(self.cfg_path, self.cfg)), \
+             patch.object(stage, 'activation_review', return_value=(report, None, target)):
+            for automatic in (False, True):
+                if automatic:
+                    stage.bridge_update_policy(self.home, self.cfg, 'automatic')
+                result = stage.prepare_bridge_update(self.home, self.cfg_path, self.cfg, None, None,
+                                                     automatic=automatic)
+                self.assertEqual(result, report)
+                ci.assert_called_with(self.commit)
+                qualify.assert_called_with(self.home, self.cfg, plan)
+            self.assertEqual(qualify.call_count, 2)
+            self.assertEqual(stage.prepare_bridge_update(self.home, self.cfg_path, self.cfg, None, None,
+                                                         automatic=True)['kind'], 'bridge_update_attempted')
+
+    def test_bootstrap_success_keeps_a_menu_and_review_follows_active_space(self):
+        source = (Path(__file__).resolve().parents[1] / 'approval_gui.swift').read_text()
+        present = source.split('private func presentUpdateReview(', 1)[1].split('private func cancelUpdateReview', 1)[0]
+        self.assertIn('.moveToActiveSpace', present)
+        self.assertIn('panel.hidesOnDeactivate = false', present)
+        self.assertIn('panel.orderFrontRegardless()', present)
+        self.assertIn('if success && self.bootstrapUpdate { self.startMenu() }', source)
+        startup = source.split('private func startMenu()', 1)[1].split('func menuWillOpen', 1)[0]
+        self.assertLess(startup.index('bootstrapUpdate = false'), startup.index('NSStatusBar.system.statusItem'))
+        self.assertIn('guard statusItem == nil', startup)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
