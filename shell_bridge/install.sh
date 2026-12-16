@@ -405,6 +405,7 @@ cfg.update({
  'max_stdin_bytes':1024*1024,'max_output_bytes':16*1024*1024,
  'operator_confirmation_mode':'reject',
  'bridge_menu_schema':1,
+ 'conversation_permission_schema':1,
  'operator_confirmation_timeout_seconds':cfg.get('operator_confirmation_timeout_seconds',300),
  'operator_approval_app': str(Path(install_dir)/'Local Executor Approval.app'),
  'wake_lease_enabled':cfg.get('wake_lease_enabled',True),

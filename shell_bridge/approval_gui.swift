@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import Foundation
 import Darwin
+import UniformTypeIdentifiers
 
 // Use global AppKit coordinates; displays can be left of or above the primary.
 struct ApprovalWindowPlacement {
@@ -56,6 +57,8 @@ struct ApprovalBuildReport {
 
 
 struct ApprovalRequest: Codable {
+    let scope_id: String?
+    let scope: PermissionScope?
     let `protocol`: Int
     let kind: String
     let request_id: String
@@ -66,6 +69,29 @@ struct ApprovalRequest: Codable {
     let payload_sha256: String
     let expires_at: Double
     let created_at: Double?
+}
+
+struct PermissionScope: Codable {
+    let conversation: String?
+    let directory: String
+    let effective: String
+    let category: String
+    let exact_action: String?
+    let roots: [String]
+    let reads: [String]
+    let network: Bool?
+
+    var description: String {
+        let subject = conversation ?? "Unsigned requests matching this exact action"
+        return "Conversation key: \(subject)\nDirectory: \(directory)\nScope: \(effective) · \(category)\nRead roots: \(reads.joined(separator: ", "))\nWrite roots: \(roots.joined(separator: ", "))\nNetwork: \(network == true ? "yes" : "no")\nApplies to: \(exact_action ?? "all commands in this scope and category")"
+    }
+}
+
+struct SavedPermission: Decodable {
+    let scope: PermissionScope
+    let decision: String
+    let decided_at: Double
+    let payload_sha256: String
 }
 
 private final class UpdateConsentButton: NSButton {
@@ -81,6 +107,7 @@ private final class UpdateConsentButton: NSButton {
 
 final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let approvalRoot: URL
+    private let stateRoot: URL
     private let helperPath: String
     private let pythonPath: String
     private let instanceLabel: String
@@ -88,7 +115,9 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let bridgeSourceCommit: String
     private let bridgeSourceUpdatedAt: String
     private let integratedMenu: Bool
-    private let bootstrapUpdate: Bool
+    private var bootstrapUpdate: Bool
+    private var permissionTimer: Timer?
+    private var pendingAction: [String]?
     private var updateBusy = false
     private var updatePanel: NSPanel?
     private var updateNotice: NSAlert?
@@ -118,7 +147,9 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         bridgeSourceUpdatedAt = info["BridgeSourceUpdatedAt"] as? String ?? ""
         integratedMenu = info["BridgeMenuSchema"] as? Int == 1
         bootstrapUpdate = CommandLine.arguments.dropFirst().elementsEqual(["--bootstrap-update"])
-        approvalRoot = URL(fileURLWithPath: root, isDirectory: true)
+        let directory = URL(fileURLWithPath: root, isDirectory: true)
+        stateRoot = directory.deletingLastPathComponent()
+        approvalRoot = integratedMenu ? directory.appendingPathComponent("menu-v1") : directory
         super.init()
     }
 
@@ -128,6 +159,12 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
             DispatchQueue.main.async { self.prepareUpdate(expected: self.bridgeSourceCommit) }
             return
         }
+        startMenu()
+    }
+
+    private func startMenu() {
+        guard statusItem == nil else { return }
+        bootstrapUpdate = false
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let iconURL = Bundle.main.url(forResource: "bridge-menubar", withExtension: "png"),
            let icon = NSImage(contentsOf: iconURL) {
@@ -144,6 +181,9 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         statusItem.menu = menu
         refresh()
         if integratedMenu {
+            permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                self?.pollPermissions()
+            }
             timer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in
                 self?.checkAutomaticUpdates()
             }
@@ -159,6 +199,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         // Capture the display of the actual click before submenu tracking or
         // activation can change the key window or move the pointer.
         if menu === self.menu { menuOpeningPoint = NSEvent.mouseLocation }
+        if integratedMenu { refreshBridgeMenu() }
     }
 
     private func targetScreen(at point: NSPoint) -> NSScreen? {
@@ -191,7 +232,6 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func pendingRequests() -> [ApprovalRequest] {
-        guard !integratedMenu else { return [] }
         let pending = approvalRoot.appendingPathComponent("pending", isDirectory: true)
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(at: pending, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) else { return [] }
@@ -207,6 +247,12 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
                   url.lastPathComponent == req.request_id + ".json"
             else { return nil }
             let decision = approvalRoot.appendingPathComponent("decisions/" + req.request_id + ".json")
+            if integratedMenu,
+               fm.fileExists(atPath: stateRoot.appendingPathComponent("requests/" + req.request_id + "/finished.json").path) {
+                return nil
+            }
+            if let scope = req.scope_id,
+               fm.fileExists(atPath: approvalRoot.appendingPathComponent("rules/" + scope + "/" + req.payload_sha256 + ".json").path) { return nil }
             return fm.fileExists(atPath: decision.path) ? nil : req
         }.sorted { ($0.created_at ?? 0) < ($1.created_at ?? 0) }
     }
@@ -219,6 +265,10 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func riskDescription(_ category: String) -> String {
         switch category {
+        case "conversation_read_only":
+            return "The conversation requests a read-only search or command in the displayed sandbox."
+        case "conversation_repository":
+            return "The conversation requests repository access. Check the writable roots and network setting."
         case "filesystem_delete":
             return "A file may be deleted permanently, including untracked work that Git cannot restore."
         case "filesystem_recursive_delete":
@@ -269,6 +319,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         Request: \(req.request_id)
         Scope / reason: \(req.category)
         Directory: \(req.cwd)
+        \(req.scope?.description ?? "")
         Payload SHA-256: \(req.payload_sha256)
         Expires: \(Date(timeIntervalSince1970: req.expires_at))
 
@@ -295,17 +346,27 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         scroll.documentView = contents
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Review high-impact action: " + instanceLabel
-        alert.informativeText = riskDescription(req.category) + " Inspect the exact command below before choosing Allow once."
+        let heading = req.category.hasPrefix("conversation_") ? "Bridge permission request" : "Review high-impact action"
+        alert.messageText = heading + " · " + instanceLabel
+        alert.informativeText = riskDescription(req.category) + " Review the scope and exact action before allowing."
         alert.accessoryView = scroll
         // Nonmodal: menu actions can always raise this review or reject a request.
-        alert.addButton(withTitle: "Reject")
+        if integratedMenu { alert.addButton(withTitle: "Deny once") }
+        else { alert.addButton(withTitle: "Reject") }
         alert.addButton(withTitle: "Review later")
         alert.addButton(withTitle: "Allow once")
+        var actions = [#selector(rejectReview(_:)), #selector(deferReview(_:)), #selector(allowReview(_:))]
+        if integratedMenu {
+            alert.addButton(withTitle: "Deny forever")
+            actions.append(#selector(denyForever))
+            if req.scope?.conversation != nil {
+                alert.addButton(withTitle: "Allow all in scope for 15 min")
+                actions.append(#selector(allowTemporarily))
+            }
+        }
         // runModal used to perform this layout implicitly. Nonmodal windows need it
         // before presentation so the entire command accessory is actually visible.
         alert.layout()
-        let actions = [#selector(rejectReview(_:)), #selector(deferReview(_:)), #selector(allowReview(_:))]
         for (button, action) in zip(alert.buttons, actions) {
             button.target = self
             button.action = action
@@ -313,6 +374,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         activeReview = alert
         activeRequest = req
+        alert.window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         positionWindow(alert.window, at: targetPoint)
         NSApp.activate(ignoringOtherApps: true)
         alert.window.initialFirstResponder = contents
@@ -354,8 +416,17 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         decideRequest(req, decision)
     }
 
+    @objc private func denyForever() {
+        if let request = activeRequest { decideRequest(request, "forever") }
+    }
+
+    @objc private func allowTemporarily() {
+        if let request = activeRequest, request.scope?.conversation != nil {
+            decideRequest(request, "temporary")
+        }
+    }
+
     private func decideRequest(_ req: ApprovalRequest, _ decision: String) {
-        guard !integratedMenu else { return }
         guard pendingRequests().contains(where: {
             $0.request_id == req.request_id && $0.payload_sha256 == req.payload_sha256
         }) else {
@@ -365,6 +436,16 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         guard decision != "allow" || reviewed[req.request_id] == req.payload_sha256 else {
             lastDecisionError = "Inspect the exact command before allowing"
             refresh(); return
+        }
+        if integratedMenu {
+            runBridgeUpdate(["menu-permission", "--request-id", req.request_id, "--fingerprint",
+                             req.payload_sha256, "--decision", decision]) { success, output in
+                if success {
+                    if self.activeRequest?.payload_sha256 == req.payload_sha256 { self.closeReview() }
+                    self.refresh()
+                } else { self.updateMessage("Permission decision failed", output) }
+            }
+            return
         }
         let pending = approvalRoot.appendingPathComponent("pending/" + req.request_id + ".json").path
         let out = approvalRoot.appendingPathComponent("decisions/" + req.request_id + ".json").path
@@ -404,7 +485,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func daemonBuildReport() -> String {
         let unavailable = "Daemon heartbeat: unavailable — running build unconfirmed"
-        let root = approvalRoot.deletingLastPathComponent()
+        let root = stateRoot
         let url = root.appendingPathComponent("health.json")
         let home = FileManager.default.homeDirectoryForCurrentUser
         guard root.path.hasPrefix(home.path + "/"), let resolved = realpath(root.path, nil) else { return unavailable }
@@ -519,7 +600,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func proposedUpdate() -> String? {
         // A display hint only. The independent controller verifies the exact
         // receipt, installed release and canonical CI before offering staging.
-        let url = approvalRoot.deletingLastPathComponent()
+        let url = stateRoot
             .appendingPathComponent("maintenance-proposals/latest.json")
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return nil }
@@ -618,7 +699,8 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
               URL(fileURLWithPath: pythonPath).resolvingSymlinksInPath().path == python,
               let runtime = read(URL(fileURLWithPath: python), limit: 128 * 1024 * 1024, system: true),
               sha(runtime) == manifest["maintenance_python_sha256"] as? String else { return nil }
-        for name in ["operator_stage", "operator_quiescence", "v6_consolidate", "bridge"] {
+        for name in ["operator_stage", "operator_quiescence", "v6_consolidate", "bridge", "local_model",
+                     "project_model_protocol", "project_model_profiles", "project_model_broker"] {
             guard let asset = read(base.appendingPathComponent(name + ".py"), limit: 1 << 20),
                   sha(asset) == manifest[name + "_sha256"] as? String else { return nil }
         }
@@ -628,11 +710,12 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func runBridgeUpdate(_ arguments: [String], completion: @escaping (Bool, String) -> Void) {
-        guard !updateBusy, let (python, base, invocation) = verifiedUpdateInvocation(arguments) else {
+        let isPermission = arguments.first == "menu-permission"
+        guard !updateBusy || isPermission, let (python, base, invocation) = verifiedUpdateInvocation(arguments) else {
             completion(false, "The exact bridge update controller or interpreter could not be verified.")
             return
         }
-        updateBusy = true
+        if !isPermission { updateBusy = true }
         if !bootstrapUpdate { refresh() }
         let home = NSHomeDirectory()
         DispatchQueue.global(qos: .userInitiated).async {
@@ -667,7 +750,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             let response = (succeeded, output)
             DispatchQueue.main.async {
-                self.updateBusy = false
+                if !isPermission { self.updateBusy = false }
                 if !self.bootstrapUpdate { self.refresh() }
                 completion(response.0, response.1)
             }
@@ -750,9 +833,13 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         panel.contentView?.addSubview(cancel)
         panel.contentView?.addSubview(accept)
         updatePanel = panel
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        panel.hidesOnDeactivate = false
+        panel.level = .floating
         NSApp.activate(ignoringOtherApps: true)
         positionWindow(panel, at: menuOpeningPoint ?? NSEvent.mouseLocation)
         panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
         panel.makeFirstResponder(text)
     }
 
@@ -765,6 +852,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         updatePanel?.orderOut(nil)
         updatePanel = nil
         approvedUpdate = nil
+        pendingAction = nil
     }
 
     @objc private func confirmUpdate(_ button: UpdateConsentButton) {
@@ -773,6 +861,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         var args = ["bridge-update-apply", "--expected", commit, "--fingerprint", fingerprint]
         if bootstrapUpdate { args.append("--bootstrap") }
         runBridgeUpdate(args) { success, output in
+            if success && self.bootstrapUpdate { self.startMenu() }
             self.updateMessage(success ? "Bridge updated" : "Bridge update paused", output)
         }
     }
@@ -852,6 +941,104 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    private func pollPermissions() {
+        let requests = pendingRequests()
+        if let current = activeRequest, !requests.contains(where: { $0.payload_sha256 == current.payload_sha256 }) {
+            closeReview()
+        }
+        statusItem.button?.title = requests.isEmpty ? "" : " \(requests.count)"
+        guard activeReview == nil, updatePanel == nil,
+              let request = requests.first(where: { foregrounded[$0.request_id] != $0.payload_sha256 }) else { return }
+        foregrounded[request.request_id] = request.payload_sha256
+        reviewRequest(requestID: request.request_id, payloadHash: request.payload_sha256, targetPoint: NSEvent.mouseLocation)
+    }
+
+    private func savedPermissions() -> NSMenu {
+        let submenu = NSMenu()
+        let files = FileManager.default
+        let root = approvalRoot.appendingPathComponent("rules")
+        let entries = files.enumerator(at: root, includingPropertiesForKeys: nil)
+        while let file = entries?.nextObject() as? URL {
+            guard file.pathExtension == "json",
+                  !files.fileExists(atPath: approvalRoot.appendingPathComponent("revoked/" + file.lastPathComponent).path),
+                  let data = try? Data(contentsOf: file),
+                  let rule = try? JSONDecoder().decode(SavedPermission.self, from: data) else { continue }
+            let expiry = Date(timeIntervalSince1970: rule.decided_at + 900)
+            if rule.decision == "temporary" && expiry <= Date() { continue }
+            let label = rule.decision == "temporary" ? "Allowed until " + DateFormatter.localizedString(from: expiry, dateStyle: .none, timeStyle: .medium) : "Denied forever"
+            let item = submenu.addItem(withTitle: label + " · " + rule.scope.category + " · " + rule.scope.directory,
+                                       action: #selector(reviewRule(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = rule
+        }
+        if submenu.items.isEmpty { submenu.addItem(disabledItem("No active permissions or denials")) }
+        return submenu
+    }
+
+    @objc private func reviewRule(_ sender: NSMenuItem) {
+        guard updatePanel == nil, let rule = sender.representedObject as? SavedPermission else { return }
+        pendingAction = ["menu-permission", "--decision", "revoke", "--fingerprint", rule.payload_sha256]
+        presentUpdateReview("\(sender.title)", detail: rule.scope.description + "\n\nLifting this rule restores review for future requests.",
+                            button: "Lift rule", action: #selector(confirmAction(_:)))
+    }
+
+    @objc private func confirmAction(_ button: UpdateConsentButton) {
+        guard button.trackingClick, let args = pendingAction else { return }
+        closeUpdateReview()
+        runBridgeUpdate(args) { success, output in
+            self.updateMessage(success ? "Bridge policy updated" : "Policy change paused", output)
+        }
+    }
+
+    private func previewModel(_ command: String, _ arguments: [String], _ kind: String) {
+        guard updatePanel == nil else { return }
+        runBridgeUpdate([command + "-preview"] + arguments) { success, output in
+            guard success, let value = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
+                  value["kind"] as? String == kind, value["release_commit"] as? String == self.bridgeSourceCommit,
+                  let fingerprint = value["fingerprint"] as? String,
+                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+                  let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) else {
+                self.updateMessage("Model review paused", output)
+                return
+            }
+            self.pendingAction = [command + "-apply"] + arguments + ["--fingerprint", fingerprint]
+            let notice = command == "local-model-profile" && arguments.last == "enable" ?
+                "Confirm the executable and installed models. Keep model tags fixed during inference. This permits bounded inference without repeated prompts. Prompts and results are journalled locally.\n\n" : ""
+            self.presentUpdateReview("Review model policy", detail: notice + String(decoding: data, as: UTF8.self),
+                                     button: "Apply review", action: #selector(self.confirmAction(_:)))
+        }
+    }
+
+    @objc private func enableModels() { previewModel("local-model-profile", ["--profile-action", "enable"], "local_model_profile_review") }
+    @objc private func disableModels() { previewModel("local-model-profile", ["--profile-action", "disable"], "local_model_profile_review") }
+    @objc private func reconcileModel() { previewModel("local-model-reconcile", [], "local_model_reconciliation_review") }
+    @objc private func enableProject() {
+        let picker = NSOpenPanel()
+        picker.message = "Choose the project evaluation specification"
+        if #available(macOS 11, *) { picker.allowedContentTypes = [.json] }
+        picker.begin { result in
+            guard result == .OK, let file = picker.url else { return }
+            self.previewModel("project-model-profile", ["--profile-action", "enable", "--project-spec", file.path], "project_model_native_review")
+        }
+    }
+    @objc private func disableProject() {
+        let alert = NSAlert()
+        alert.messageText = "Project identifier to revoke"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Review")
+        alert.addButton(withTitle: "Cancel")
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 90), styleMask: [.titled], backing: .buffered, defer: false)
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
+        alert.beginSheetModal(for: panel) { response in
+            panel.orderOut(nil)
+            if response == .alertFirstButtonReturn {
+                self.previewModel("project-model-profile", ["--profile-action", "disable", "--project-id", field.stringValue], "project_model_native_review")
+            }
+        }
+    }
+
     private func refreshBridgeMenu() {
         menu.autoenablesItems = false
         menu.removeAllItems()
@@ -864,6 +1051,19 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
             item.isEnabled = enabled
             menu.addItem(item)
         }
+        for request in pendingRequests() {
+            add("Review · " + short(request.explanation, 72), #selector(review(_:)))
+            menu.items.last?.representedObject = request.request_id
+        }
+        let rules = menu.addItem(withTitle: "Permissions and Denials", action: nil, keyEquivalent: "")
+        rules.submenu = savedPermissions()
+        menu.addItem(.separator())
+        add("Enroll Local Models…", #selector(enableModels), enabled: !updateBusy)
+        add("Disable Local Models…", #selector(disableModels), enabled: !updateBusy)
+        add("Reconcile Interrupted Inference…", #selector(reconcileModel), enabled: !updateBusy)
+        add("Enroll Project Model…", #selector(enableProject), enabled: !updateBusy)
+        add("Revoke Project Model…", #selector(disableProject), enabled: !updateBusy)
+        menu.addItem(.separator())
         add("Check for Updates…", #selector(checkForUpdates), enabled: !updateBusy)
         add("Recover Interrupted Update…", #selector(reviewInterruptedUpdate), enabled: !updateBusy)
         if updateMode == "automatic" {
