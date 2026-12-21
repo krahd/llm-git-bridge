@@ -158,11 +158,22 @@ proof against a dishonest producer. A filesystem receiver must not treat a
 partially written artifact without the final receipt as completed evidence.
 Do not accept artifact paths or browser options from mailbox parameters.
 
-The offline Node unit tests run through
-shell_bridge/tests/test_browser_visual_artifacts.py and
-shell_bridge/tests/browser_visual_artifacts.test.mjs. They prove the file
-contract, not that A Room Ahead has been tested through an installed
-ChatGPT-to-Mac browser module.
+The browser supervisor also has a separately implemented Python
+verify_visual_evidence(directory, artifact_root=...) receipt reader. It checks
+the complete private directory inventory, exact signed-off file names,
+single-link owner-private regular files, no-follow file-descriptor identity,
+capture dimensions, receipt counts and SHA-256 of every artifact. The Node
+producer and independent Python reader agree in disposable cross-language
+tests, and neither exposes local diagnostics in its returned metadata.
+Filesystem receipts are content-integrity evidence, not proof of an
+enrolled browser executable or of process identity.
+
+The offline Node and Python tests run through
+shell_bridge/tests/test_browser_visual_artifacts.py,
+shell_bridge/tests/browser_visual_artifacts.test.mjs and
+shell_bridge/tests/test_browser_visual_evidence_verify.py. They prove the
+local evidence contract, not that A Room Ahead has been tested through an
+installed ChatGPT-to-Mac browser module.
 
 ## Blender inspection
 
