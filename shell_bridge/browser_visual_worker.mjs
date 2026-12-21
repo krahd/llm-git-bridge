@@ -120,7 +120,7 @@ export async function runVisualCheck(browser, origin, plan) {
 // inside its independently approved artifact root and contain the browser.
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, open, readdir, realpath, unlink } from 'node:fs/promises';
+import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 
 const _pngMagic = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -184,13 +184,11 @@ export async function publishVisualEvidence(directory, evidence) {
     throw new Error('Browser diagnostics exceed approved budget');
   }
 
-  const created = [];
   async function writeVerified(name, bytes) {
     const path = join(directory, name);
     const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT |
                   fsConstants.O_EXCL | fsConstants.O_NOFOLLOW;
     const handle = await open(path, flags, 0o600);
-    created.push(path);
     try {
       await handle.writeFile(bytes);
       await handle.sync();
@@ -248,11 +246,9 @@ export async function publishVisualEvidence(directory, evidence) {
     try { await dirHandle.sync(); } finally { await dirHandle.close(); }
     return {...receipt, receipt_sha256: _sha256(raw)};
   } catch (error) {
-    // Only unlink files exclusively created by this call. Never erase a
-    // pre-existing directory, another operator's artifact or journal state.
-    for (const path of created.reverse()) {
-      try { await unlink(path); } catch { /* retain uncertain file */ }
-    }
+    // A failed write can have partial external effects. Preserve the private
+    // directory for native reconciliation; never unlink paths that might have
+    // changed since they were created or automatically replay the operation.
     throw error;
   }
 }
