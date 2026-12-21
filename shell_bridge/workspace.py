@@ -408,10 +408,23 @@ def _workspace_sandbox_profile(cwd: Path, temp_dir: Path) -> str:
     write_roots = [*roots, temp_dir.resolve()]
     clauses = " ".join(f'(subpath "{_sbpl_string(str(p))}")' for p in write_roots)
     read_clauses = " ".join(f'(subpath "{_sbpl_string(str(p))}")' for p in roots)
-    home = _sbpl_string(str(Path.home().resolve()))
+    home = Path.home().resolve()
+    # Node and other runtimes resolve their entrypoint one ancestor at a time.
+    # Allow stat/lstat only on the literal ancestors inside the denied home;
+    # their contents and directory listings remain unreadable. Roots already
+    # outside home need no exception to the surrounding allow-default policy.
+    ancestors = {parent for root in roots for parent in root.parents
+                 if parent.is_relative_to(home)
+                 and not any(parent.is_relative_to(allowed) for allowed in roots)}
+    metadata_clauses = " ".join(
+        f'(literal "{_sbpl_string(str(parent))}")'
+        for parent in sorted(ancestors, key=str))
+    metadata_grant = (f'(allow file-read-metadata {metadata_clauses})'
+                      if metadata_clauses else "")
     return (
         '(version 1)(allow default)(deny file-write*)(deny network*)'
-        f'(deny file-read* (subpath "{home}"))'
+        f'(deny file-read* (subpath "{_sbpl_string(str(home))}"))'
+        f'{metadata_grant}'
         f'(allow file-read* {read_clauses})'
         f'(allow file-write* (literal "/dev/null") {clauses})'
     )
