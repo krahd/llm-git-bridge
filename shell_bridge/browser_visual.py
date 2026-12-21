@@ -138,7 +138,7 @@ def verify_visual_evidence(directory: Path, *, artifact_root: Path) -> dict:
     first = directory.stat()
     receipt_raw = _visual_private_file(directory, "receipt.json", 65536)
     receipt = _visual_exact(strict_json(receipt_raw), {"schema", "kind", "captures", "diagnostics"})
-    if receipt["schema"] != 1 or receipt["kind"] != "browser_visual_evidence":
+    if type(receipt["schema"]) is not int or receipt["schema"] != 1 or receipt["kind"] != "browser_visual_evidence":
         raise ModuleError("unknown browser evidence receipt")
     captures = receipt["captures"]
     if type(captures) is not list or not 1 <= len(captures) <= 6:
@@ -178,7 +178,7 @@ def verify_visual_evidence(directory: Path, *, artifact_root: Path) -> dict:
     data = _visual_exact(strict_json(raw), {"errors", "blocked_requests"})
     if (type(data["errors"]) is not list or len(data["errors"]) != error_count
             or any(type(v) is not str or len(v) > 512 for v in data["errors"])
-            or data["blocked_requests"] != blocked):
+            or type(data["blocked_requests"]) is not int or data["blocked_requests"] != blocked):
         raise ModuleError("browser diagnostics do not match approved counts")
     if set(os.listdir(directory)) != expected:
         raise ModuleError("browser evidence directory contains unexpected files")
