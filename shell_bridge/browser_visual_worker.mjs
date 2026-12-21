@@ -120,7 +120,7 @@ export async function runVisualCheck(browser, origin, plan) {
 // inside its independently approved artifact root and contain the browser.
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, open, readFile, readdir, realpath, unlink } from 'node:fs/promises';
+import { lstat, open, readdir, realpath, unlink } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 
 const _pngMagic = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -197,11 +197,24 @@ export async function publishVisualEvidence(directory, evidence) {
     } finally {
       await handle.close();
     }
-    const st = await lstat(path);
-    if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid() ||
-        (st.mode & 0o077) !== 0 || st.size !== bytes.length ||
-        _sha256(await readFile(path)) !== _sha256(bytes)) {
-      throw new Error('Browser artifact write could not be verified');
+    // Reopen without following links; readFile(path) could otherwise follow a
+    // substituted symlink between a path check and the digest verification.
+    const verified = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    try {
+      const st = await verified.stat();
+      const named = await lstat(path);
+      const content = await verified.readFile();
+      const end = await verified.stat();
+      if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid() ||
+          (st.mode & 0o077) !== 0 || st.size !== bytes.length ||
+          named.dev !== st.dev || named.ino !== st.ino ||
+          end.dev !== st.dev || end.ino !== st.ino ||
+          end.size !== st.size || end.mtimeMs !== st.mtimeMs ||
+          _sha256(content) !== _sha256(bytes)) {
+        throw new Error('Browser artifact write could not be verified');
+      }
+    } finally {
+      await verified.close();
     }
   }
 
