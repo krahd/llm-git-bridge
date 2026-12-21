@@ -145,8 +145,9 @@ exclusively with owner-only permissions and verified against SHA-256; the
 manifest is written and synced last. The public return value contains only
 filenames, counts, dimensions, sizes and digests, **not** console strings or
 private absolute paths. A stale/nonempty, symlinked or nonprivate output
-directory is rejected. Ordinary failure attempts to remove only the exact
-files created by that call, without clearing a shared artifact root.
+directory is rejected. Failed or interrupted writes preserve any private
+partial files for independent native reconciliation. Reusing a nonempty
+directory is refused; no automatic cleanup or replay is authorised.
 
 This is **not a production browser supervisor or an enrolment grant**. The
 independent native controller must first resolve and pin the actual Node and
