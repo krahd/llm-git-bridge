@@ -135,6 +135,35 @@ enrolled origin. Its outputs are PNG bytes and bounded JavaScript diagnostics.
 The browser executable, process containment and artifact storage still need
 supervisor integration before the bridge can expose this module.
 
+## Private browser visual evidence receipts (source candidate)
+
+The Playwright runner has a bounded local artifact-publishing entry point,
+runVisualCheckToArtifacts(browser, origin, plan, directory). It runs the
+existing reviewed plan and records one to six PNG captures, local
+diagnostics.json, and a terminal receipt.json. Every output is written
+exclusively with owner-only permissions and verified against SHA-256; the
+manifest is written and synced last. The public return value contains only
+filenames, counts, dimensions, sizes and digests, **not** console strings or
+private absolute paths. A stale/nonempty, symlinked or nonprivate output
+directory is rejected. Ordinary failure attempts to remove only the exact
+files created by that call, without clearing a shared artifact root.
+
+This is **not a production browser supervisor or an enrolment grant**. The
+independent native controller must first resolve and pin the actual Node and
+Chromium binaries, local server/project identity, owner-private output root
+and operating-system process/network containment. It must also verify the
+reported output digests and own cancellation, process cleanup and recovery.
+The screenshot header check bounds dimensions; it is not a PNG decoder or
+proof against a dishonest producer. A filesystem receiver must not treat a
+partially written artifact without the final receipt as completed evidence.
+Do not accept artifact paths or browser options from mailbox parameters.
+
+The offline Node unit tests run through
+shell_bridge/tests/test_browser_visual_artifacts.py and
+shell_bridge/tests/browser_visual_artifacts.test.mjs. They prove the file
+contract, not that A Room Ahead has been tested through an installed
+ChatGPT-to-Mac browser module.
+
 ## Blender inspection
 
 `shell_bridge/blender_inspection.py` implements a bounded JSON socket client
