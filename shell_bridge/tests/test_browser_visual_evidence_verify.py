@@ -75,6 +75,24 @@ class BrowserVisualEvidenceVerification(unittest.TestCase):
         with self.assertRaises(ModuleError):
             self.verified()
 
+    def test_changed_diagnostics_are_rejected(self):
+        diagnostics = self.folder / "diagnostics.json"
+        data = json.loads(diagnostics.read_bytes())
+        data["errors"][0] = "silently changed"
+        diagnostics.write_text(json.dumps(data) + "\n")
+        diagnostics.chmod(0o600)
+        with self.assertRaises(ModuleError):
+            self.verified()
+
+    def test_boolean_receipt_schema_is_rejected(self):
+        receipt = self.folder / "receipt.json"
+        data = json.loads(receipt.read_bytes())
+        data["schema"] = True
+        receipt.write_text(json.dumps(data) + "\n")
+        receipt.chmod(0o600)
+        with self.assertRaises(ModuleError):
+            self.verified()
+
     def test_receipt_mismatch_is_rejected(self):
         receipt = self.folder / "receipt.json"
         data = json.loads(receipt.read_bytes())
