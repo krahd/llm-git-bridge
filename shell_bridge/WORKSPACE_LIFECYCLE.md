@@ -97,8 +97,9 @@ receipt is never eligible through this compatibility flag.
 
 ## Automatic worktree cleanup
 
-Cleanup starts **off**. Choose **Enable Automatic Worktree Cleanup…** in the
-installed bridge menu and click **Enable Cleanup**. The setting is separate
+Cleanup starts **on** when there is no saved preference. An explicit opt-out
+survives upgrades. To re-enable cleanup choose **Enable Automatic Worktree
+Cleanup…** and click **Enable Cleanup**. The setting is separate
 from automatic updates and bound to the local bridge and mailbox identity.
 Choose **Turn Off Automatic Worktree Cleanup** to revoke it. Quitting the
 menu suspends checks until it reopens. No additional LaunchAgent or external
@@ -106,10 +107,40 @@ scheduler is installed. Mailbox requests cannot select a checkout or opt in.
 
 The menu checks on enable, at startup and every 15 minutes while available.
 Each pass rotates through one candidate, so a blocked job cannot keep others
-from being checked. The menu shows the latest outcome. A checkout must be
+from being checked. The menu shows the latest outcome. An integrated checkout must be
 at least 14 days past integration, carry the bridge's exact lock and modern
 receipt, and match both its GitHub checkpoint and the verified integration
-on `origin/main`. Historical jobs without this evidence stay in place.
+on `origin/main`. Older integrated jobs without receipts stay in place.
+
+### Reviewing unfinished historical records
+
+The local operator can separately select up to 100 historical jobs for 30
+days. The private file `worktree-maintenance/historical-selection.json`
+under the operator support directory binds each exact job ID to the SHA-256
+of its saved job record and the current mailbox identity. Use
+`operator_retirement.historical_selection_bytes` to encode the reviewed
+digests and the operator's private file creation helper under the mutation
+guard. This file is local operator data. No mailbox request can create a
+selection. Removing the selection revokes the review. A changed job drops
+out of the selection. Disabling cleanup stops both kinds of checks.
+
+A selected historical job must have been idle for 30 days. Its exact GitHub
+branch must still match its local checkpoint. The bridge requires a nonempty
+change from the recorded base and the checkpoint itself on the first-parent
+history of GitHub main. A merge that only links the branch as a side parent
+is insufficient. Conflicts, interruptions, recorded failures, recent activity
+and ambiguous evidence block removal. Unlisted unfinished jobs stay in place.
+
+By default a checkout still at its starting commit stays in place, too.
+The operator can separately allow `allow_idle_duplicates` for the selected
+list. That permits releasing a verified unchanged checkout only if GitHub
+main also contains the starting commit. It says nothing about whether the
+task was completed. The bridge records `idle_duplicate` or
+`direct_main_checkpoint` with the previous job state and evidence. It
+marks the checkout retired and retains both branches and job history.
+It never creates an integration receipt for these jobs.
+
+### Shared preservation checks
 
 The bridge inspects tracked bytes and LFS content, Git settings and index
 flags, ignored and untracked files, open handles, and worktree registration.

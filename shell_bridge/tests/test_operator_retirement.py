@@ -46,7 +46,8 @@ class RetirementConsoleTests(unittest.TestCase):
         cfg = dict.fromkeys(console.stage.IDENTITY, "fixture")
         cfg["allowed_root"] = str(self.root)
         policy = console.stage.worktree_policy
-        self.assertEqual(policy(self.home, cfg), "off")
+        self.assertEqual(policy(self.home, cfg), "automatic")
+        policy(self.home, cfg, "off")
         console.stage.bridge_update_policy(self.home, cfg, "automatic")
         self.assertEqual(policy(self.home, cfg), "off")
         policy(self.home, cfg, "automatic")
