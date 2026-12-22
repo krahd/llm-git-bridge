@@ -33,10 +33,11 @@ class RetireTests(unittest.TestCase):
         guard.start(); quiet.start()
         self.addCleanup(guard.stop); self.addCleanup(quiet.stop)
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.seed = self.root / "seed"
         self.origin = self.root / "origin.git"
-        self.repo = self.root / "repo"
+        self.repo = self.root / "repos" / "repo"
+        self.repo.parent.mkdir()
         self.state = self.root / "state"
         run("git", "init", "-q", "-b", "main", str(self.seed))
         run("git", "-C", str(self.seed), "config", "user.name", "Test")
@@ -70,6 +71,88 @@ class RetireTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def _menu_pass(self, authorize=lambda: None, recheck=lambda: {"nonce": "fixed"}):
+        import operator_retirement as menu
+        from unittest.mock import MagicMock
+        # Mirror the production layout where the journal is outside the repository root.
+        home = self.root
+        ctl = MagicMock(home=home, root=self.repo.parent, state=self.state)
+        ctl.read_operation.return_value = None, {}, False
+        (menu.stage.operator_parent(ctl.home) / "worktree-maintenance").mkdir(exist_ok=True)
+        # Use a local bare remote for real ls-remote, fetch, ancestry and receipt checks.
+        import re
+        with patch.object(menu, "GITHUB_ORIGIN", re.compile(re.escape(str(self.origin)))), \
+             patch.object(ret, "_check_handles"), \
+             patch.object(menu, "_with_idle_pause", side_effect=lambda ctl, fn: fn(recheck)):
+            return menu.automatic_pass(ctl, authorize)
+
+    def test_menu_keeps_ignored_file_created_during_last_queue_check(self):
+        (self.repo / ".git/info/exclude").write_text("late\n")
+        def new_content():
+            (self.wt / "late").write_text("local only")
+            return {"nonce": "fixed"}
+        self.assertIn("Kept", self._menu_pass(recheck=new_content)["summary"])
+        self.assertEqual((self.wt / "late").read_text(), "local only")
+        self.assertNotIn("retirement_intent", w.load_job(self.state, self.job["job_id"]))
+
+    def test_apple_defaults_never_allow_unknown_origin_or_unexpected_helper(self):
+        apple = "file:/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig"
+        with patch.object(ret.platform, "system", return_value="Darwin"):
+            self.assertFalse(ret._apple_git_default("file:/tmp/gitconfig", "credential.helper", "osxkeychain"))
+            self.assertFalse(ret._apple_git_default(apple, "credential.helper", "!custom"))
+            self.assertFalse(ret._apple_git_default(apple, "core.hookspath", "hooks"))
+
+    def test_menu_verifies_gitlinks_without_retiring_populated_submodules(self):
+        link = self.wt / "empty-link"
+        link.mkdir()
+        w.git(self.wt, "update-index", "--add", "--cacheinfo",
+              "160000," + self.job["base_commit"] + ",empty-link")
+        w.git(self.wt, "commit", "-qm", "gitlink fixture")
+        self.assertGreater(ret._check_checkout(w, self.repo, self.wt, automatic=True)["tracked"], 0)
+        (link / "local").write_text("private data")
+        with self.assertRaises(w.WorkspaceError):
+            ret._check_checkout(w, self.repo, self.wt, automatic=True)
+
+    def test_menu_disables_hooks_without_trusting_repository_commands(self):
+        hook = self.repo / ".git/hooks/post-checkout"
+        hook.write_text("#!/bin/sh\\nexit 1\\n")
+        hook.chmod(0o700)
+        with patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.hooksPath",
+                        GIT_CONFIG_VALUE_0="/dev/null"):
+            self.assertEqual(ret._git_bytes(self.wt, "rev-parse", "--git-path", "hooks").strip(),
+                             b"/dev/null")
+            ret._review_git_configuration(w, self.wt, self.root)
+            w.git(self.repo, "config", "core.sshCommand", "unexpected")
+            with self.assertRaises(w.WorkspaceError):
+                ret._review_git_configuration(w, self.wt, self.root)
+
+    def test_menu_cleanup_real_git_removal_retains_recovery_refs(self):
+        result = self._menu_pass()
+        self.assertIn("Retired worktree", result["summary"])
+        self.assertFalse(self.wt.exists())
+        self.assertTrue(self.receipt.is_file())
+        self.assertTrue(w.load_job(self.state, self.job["job_id"])["worktree_released_at"])
+        self.assertEqual(w.git(self.repo, "rev-parse", self.job["branch"]).stdout.strip(),
+                         self.job["last_checkpoint"])
+        self.assertEqual(w._remote_ref(self.repo, "origin", self.job["branch"]),
+                         self.job["last_checkpoint"])
+
+    def test_menu_revocation_before_removal_keeps_checkout(self):
+        authorize = Mock(side_effect=[None, None, v6.Hold("consent withdrawn")])
+        self.assertIn("consent withdrawn", self._menu_pass(authorize)["summary"])
+        self.assertTrue(self.wt.exists())
+        self.assertNotIn("retirement_intent", w.load_job(self.state, self.job["job_id"]))
+
+    def test_menu_preserves_untracked_and_ignored_payloads(self):
+        for name in ("untracked", "ignored"):
+            path = self.wt / name
+            path.write_text("unique")
+            if name == "ignored":
+                (self.repo / ".git/info/exclude").write_text("ignored\n")
+            self.assertIn("Kept", self._menu_pass()["summary"])
+            self.assertEqual(path.read_text(), "unique")
+            path.unlink()
 
     def test_atomic_job_json_syncs_parent_directory(self):
         """A fsynced file without an fsynced rename is not a durable intent."""

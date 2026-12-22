@@ -89,19 +89,41 @@ receipt is never eligible through this compatibility flag.
   LFS availability; that must be assessed independently before purging any
   shared LFS store. This GC **never purges** the LFS store.
 - The worktree must have no open file handles according to `lsof`, and the
-  production bridge must be unloaded. Operator TTY and explicit matching job
-  confirmation are mandatory. Noncooperating user processes may still race;
+  production bridge must be unloaded. The emergency console requires a TTY
+  and explicit matching job confirmation. Noncooperating processes may race,
   there is no absolute protection against arbitrary local adversarial writes.
 - No `--force`, `rm -rf`, repository-wide GC, or remote branch deletion.
   Failures raise nonzero status; partial effects leave durable evidence.
 
-### Deferred and optional work
+## Automatic worktree cleanup
 
-No recurring destructive cleanup service is installed automatically. The safe
-read-only inventory can be checked periodically; operator retirement remains
-an explicit local maintenance step. The 88 historical integrated jobs are **age
-candidates**, not pre-authorised deletions. Legacy receipts, LFS remote
-availability and the safety of each worktree require individual scrutiny.
+Cleanup starts **off**. Choose **Enable Automatic Worktree Cleanup…** in the
+installed bridge menu and click **Enable Cleanup**. The setting is separate
+from automatic updates and bound to the local bridge and mailbox identity.
+Choose **Turn Off Automatic Worktree Cleanup** to revoke it. Quitting the
+menu suspends checks until it reopens. No additional LaunchAgent or external
+scheduler is installed. Mailbox requests cannot select a checkout or opt in.
+
+The menu checks on enable, at startup and every 15 minutes while available.
+Each pass rotates through one candidate, so a blocked job cannot keep others
+from being checked. The menu shows the latest outcome. A checkout must be
+at least 14 days past integration, carry the bridge's exact lock and modern
+receipt, and match both its GitHub checkpoint and the verified integration
+on `origin/main`. Historical jobs without this evidence stay in place.
+
+The bridge inspects tracked bytes and LFS content, Git settings and index
+flags, ignored and untracked files, open handles, and worktree registration.
+It skips populated submodules and nested repositories. Only empty gitlink
+directories and validated ignored Finder metadata are allowed as exceptions.
+Local extras stay in the worktree. Cleanup never purges backups or snapshots.
+
+After preflight, the bridge checks for idle admission, drains and pauses the
+single owner, then verifies the selected job and files again under the mailbox
+locks. A changed review, queued work or uncertain evidence blocks removal.
+It attempts to restore only its own pause on success or failure. If interrupted,
+use Local Executor Maintenance to inspect the hold and restore admission.
+An unresolved removal intent needs separate exact-job reconciliation.
+The timer cannot replay that removal or adopt another maintenance operation.
 
 On macOS, qualify source changes using both Python test suites, the native
 macOS CI lane, and the canonical
