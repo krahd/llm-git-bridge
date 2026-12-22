@@ -66,7 +66,14 @@ manual review. A failed automatic attempt is recorded against the target
 commit and is eligible for manual inspection and retry only. **Switch to
 Review Every Update** revokes standing authority for future restarts.
 
-Bridge 6.1 rejects ordinary requests that require command approval.
+The Bridge menu handles eligible requests before STARTED. Signed conversations
+can request one exact action. Approval expires with the reviewed request and
+never covers another request, even in the same conversation. Signed and unsigned
+requests can receive one-time approval or an exact-action denial until lifted.
+Old preview-only reusable grants are retained as evidence but cannot authorize
+execution. **Permissions and Denials** lists active denials.
+Lift a rule to restore review for future requests. Each decision and revocation
+is preserved. The legacy helper remains configured to reject.
 Repository and workspace scopes and explicitly preapproved fixed operations
 continue through their existing policy checks. Previous request journals,
 approval records, release bundles, and migration logs are preserved.

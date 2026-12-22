@@ -319,23 +319,36 @@ def journal_activity(state_dir: Path, *, ledger: bool = False) -> dict:
 
 def approval_activity(state_dir: Path, now: float) -> dict:
     out = {"pending": 0, "unexpired": [], "unverifiable": []}
-    pending = state_dir / "approvals" / "pending"
+    approvals = state_dir / 'approvals'
+    for directory in (approvals, approvals / 'menu-v1'):
+        if directory.is_symlink():
+            raise Hold(f'linked approval directory: {directory}')
+        _scan_pending(directory / 'pending', now, out, state_dir if directory != approvals else None)
+    return out
+
+
+def _scan_pending(pending, now, out, state_dir):
     if pending.is_symlink():
         raise Hold(f"linked approval directory: {pending}")
     if not pending.is_dir():
-        return out
+        return
     for path in sorted(pending.iterdir()):
         out["pending"] += 1
         try:
-            record = json.loads(_owned_regular(path, 1 << 18))
+            record = json.loads(_owned_regular(path, 8 << 20))
             expires = float(record["expires_at"])
             if record.get("request_id") != path.stem or not math.isfinite(expires):
                 raise ValueError("binding")
             if expires > now:
+                if state_dir is not None:
+                    finished = state_dir / "requests" / path.stem / "finished.json"
+                    if finished.exists():
+                        marker = json.loads(_owned_regular(finished))
+                        if record["request_sha256"] == marker.get("request_sha256"):
+                            continue
                 out["unexpired"].append(path.stem)
         except (OSError, ValueError, KeyError, TypeError, Hold):
             out["unverifiable"].append(path.name)
-    return out
 
 
 def _is_infrastructure(pid: int, daemon_pid: int, procs: dict) -> bool:
