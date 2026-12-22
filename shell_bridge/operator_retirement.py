@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Independent operator-local console for one exact, preserved workspace.
+"""Operator-local worktree retirement for the console and verified bridge menu.
 
-This is not a trusted mailbox operation and does not unload, restart,
-disable or install any service. The existing exact-job GC gate remains
-the only deletion mechanism. The independent native application can pass
+The persistent menu may pause and restore the owner under a local standing
+policy. The independent native maintenance application can pass
 a locally selected exact review, only as its direct verified child.
 The emergency interactive console takes no caller-supplied arguments.
 """
@@ -19,6 +18,7 @@ from pathlib import Path
 import pwd
 import re
 import sys
+import subprocess
 import time
 
 import operator_stage as stage
@@ -29,6 +29,7 @@ import workspace_retirement as ret
 LAUNCHER = "Retire One Workspace.command"
 MAX_RECORDS = 5000
 MAX_CANDIDATES = 100
+GITHUB_ORIGIN = re.compile(r"(?:https://github\.com/|git@github\.com:)[\w.-]+/[\w.-]+", re.ASCII)
 
 
 def require(ok: bool, reason: str) -> None:
@@ -135,7 +136,8 @@ def retirement_quiescence(home: Path, state: Path):
         yield recheck
 
 
-def candidates(home: Path, root: Path, state: Path, *, now: float | None = None) -> dict:
+def candidates(home: Path, root: Path, state: Path, *, now: float | None = None,
+               limit: int = MAX_CANDIDATES, historical=None) -> dict:
     """Read bounded private job metadata; age candidates are not deletion grants."""
     directory = state / "workspaces/jobs"
     stage._operator_owned_directory(home, directory, root)
@@ -157,27 +159,327 @@ def candidates(home: Path, root: Path, state: Path, *, now: float | None = None)
                         and item.name == jid + ".json" and repo.is_absolute()
                         and repo != root and repo.is_relative_to(root)
                         and ".." not in repo.parts, "invalid job identity")
-                if (job.get("state") != "integrated" or job.get("worktree_released_at")
-                        or job.get("retirement_intent")):
+                if job.get("worktree_released_at") or job.get("retirement_intent"):
+                    continue
+                digest = v6.sha256(raw)
+                if job.get("state") != "integrated":
+                    selected = (historical or {}).get(jid)
+                    if selected and digest == selected["job_sha256"] and isinstance(job.get("updated_at"), str):
+                        result.append({"job_id": jid, "repo": str(repo),
+                                       "updated_at": job["updated_at"], **selected})
                     continue
                 epoch = calendar.timegm(time.strptime(job["integrated_at"], "%Y-%m-%dT%H:%M:%SZ"))
                 if epoch > cutoff:
                     continue
                 require(repo.is_dir() and repo.resolve() == repo, "repository missing or redirected")
                 receipt = w._receipt_file(state, jid)
-                # No legacy override or interrupted-deletion recovery in
-                # this new workflow. Those remain separate operator procedures.
                 if not receipt.is_file() or receipt.is_symlink():
                     continue
                 result.append({"job_id": jid, "repo": str(repo),
-                               "integrated_at": job["integrated_at"],
-                               "job_sha256": v6.sha256(raw)})
+                               "integrated_at": job["integrated_at"], "job_sha256": digest})
             except (OSError, ValueError, TypeError, KeyError, v6.Hold):
                 invalid += 1
-    result.sort(key=lambda x: (x["integrated_at"], x["job_id"]))
-    return {"candidates": result[:MAX_CANDIDATES],
+    result.sort(key=lambda x: (x.get("integrated_at", x.get("updated_at")), x["job_id"]))
+    return {"candidates": result[:limit],
             "total": len(result), "invalid": invalid,
-            "truncated": len(result) > MAX_CANDIDATES}
+            "truncated": len(result) > limit}
+
+
+def historical_selection_bytes(cfg, jobs, *, allow_idle_duplicates=False):
+    """Encode an exact local review list. Does not write, opt in or retire anything."""
+    require(type(allow_idle_duplicates) is bool and type(jobs) is dict
+            and 0 < len(jobs) <= MAX_CANDIDATES, "invalid historical review list")
+    state = Path(cfg["state_dir"])
+    for jid, digest in jobs.items():
+        require(isinstance(jid, str) and ret.JOB_ID.fullmatch(jid)
+                and v6.sha256(ret._state_bytes(w, state, w.job_path(state, jid))) == digest,
+                "historical job changed since review")
+    return stage._canonical_json({
+        "schema": 1, "identity": {k: cfg[k] for k in stage.IDENTITY}, "created": int(time.time()),
+        "jobs": jobs, "allow_idle_duplicates": allow_idle_duplicates,
+    })
+
+
+def _historical_selection(ctl):
+    """Read a private, time-limited selection. Unlisted unfinished jobs are untouched."""
+    import operator_quiescence as q
+    path = stage.operator_parent(ctl.home) / "worktree-maintenance/historical-selection.json"
+    try:
+        raw = q.private_read(path, 32768)
+    except FileNotFoundError:
+        require(not os.path.lexists(path), "invalid historical selection")
+        return {}
+    doc = json.loads(raw, object_pairs_hook=stage._unique_object)
+    require(type(doc) is dict and set(doc) == {
+        "schema", "identity", "created", "jobs", "allow_idle_duplicates"
+    } and type(doc["schema"]) is int and doc["schema"] == 1
+        and doc["identity"] == {k: ctl.cfg[k] for k in stage.IDENTITY}
+        and type(doc["created"]) is int and type(doc["allow_idle_duplicates"]) is bool
+        and type(doc["jobs"]) is dict and 0 < len(doc["jobs"]) <= MAX_CANDIDATES
+        and all(ret.JOB_ID.fullmatch(jid) and isinstance(digest, str)
+                and re.fullmatch("[a-f0-9]{64}", digest) for jid, digest in doc["jobs"].items()),
+        "invalid or mismatched historical selection")
+    if not 0 <= time.time() - doc["created"] < 30 * 86400:
+        return {}
+    return {jid: {"job_sha256": digest, "selection_sha256": v6.sha256(raw),
+                  "allow_idle_duplicates": doc["allow_idle_duplicates"]}
+            for jid, digest in doc["jobs"].items()}
+
+
+def _historical_proof(job, repo, row, url):
+    """Verify direct delivery, never infer it from a side parent of a merge."""
+    cp, base = job["last_checkpoint"], job["base_commit"]
+    if cp == base:
+        require(row["allow_idle_duplicates"], "idle duplicate release not selected")
+        reason = "idle_duplicate"
+    else:
+        reason = "direct_main_checkpoint"
+    require(not os.path.lexists(repo / ".git/info/grafts") and
+            w.git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "false",
+            "incomplete or altered Git history")
+    tip = w._remote_ref(repo, url, "main")
+    require(ret.HASH.fullmatch(tip), "unknown GitHub main revision")
+    if w.git(repo, "cat-file", "-e", tip + "^{commit}", check=False).returncode:
+        w.git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+              "--no-auto-maintenance", url, "refs/heads/main")
+    w._verify_remote_branch(repo, url, job["branch"], cp)
+    require(w.git(repo, "merge-base", "--is-ancestor", cp, tip, check=False).returncode == 0,
+            "checkpoint absent from GitHub main")
+    if cp != base:
+        require(w.git(repo, "merge-base", "--is-ancestor", base, cp, check=False).returncode == 0
+                and cp in w.git(repo, "rev-list", "--first-parent", "--max-count=50000", tip).stdout.splitlines()
+                and w.git(repo, "rev-parse", base + "^{tree}").stdout.strip() !=
+                    w.git(repo, "rev-parse", cp + "^{tree}").stdout.strip(),
+                "checkpoint lacks direct delivery on main")
+    require(w._remote_ref(repo, url, "main") == tip, "canonical main moved")
+    return {"reason": reason, "previous_state": job["state"], "previous_update": job["updated_at"],
+            "main": tip, "checkpoint": cp, "selection_sha256": row["selection_sha256"],
+            "job_sha256": row["job_sha256"]}
+
+
+def _historical_admin(job, admin):
+    """Keep unique reflog entries and recent checkout activity out of automatic cleanup."""
+    cutoff = time.time() - ret.HISTORICAL_IDLE_DAYS * 86400
+    log = admin / "logs/HEAD"
+    for path in (admin / "index", admin / "HEAD", admin / "locked", log):
+        require(path.stat().st_mtime <= cutoff, "recent worktree activity")
+    require(log.stat().st_size < 1 << 20, "large checkout reflog")
+    known = {"0" * 40, job["base_commit"], job["last_checkpoint"]}
+    for entry in log.read_bytes().splitlines():
+        pair = entry.split(b" ", 2)
+        require(len(pair) == 3 and all(oid.decode("ascii") in known for oid in pair[:2]),
+                "additional local reflog history")
+    # FETCH_HEAD is per-worktree. Preserve its exact text in private audit evidence.
+    fetch = admin / "FETCH_HEAD"
+    if os.path.lexists(fetch):
+        raw = stage._private_evidence_bytes(fetch, 16384)
+        require(fetch.stat().st_mtime <= cutoff and all(
+            re.fullmatch(rb"[0-9a-f]{40}\t(not-for-merge)?\t[^\n]+", line)
+            for line in raw.splitlines()), "recent or unknown fetch metadata")
+        return raw.decode("utf-8")
+    return None
+
+
+def _selected_snapshot(state, row):
+    if "selection_sha256" in row:
+        return ret._historical_snapshot(w, state, row["job_id"], row["repo"])
+    return ret._snapshot(w, state, row["job_id"], row["repo"], ret.DEFAULT_RETENTION_DAYS, False)
+
+
+def _verified_admin(repo, wt, jid, historical):
+    admin = Path(os.fsdecode(ret._git_bytes(wt, "rev-parse", "--absolute-git-dir").strip()))
+    require(admin.resolve() == admin and admin.parent == repo / ".git/worktrees"
+            and (admin / "commondir").resolve() == admin / "commondir"
+            and (admin / "commondir").read_text().strip() == "../.."
+            and (wt / ".git").is_file() and not (wt / ".git").is_symlink()
+            and (admin / "gitdir").read_text().strip() == str(wt / ".git")
+            and (admin / "locked").read_text().strip() == "ChatGPT workspace " + jid,
+            "unexpected checkout registration or lock owner")
+    allowed = {
+        "commondir", "gitdir", "HEAD", "ORIG_HEAD", "COMMIT_EDITMSG",
+        "locked", "index", "logs", "refs",
+    }
+    if historical:
+        allowed.add("FETCH_HEAD")
+    require(all(not entry.is_symlink() and entry.name in allowed for entry in admin.iterdir())
+            and not any(p.is_file() or p.is_symlink() for p in (admin / "refs").rglob("*"))
+            and all(p.name == "HEAD" and not p.is_symlink() and p.is_file()
+                    for p in (admin / "logs").glob("*")),
+            "private worktree data or operation in progress")
+    return admin
+
+
+def _automatic_review(state, root, row, *, stopped):
+    """Check one immutable selection. Online preflight never changes repository refs."""
+    jid = row["job_id"]
+    require(v6.sha256(ret._state_bytes(w, state, w.job_path(state, jid))) == row["job_sha256"],
+            "worktree selection changed")
+    historical = "selection_sha256" in row
+    job, repo, wt = _selected_snapshot(state, row)
+    require(not job.get("retirement_intent") and repo.is_relative_to(root)
+            and repo != root and (repo / ".git").is_dir() and not (repo / ".git").is_symlink()
+            and wt.is_relative_to(root) and wt.resolve() == wt, "ineligible worktree location")
+    require(job.get("remote") == "origin" and job.get("target_branch") == "main"
+            and GITHUB_ORIGIN.fullmatch(job.get("remote_url", "")), "requires GitHub origin/main")
+    if not historical:
+        receipt = ret._state_json(w, state, w._receipt_file(state, jid))
+        require(receipt.get("legacy_unverified") is False and
+                ret.HASH.fullmatch(receipt.get("policy_revision") or "") and
+                re.fullmatch("[a-f0-9]{64}", receipt.get("policy_sha256") or ""),
+                "verified modern integration receipt required")
+    ret._review_git_configuration(w, repo, root)
+    ret._review_git_configuration(w, wt, root)
+    admin = _verified_admin(repo, wt, jid, historical)
+    url = w._fetch_target(job)
+    if historical:
+        proof = _historical_proof(job, repo, row, url)
+        tip = proof["main"]
+        proof["fetch_head"] = _historical_admin(job, admin)
+    else:
+        if not stopped:
+            stats = ret._check_checkout(w, repo, wt, allowed_root=root, automatic=True)
+        if stopped:
+            tip = ret._check_remote(w, state, job, repo, False, allowed_root=root)
+        else:
+            w._verify_remote_branch(repo, url, job["branch"], job["last_remote_checkpoint"])
+            tip = w._remote_ref(repo, url, "main")
+        commit = job["integration_commit"]
+        message = w.git(repo, "show", "-s", "--format=%B", commit).stdout.splitlines()
+        require("Bridge-Policy-Revision: " + receipt["policy_revision"] in message
+                and "Bridge-Policy-SHA256: " + receipt["policy_sha256"] in message
+                and w.git(repo, "rev-parse", commit + "^{tree}").stdout.strip() ==
+                receipt.get("candidate_tree"), "integration policy or tree mismatch")
+    if stopped or historical:
+        stats = ret._check_checkout(w, repo, wt, allowed_root=root, automatic=True,
+                                    historical=historical)
+    if stopped and historical:
+        w._verify_remote_branch(repo, url, job["branch"], proof["checkpoint"])
+        w._verify_remote_branch(repo, url, "main", tip)
+    ret._check_handles(w, wt)
+    ret._check_handles(w, admin)
+    identity = ret._review_identity(w, state, job, repo, wt, stats, tip, root)
+    if historical:
+        identity["historical_release"] = proof
+    return job, repo, wt, stats, identity
+
+
+def _resume_own_pause(ctl, nonce):
+    """Retry read-only health probes, never replay a service mutation."""
+    def ready():
+        try:
+            intent, _, _ = ctl.read_operation()
+            if not intent or intent["nonce"] != nonce:
+                return False
+            ctl.inspect("resume")
+            return True
+        except (OSError, ValueError, v6.Hold):
+            return False
+    v6.wait_until(ctl.host, ready, v6.HEALTH_WAIT_SECONDS, "cleanup resume review")
+    review = ctl.inspect("resume")
+    require(review["intent"]["nonce"] == nonce, "maintenance hold changed")
+    ctl.execute("resume", review["fingerprint"])
+
+
+def _with_idle_pause(ctl, action):
+    """The operator guard is held by the verified menu controller throughout."""
+    require(not ctl.clean_work(ctl.strict_census()[0])["queued"], "work queued")
+    review = ctl.inspect("pause")
+    require(review["step"] == "hold", "maintenance already underway")
+    hold = ctl.execute("pause", review["fingerprint"])
+    try:
+        def drained():
+            try:
+                return ctl.owner(hold_intent, True)[1] == "drained"
+            except v6.Hold:
+                return False
+        hold_intent, _, present = ctl.read_operation()
+        require(present and hold_intent and hold_intent["nonce"] == hold["nonce"],
+                "cleanup hold changed")
+        v6.wait_until(ctl.host, drained, v6.HEALTH_WAIT_SECONDS, "cleanup drain")
+        stop = ctl.inspect("pause")
+        require(stop["step"] == "stop" and stop["intent"] == hold_intent
+                and not stop["work"]["queued"], "work arrived or maintenance changed")
+        ctl.execute("pause", stop["fingerprint"])
+        with retirement_quiescence(ctl.home, ctl.state) as recheck:
+            return action(recheck)
+    finally:
+        _resume_own_pause(ctl, hold["nonce"])
+
+
+def automatic_pass(ctl, authorize):
+    """Check one candidate per menu tick. A held job cannot starve the rest."""
+    import operator_quiescence as q
+    authorize()
+    intent, _, present = ctl.read_operation()
+    require(not intent and not present, "Existing maintenance hold needs local review")
+    report = candidates(ctl.home, ctl.root, ctl.state, limit=MAX_RECORDS,
+                        historical=_historical_selection(ctl))
+    rows = report["candidates"]
+    if not rows:
+        return {"summary": "No eligible worktrees", "excluded": report["invalid"]}
+    cursor = stage.operator_parent(ctl.home) / "worktree-maintenance" / "cursor.json"
+    try:
+        last = json.loads(q.private_read(cursor, 4096))
+    except FileNotFoundError:
+        last = ""
+    require(isinstance(last, str), "invalid worktree cleanup cursor")
+    rows.sort(key=lambda row: row["job_id"])
+    row = next((row for row in rows if row["job_id"] > last), rows[0])
+    jid = row["job_id"]
+    w.atomic_json(cursor, jid)
+
+    def confirm_selection():
+        authorize()
+        if "selection_sha256" in row:
+            require(_historical_selection(ctl).get(jid, {}).get("selection_sha256") ==
+                    row["selection_sha256"], "historical selection revoked")
+        require(v6.sha256(ret._state_bytes(w, ctl.state, w.job_path(ctl.state, jid))) ==
+                row["job_sha256"], "worktree selection changed")
+
+    try:
+        with ret._retirement_job_lock(w, ctl.state, jid):
+            first = _automatic_review(ctl.state, ctl.root, row, stopped=False)
+            confirm_selection()
+
+            def retire(recheck):
+                job, repo, wt, stats, identity = _automatic_review(
+                    ctl.state, ctl.root, row, stopped=True)
+                require((job, repo, wt, stats, identity) == first,
+                        "worktree evidence changed while draining")
+                hold = recheck()
+                # The queue census may block on Drive. Check local files and
+                # the exact registration again after that round trip.
+                historical = identity.pop("historical_release", None)
+                require(_selected_snapshot(ctl.state, row) == (job, repo, wt)
+                        and ret._check_checkout(w, repo, wt, allowed_root=ctl.root, automatic=True,
+                                                historical=historical is not None) == stats
+                        and ret._review_identity(w, ctl.state, job, repo, wt, stats,
+                                                 identity["canonical_tip"], ctl.root) == identity,
+                        "local evidence changed during final queue check")
+                admin = _verified_admin(repo, wt, jid, historical is not None)
+                if historical is not None:
+                    require(_historical_admin(job, admin) == historical["fetch_head"],
+                            "worktree metadata changed")
+                ret._check_handles(w, admin)
+                ret._check_handles(w, wt)
+                ret._check_quiescent_state(w, ctl.state)
+                identity["maintenance_hold"] = hold
+                confirm_selection()
+                return ret._remove_verified(w, ctl.state, job, repo, wt, stats, identity,
+                                            False, historical=historical)
+
+            _with_idle_pause(ctl, retire)
+        return {"summary": "Retired worktree " + jid}
+    except (w.WorkspaceError, OSError, ValueError, KeyError, TypeError,
+            RuntimeError, subprocess.SubprocessError, v6.Hold) as exc:
+        # Never report an ambiguous service or removal state as an ordinary skip.
+        intent, _, present = ctl.read_operation()
+        if intent or present or ret._load_exact_job(w, ctl.state, jid).get("retirement_intent"):
+            raise v6.Hold("Review interrupted worktree maintenance for " + jid) from exc
+        # Avoid displaying remote command output or credentials in the menu.
+        reason = "Git verification unavailable" if "command failed" in str(exc) else (
+            str(exc) or type(exc).__name__).splitlines()[0][:140]
+        return {"summary": "Kept " + jid + " · " + reason}
 
 
 def choose(report: dict, output, input_) -> dict | None:

@@ -281,6 +281,11 @@ def create_job(args) -> dict:
     return job
 
 
+def _require_live_checkout(job):
+    if job.get("retirement_intent") or job.get("worktree_released_at") or job.get("state") == "retired":
+        raise WorkspaceError("workspace retired or retirement interrupted; preserve recovery references")
+
+
 def ensure_job(args) -> dict:
     state = state_root(args.state_dir)
     if not args.job_id:
@@ -289,6 +294,7 @@ def ensure_job(args) -> dict:
     if not path.exists():
         return create_job(args)
     job = load_job(state, args.job_id)
+    _require_live_checkout(job)
     repo = repo_root(Path(args.repo))
     resource = _safe_resource(args.resource)
     expected = {
@@ -408,10 +414,23 @@ def _workspace_sandbox_profile(cwd: Path, temp_dir: Path) -> str:
     write_roots = [*roots, temp_dir.resolve()]
     clauses = " ".join(f'(subpath "{_sbpl_string(str(p))}")' for p in write_roots)
     read_clauses = " ".join(f'(subpath "{_sbpl_string(str(p))}")' for p in roots)
-    home = _sbpl_string(str(Path.home().resolve()))
+    home = Path.home().resolve()
+    # Node and other runtimes resolve their entrypoint one ancestor at a time.
+    # Allow stat/lstat only on the literal ancestors inside the denied home;
+    # their contents and directory listings remain unreadable. Roots already
+    # outside home need no exception to the surrounding allow-default policy.
+    ancestors = {parent for root in roots for parent in root.parents
+                 if parent.is_relative_to(home)
+                 and not any(parent.is_relative_to(allowed) for allowed in roots)}
+    metadata_clauses = " ".join(
+        f'(literal "{_sbpl_string(str(parent))}")'
+        for parent in sorted(ancestors, key=str))
+    metadata_grant = (f'(allow file-read-metadata {metadata_clauses})'
+                      if metadata_clauses else "")
     return (
         '(version 1)(allow default)(deny file-write*)(deny network*)'
-        f'(deny file-read* (subpath "{home}"))'
+        f'(deny file-read* (subpath "{_sbpl_string(str(home))}"))'
+        f'{metadata_grant}'
         f'(allow file-read* {read_clauses})'
         f'(allow file-write* (literal "/dev/null") {clauses})'
     )
@@ -460,7 +479,8 @@ def exec_job(args) -> dict:
     lock = _lock(state / "workspaces" / "locks" / f"job-{args.job}.lock")
     try:
         job = load_job(state, args.job)
-        if job.get("state") == "integrated" or job.get("worktree_released_at"):
+        _require_live_checkout(job)
+        if job.get("state") == "integrated":
             raise WorkspaceError("job is already integrated or retired")
         wt = Path(job["worktree"])
         if not wt.is_dir():
@@ -510,6 +530,7 @@ def show_job(args) -> dict:
 
 
 def _ready_job_locked(args, state: Path, job: dict) -> dict:
+    _require_live_checkout(job)
     if job.get("state") == "integrated":
         raise WorkspaceError("already integrated; do not reset historical completion")
     wt=Path(job["worktree"])
@@ -538,7 +559,8 @@ def mark_reconciled(args) -> dict:
     lock = _lock(state / "workspaces" / "locks" / f"job-{args.job}.lock")
     try:
         job = load_job(state, args.job)
-        if job.get("state") == "integrated" or job.get("worktree_released_at"):
+        _require_live_checkout(job)
+        if job.get("state") == "integrated":
             raise WorkspaceError("integrated or retired workspace cannot be reconciled")
         repo = Path(job["repo"])
         git(repo, "fetch", "--prune", _fetch_target(job),
@@ -674,6 +696,7 @@ def _integrate_job_locked(args) -> dict:
     if job.get("state") == "integrated":
         # The historical receipt is durable even if later commits change content.
         return job
+    _require_live_checkout(job)
     existing = _find_existing_integration(state,job)
     if existing is not None:
         return existing
@@ -768,6 +791,7 @@ def finish_job(args) -> dict:
             if not receipt.exists():
                 raise WorkspaceError("integrated metadata lacks terminal receipt; recover before finish")
             return {"job":job,"receipt":json.loads(receipt.read_text("utf-8"))}
+        _require_live_checkout(job)
         existing=_find_existing_integration(state,job)
         if existing is not None:
             receipt=_receipt_file(state,args.job)

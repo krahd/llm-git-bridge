@@ -102,6 +102,25 @@ class QuiescenceTests(unittest.TestCase):
         self.host.launchctl.assert_not_called()
         self.assertFalse(self.ctl.marker.exists())
 
+    def test_menu_failure_restores_exact_owner_and_archives_once(self):
+        import operator_retirement as menu
+        from contextlib import nullcontext
+
+        def fail_after_stop(recheck):
+            self.assertEqual(self.host.launchctl_list(), {})
+            self.assertTrue(self.ctl.marker.exists())
+            raise ValueError("checkout changed")
+
+        with patch.object(menu, "retirement_quiescence", return_value=nullcontext(None)):
+            with self.assertRaisesRegex(ValueError, "checkout changed"):
+                menu._with_idle_pause(self.ctl, fail_after_stop)
+        self.assertEqual(self.host.launchctl_list(), {q.KEEPER: 124})
+        self.assertFalse(self.ctl.marker.exists())
+        self.assertFalse(self.ctl.active.exists())
+        self.assertEqual(len(list(self.ctl.vault.glob("completed-*/released.json"))), 1)
+        self.assertEqual([c.args[0] for c in self.host.launchctl.call_args_list],
+                         ["bootout", "bootstrap"])
+
     def test_stop_intent_is_not_replayed(self):
         self.hold()
         self.host.launchctl.side_effect = OSError("ambiguous stop")

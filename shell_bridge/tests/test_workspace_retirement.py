@@ -33,10 +33,11 @@ class RetireTests(unittest.TestCase):
         guard.start(); quiet.start()
         self.addCleanup(guard.stop); self.addCleanup(quiet.stop)
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.seed = self.root / "seed"
         self.origin = self.root / "origin.git"
-        self.repo = self.root / "repo"
+        self.repo = self.root / "repos" / "repo"
+        self.repo.parent.mkdir()
         self.state = self.root / "state"
         run("git", "init", "-q", "-b", "main", str(self.seed))
         run("git", "-C", str(self.seed), "config", "user.name", "Test")
@@ -70,6 +71,233 @@ class RetireTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def _menu_pass(self, authorize=lambda: None, recheck=lambda: {"nonce": "fixed"}):
+        import operator_retirement as menu
+        from unittest.mock import MagicMock
+        # Mirror the production layout where the journal is outside the repository root.
+        home = self.root
+        ctl = MagicMock(home=home, root=self.repo.parent, state=self.state, cfg=self._identity())
+        ctl.read_operation.return_value = None, {}, False
+        (menu.stage.operator_parent(ctl.home) / "worktree-maintenance").mkdir(exist_ok=True)
+        # Use a local bare remote for real ls-remote, fetch, ancestry and receipt checks.
+        import re
+        with patch.dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1"), \
+             patch.object(menu, "GITHUB_ORIGIN", re.compile(re.escape(str(self.origin)))), \
+             patch.object(ret, "_check_handles"), \
+             patch.object(menu, "_with_idle_pause", side_effect=lambda ctl, fn: fn(recheck)):
+            return menu.automatic_pass(ctl, authorize)
+
+    def _old_workspace(self, *, changed=False, link_only=False, state="active", idle=False):
+        import hashlib
+        import operator_retirement as menu
+
+        # Leave the unrelated integrated fixture inside its retention window.
+        w.atomic_json(w.job_path(self.state, self.job["job_id"]), self.job)
+        job = w.create_job(argparse.Namespace(state_dir=str(self.state), repo=str(self.repo),
+            resource="paper:old", remote="origin", target="main", job_id="old-job",
+            worktree_root=None, push_initial=True))
+        wt = Path(job["worktree"])
+        if changed:
+            (wt / "file.txt").write_text("historical work\n")
+            w._checkpoint(self.state, job, "deliver old work")
+            if link_only:
+                w.git(self.repo, "checkout", "-q", "--detach", job["base_commit"])
+                w.git(self.repo, "merge", "--no-ff", "-s", "ours", job["branch"], "-m", "link old history")
+                w.git(self.repo, "push", "origin", "HEAD:refs/heads/main")
+            else:
+                w.git(wt, "push", "origin", "HEAD:refs/heads/main")
+        job.update(created_at="2000-01-01T00:00:00Z", updated_at="2000-01-01T00:00:01Z", state=state)
+        path = w.job_path(self.state, job["job_id"])
+        w.atomic_json(path, job)
+        for directory in (wt, Path(w.git(wt, "rev-parse", "--absolute-git-dir").stdout.strip())):
+            for f in [directory, *directory.rglob("*")]:
+                os.utime(f, (950000000, 950000000))
+        selected = menu.stage.operator_parent(self.root) / "worktree-maintenance/historical-selection.json"
+        selected.parent.mkdir(mode=0o700, exist_ok=True)
+        raw = menu.historical_selection_bytes(
+            self._identity(), {job["job_id"]: hashlib.sha256(path.read_bytes()).hexdigest()},
+            allow_idle_duplicates=idle)
+        w.atomic_json(selected, json.loads(raw))
+        return wt, path, selected
+
+    def _identity(self):
+        import operator_retirement as menu
+        cfg = dict.fromkeys(menu.stage.IDENTITY, "fixture")
+        cfg.update(state_dir=str(self.state), allowed_root=str(self.repo.parent))
+        return cfg
+
+    def test_history_direct_delivery_keeps_branches_without_fabricating_integration(self):
+        wt, path, _ = self._old_workspace(changed=True)
+        before = json.loads(path.read_text())
+        self.assertIn("Retired worktree old-job", self._menu_pass()["summary"])
+        job = json.loads(path.read_text())
+        self.assertEqual(job["state"], "retired")
+        self.assertIsNone(job["integration_commit"])
+        self.assertFalse(w._receipt_file(self.state, "old-job").exists())
+        proof = job["retirement_audit"]["historical_release"]
+        self.assertEqual(proof["reason"], "direct_main_checkpoint")
+        self.assertEqual(proof["previous_state"], "active")
+        self.assertFalse(wt.exists())
+        self.assertEqual(w.git(self.repo, "rev-parse", before["branch"]).stdout.strip(), before["last_checkpoint"])
+        self.assertEqual(w._remote_ref(self.repo, "origin", before["branch"]), before["last_checkpoint"])
+        args = argparse.Namespace(state_dir=str(self.state), job="old-job", repo=str(self.repo))
+        for action in (w.exec_job, w.finish_job, w.ready_job, w.integrate_job, w.mark_reconciled):
+            with self.assertRaisesRegex(w.WorkspaceError, "retired"):
+                action(args)
+        self.assertEqual(w.lifecycle_status(args)["released"], 1)
+
+    def test_history_changed_remote_branch_keeps_checkout(self):
+        wt, path, _ = self._old_workspace(idle=True)
+        job = json.loads(path.read_text())
+        w.git(self.repo, "push", "origin", "--delete", job["branch"])
+        self.assertIn("Kept old-job", self._menu_pass()["summary"])
+        self.assertTrue(wt.exists())
+        self.assertEqual(json.loads(path.read_text()), job)
+
+    def test_history_final_lock_change_cannot_unlock_someone_elses_worktree(self):
+        wt, path, _ = self._old_workspace(idle=True)
+        def replace_lock():
+            w.git(self.repo, "worktree", "unlock", str(wt))
+            w.git(self.repo, "worktree", "lock", "--reason", "operator hold", str(wt))
+            return {"nonce": "fixed"}
+        self.assertIn("lock owner", self._menu_pass(recheck=replace_lock)["summary"])
+        self.assertTrue(wt.exists())
+        self.assertNotIn("retirement_intent", json.loads(path.read_text()))
+
+    def test_history_side_parent_is_not_delivery(self):
+        wt, path, _ = self._old_workspace(changed=True, link_only=True)
+        self.assertIn("lacks direct delivery", self._menu_pass()["summary"])
+        self.assertTrue(wt.exists())
+        self.assertEqual(json.loads(path.read_text())["state"], "active")
+
+    def test_history_conflicts_stay_even_for_direct_checkpoint(self):
+        wt, path, _ = self._old_workspace(changed=True, state="conflicted")
+        self.assertIn("conflicted", self._menu_pass()["summary"])
+        self.assertTrue(wt.exists())
+        self.assertEqual(json.loads(path.read_text())["state"], "conflicted")
+
+    def test_history_idle_permission_cannot_override_failure_or_interruption(self):
+        import hashlib
+        wt, path, selected = self._old_workspace(idle=True, state="interrupted")
+        self.assertIn("interrupted or failed", self._menu_pass()["summary"])
+        w.atomic_json(path, dict(json.loads(path.read_text()), state="ready", last_error="command exited 1"))
+        raw = json.loads(selected.read_text())
+        raw["jobs"]["old-job"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        w.atomic_json(selected, raw)
+        self.assertIn("interrupted or failed", self._menu_pass()["summary"])
+        self.assertTrue(wt.exists())
+        self.assertNotIn("retirement_intent", json.loads(path.read_text()))
+
+    def test_history_holds_replaced_repo_even_with_valid_job_digest(self):
+        wt, path, _ = self._old_workspace(changed=True)
+        with patch.object(w, "repo_root", return_value=self.seed):
+            self.assertIn("historical repository changed", self._menu_pass()["summary"])
+        self.assertTrue(wt.exists())
+        self.assertNotIn("retirement_intent", json.loads(path.read_text()))
+
+    def test_idle_duplicate_needs_explicit_selection_and_stays_distinct(self):
+        wt, path, selected = self._old_workspace(state="ready")
+        self.assertIn("idle duplicate release not selected", self._menu_pass()["summary"])
+        self.assertTrue(wt.exists())
+        w.atomic_json(selected, dict(json.loads(selected.read_text()), allow_idle_duplicates=True))
+        self.assertIn("Retired worktree old-job", self._menu_pass()["summary"])
+        job = json.loads(path.read_text())
+        self.assertEqual(job["retirement_audit"]["historical_release"]["reason"], "idle_duplicate")
+        self.assertIsNone(job["integration_commit"])
+        self.assertFalse(wt.exists())
+
+    def test_history_excludes_recent_activity_and_changed_selection(self):
+        wt, path, selected = self._old_workspace(idle=True)
+        (wt / "file.txt").touch()
+        self.assertIn("recent file activity", self._menu_pass()["summary"])
+        os.utime(wt / "file.txt", (950000000, 950000000))
+        def revoke():
+            selected.unlink()
+            return {"nonce": "fixed"}
+        self.assertIn("selection revoked", self._menu_pass(recheck=revoke)["summary"])
+        self.assertTrue(wt.exists())
+        self.assertNotIn("retirement_intent", json.loads(path.read_text()))
+
+    def test_history_stale_expired_or_mismatched_scope_cannot_select_job(self):
+        wt, path, selected = self._old_workspace(idle=True)
+        raw = json.loads(selected.read_text())
+        w.atomic_json(selected, dict(raw, identity={}))
+        with self.assertRaises(v6.Hold):
+            self._menu_pass()
+        w.atomic_json(selected, dict(raw, created=1))
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+        w.atomic_json(selected, raw)
+        w.atomic_json(path, dict(json.loads(path.read_text()), resource="replacement"))
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+        self.assertTrue(wt.exists())
+
+    def test_menu_keeps_ignored_file_created_during_last_queue_check(self):
+        (self.repo / ".git/info/exclude").write_text("late\n")
+        def new_content():
+            (self.wt / "late").write_text("local only")
+            return {"nonce": "fixed"}
+        self.assertIn("Kept", self._menu_pass(recheck=new_content)["summary"])
+        self.assertEqual((self.wt / "late").read_text(), "local only")
+        self.assertNotIn("retirement_intent", w.load_job(self.state, self.job["job_id"]))
+
+    def test_apple_defaults_never_allow_unknown_origin_or_unexpected_helper(self):
+        apple = "file:/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig"
+        with patch.object(ret.platform, "system", return_value="Darwin"):
+            self.assertFalse(ret._apple_git_default("file:/tmp/gitconfig", "credential.helper", "osxkeychain"))
+            self.assertFalse(ret._apple_git_default(apple, "credential.helper", "!custom"))
+            self.assertFalse(ret._apple_git_default(apple, "core.hookspath", "hooks"))
+
+    def test_menu_verifies_gitlinks_without_retiring_populated_submodules(self):
+        link = self.wt / "empty-link"
+        link.mkdir()
+        w.git(self.wt, "update-index", "--add", "--cacheinfo",
+              "160000," + self.job["base_commit"] + ",empty-link")
+        w.git(self.wt, "commit", "-qm", "gitlink fixture")
+        self.assertGreater(ret._check_checkout(w, self.repo, self.wt, automatic=True)["tracked"], 0)
+        (link / "local").write_text("private data")
+        with self.assertRaises(w.WorkspaceError):
+            ret._check_checkout(w, self.repo, self.wt, automatic=True)
+
+    def test_menu_disables_hooks_without_trusting_repository_commands(self):
+        hook = self.repo / ".git/hooks/post-checkout"
+        hook.write_text("#!/bin/sh\\nexit 1\\n")
+        hook.chmod(0o700)
+        with patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.hooksPath",
+                        GIT_CONFIG_VALUE_0="/dev/null"):
+            self.assertEqual(ret._git_bytes(self.wt, "rev-parse", "--git-path", "hooks").strip(),
+                             b"/dev/null")
+            ret._review_git_configuration(w, self.wt, self.root)
+            w.git(self.repo, "config", "core.sshCommand", "unexpected")
+            with self.assertRaises(w.WorkspaceError):
+                ret._review_git_configuration(w, self.wt, self.root)
+
+    def test_menu_cleanup_real_git_removal_retains_recovery_refs(self):
+        result = self._menu_pass()
+        self.assertIn("Retired worktree", result["summary"])
+        self.assertFalse(self.wt.exists())
+        self.assertTrue(self.receipt.is_file())
+        self.assertTrue(w.load_job(self.state, self.job["job_id"])["worktree_released_at"])
+        self.assertEqual(w.git(self.repo, "rev-parse", self.job["branch"]).stdout.strip(),
+                         self.job["last_checkpoint"])
+        self.assertEqual(w._remote_ref(self.repo, "origin", self.job["branch"]),
+                         self.job["last_checkpoint"])
+
+    def test_menu_revocation_before_removal_keeps_checkout(self):
+        authorize = Mock(side_effect=[None, None, v6.Hold("consent withdrawn")])
+        self.assertIn("consent withdrawn", self._menu_pass(authorize)["summary"])
+        self.assertTrue(self.wt.exists())
+        self.assertNotIn("retirement_intent", w.load_job(self.state, self.job["job_id"]))
+
+    def test_menu_preserves_untracked_and_ignored_payloads(self):
+        for name in ("untracked", "ignored"):
+            path = self.wt / name
+            path.write_text("unique")
+            if name == "ignored":
+                (self.repo / ".git/info/exclude").write_text("ignored\n")
+            self.assertIn("Kept", self._menu_pass()["summary"])
+            self.assertEqual(path.read_text(), "unique")
+            path.unlink()
 
     def test_atomic_job_json_syncs_parent_directory(self):
         """A fsynced file without an fsynced rename is not a durable intent."""

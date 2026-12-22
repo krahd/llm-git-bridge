@@ -1,7 +1,7 @@
 """Fail-closed local lifecycle inventory and exact-job retirement for bridge v6.
 
-NEVER callable by a remote bridge request. Deletion requires a local TTY,
-explicit job identity, an unloaded production LaunchAgent, and fresh checks.
+NEVER callable by a remote bridge request. Deletion requires local authority,
+exact job identity, an unloaded production LaunchAgent, and fresh checks.
 Receipts, local branches, remote checkpoint branches, and LFS objects survive.
 """
 from __future__ import annotations
@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 HASH = re.compile(r"[0-9a-f]{40}\Z")
@@ -27,6 +28,7 @@ LFS_POINTER = re.compile(
 )
 MAX_DS_STORE_BYTES = 16 * 1024 * 1024
 DEFAULT_RETENTION_DAYS = 14
+HISTORICAL_IDLE_DAYS = 30
 
 
 def _need(w, ok: bool, reason: str) -> None:
@@ -137,6 +139,20 @@ _LFS_COMMANDS = {
 }
 
 
+def _apple_git_default(origin: str, key: str, setting: str) -> bool:
+    # Apple Git 2.54 reports its bundled defaults as "unknown" scope.
+    # Never trust unknown scope in general or a redirected Xcode install.
+    if platform.system() != "Darwin" or (key, setting) not in {
+        ("credential.helper", "osxkeychain"), ("init.defaultbranch", "main")
+    }:
+        return False
+    path = Path("/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig")
+    if origin != "file:" + str(path) or path.resolve() != path:
+        return False
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+
+
 def _review_git_configuration(w, directory: Path, allowed_root: Path) -> str:
     """Inspect effective config without running repository-defined helpers."""
     raw = _git_bytes(directory, "config", "--null", "--show-origin", "--show-scope", "--list")
@@ -148,6 +164,10 @@ def _review_git_configuration(w, directory: Path, allowed_root: Path) -> str:
         scope, origin, value = (os.fsdecode(x) for x in entries[i:i+3])
         key, _, setting = value.partition("\n")
         key = key.lower()
+        if (scope, origin, key, setting) == ("command", "command line:", "core.hookspath", "/dev/null"):
+            continue  # The isolated menu controller forces hooks off for every Git command.
+        if scope == "unknown" and _apple_git_default(origin, key, setting):
+            scope = "system"
         _need(w, scope in ("local", "worktree", "global", "system")
               and origin.startswith("file:"), "unsupported Git configuration scope")
         if scope in ("global", "system"):
@@ -168,8 +188,10 @@ def _review_git_configuration(w, directory: Path, allowed_root: Path) -> str:
             continue
         if scope in ("local", "worktree"):
             safe = (key in _LOCAL_GIT_KEYS or
+                    (setting == "basic" and re.fullmatch(
+                        r"lfs\.https://github\.com/[a-z0-9_.-]+/[a-z0-9_.-]+/info/lfs\.access", key)) or
                     re.fullmatch(r"remote\.[a-z0-9_.-]+\.(url|pushurl|fetch|push|tagopt|prune|prunetags|gh-resolved)", key) or
-                    re.fullmatch(r"branch\.[^.\n]+(?:\.[^.\n]+)*\.(remote|merge|rebase|pushremote|vscode-merge-base)", key))
+                    re.fullmatch(r"branch\.[^.\n]+(?:\.[^.\n]+)*\.(remote|merge|rebase|pushremote|vscode-merge-base|github-pr-base-branch|github-pr-owner-number)", key))
             _need(w, bool(safe), "unreviewed repository Git configuration; preserve checkout")
     hook_raw = _git_bytes(directory, "rev-parse", "--git-path", "hooks").strip()
     hook_path = Path(os.fsdecode(hook_raw))
@@ -210,7 +232,8 @@ def _safe_finder_xattrs(w, path: Path) -> None:
         raise w.WorkspaceError("extended-attribute inspection unsupported")
 
 
-def _check_checkout(w, repo: Path, wt: Path, *, allowed_root: Path | None = None) -> dict:
+def _check_checkout(w, repo: Path, wt: Path, *, allowed_root: Path | None = None,
+                    automatic: bool = False, historical: bool = False) -> dict:
     """Review all ignored files and tracked content, including hydrated LFS.
 
     Plain Git `status` cannot see ignored payloads, hidden skip-worktree flags,
@@ -230,7 +253,12 @@ def _check_checkout(w, repo: Path, wt: Path, *, allowed_root: Path | None = None
             mode, oid, stage = header.split(b" ")
         except ValueError as exc:
             raise w.WorkspaceError("invalid Git index record") from exc
-        _need(w, mode in (b"100644", b"100755", b"120000") and stage == b"0" and
+        valid_mode = mode in (b"100644", b"100755", b"120000")
+        if automatic and mode == b"160000":
+            submodule = wt / os.fsdecode(path)
+            valid_mode = (submodule.resolve() == submodule and submodule.is_dir()
+                          and not any(submodule.iterdir()))
+        _need(w, valid_mode and stage == b"0" and
               HASH.fullmatch(oid.decode("ascii")) is not None,
               "unsupported Git index mode (submodules/sparse stage included)")
         entries.append((mode, oid.decode("ascii"), path))
@@ -281,6 +309,25 @@ def _check_checkout(w, repo: Path, wt: Path, *, allowed_root: Path | None = None
     lfs_bytes = 0
     deferred_lfs = 0
     for (mode, blob, rel), filt in zip(entries, filters):
+        if automatic and mode == b"160000":
+            _need(w, filt != b"lfs", "unexpected filter on gitlink")
+            continue
+        if automatic and filt != b"lfs":
+            path = wt / os.fsdecode(rel)
+            st = path.lstat()
+            if mode == b"120000":
+                _need(w, stat.S_ISLNK(st.st_mode), "symlink changed")
+                raw = os.fsencode(os.readlink(path))
+                digest = hashlib.sha1(b"blob %d\0" % len(raw) + raw)
+            else:
+                _need(w, stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                      and bool(st.st_mode & 0o100) == (mode == b"100755"),
+                      "file type or executable mode changed")
+                digest = hashlib.sha1(b"blob %d\0" % st.st_size)
+                with path.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1 << 20), b""):
+                        digest.update(chunk)
+            _need(w, digest.hexdigest() == blob, "tracked bytes differ from Git blob")
         if filt != b"lfs":
             continue
         _need(w, mode in (b"100644", b"100755"), "symlink with Git LFS filter")
@@ -310,18 +357,95 @@ def _check_checkout(w, repo: Path, wt: Path, *, allowed_root: Path | None = None
             _hash_file(w, object_file, expected_sha, expected_size)
             lfs_bytes += expected_size
         lfs_count += 1
+    # Git may omit embedded repositories or hidden untracked paths. Require
+    # the actual files to match the complete index plus verified Finder data.
+    if automatic:
+        def normalized(name):
+            return unicodedata.normalize("NFC", os.fsdecode(name))
+        expected = {normalized(path) for mode, _, path in entries if mode != b"160000"}
+        expected.update(normalized(name) for name in names)
+        expected.add(".git")
+    idle_cutoff = time.time() - HISTORICAL_IDLE_DAYS * 86400
     root_dev = wt.stat().st_dev
     def walk_error(exc: OSError) -> None:
         raise w.WorkspaceError("cannot inspect complete worktree") from exc
     for current, directories, files in os.walk(wt, followlinks=False, onerror=walk_error):
+        if automatic:
+            for name in files:
+                path = Path(current) / name
+                rel = normalized(path.relative_to(wt))
+                st = path.lstat()
+                _need(w, not historical or st.st_mtime <= idle_cutoff, "recent file activity")
+                _need(w, rel in expected and st.st_dev == root_dev,
+                      "unaccounted file or mounted content")
+                expected.remove(rel)
         for name in directories:
+            _need(w, not automatic or name.lower() != ".git", "nested repository")
             p = Path(current) / name
             st = p.lstat()
+            _need(w, not historical or st.st_mtime <= idle_cutoff, "recent directory activity")
             _need(w, stat.S_ISDIR(st.st_mode) and st.st_dev == root_dev,
                   "nested mount or directory symlink")
+    _need(w, not automatic or not expected, "missing checkout files")
     return {"tracked": len(entries), "ignored": len(names), "lfs_objects": lfs_count,
             "lfs_pointer_only": deferred_lfs, "verified_lfs_bytes": lfs_bytes,
             "ignored_content_sha256": ignored_digest.hexdigest()}
+
+
+def _registered_checkout(w, repo, job):
+    job_id, cp, branch = job["job_id"], job["last_checkpoint"], job["branch"]
+    _need(w, w.repo_id(repo, job.get("remote", "origin")) == job.get("repo_id"),
+          "repository identity hash mismatch")
+    wt = Path(job.get("worktree", ""))
+    _need(w, wt.is_absolute() and wt.name == job_id and not wt.is_symlink() and wt.is_dir(),
+          "worktree missing or symlinked")
+    # Existing production coordinator created worktrees in this exact parent.
+    approved_parent = repo.parent / ".worktrees" / job["repo_id"]
+    _need(w, not (repo.parent / ".worktrees").is_symlink() and
+          not approved_parent.is_symlink() and wt.parent.resolve() == approved_parent.resolve(),
+          "worktree outside coordinator-managed root or symlinked parent")
+    registered = w.git(repo, "worktree", "list", "--porcelain").stdout
+    blocks = [block.splitlines() for block in registered.strip().split("\n\n")]
+    record = next((lines for lines in blocks if f"worktree {wt}" in lines), None)
+    _need(w, record is not None and f"branch refs/heads/{branch}" in record and
+          f"HEAD {cp}" in record and sum(1 for l in record if l.startswith("locked")) == 1,
+          "worktree registration, lock or HEAD mismatch")
+    _need(w, w.git(wt, "rev-parse", "HEAD").stdout.strip() == cp and
+          w.git(repo, "rev-parse", f"refs/heads/{branch}").stdout.strip() == cp,
+          "local checkpoint mismatch")
+    return wt
+
+
+def _historical_snapshot(w, state, job_id, repo_arg):
+    """Only for operator-selected historical jobs. No inferred integration receipt."""
+    job = _load_exact_job(w, state, job_id)
+    repo = Path(repo_arg)
+    # Git may report the on-disk capitalization on case-insensitive APFS.
+    # Keep the recorded spelling for the repository ID and verify its inode.
+    _need(w, job.get("schema") == 1 and job.get("repo") == str(repo)
+          and repo.resolve(strict=True) == repo and repo.samefile(w.repo_root(repo)),
+          "historical repository changed")
+    _need(w, job.get("state") in ("active", "ready", "interrupted")
+          and job.get("integration_commit", False) is None
+          and not any(k in job for k in (
+              "conflict_target", "overlap_paths", "resource_overlap", "recovery_note",
+              "retirement_intent", "worktree_released_at", "retirement_audit", "integrated_at"))
+          and not os.path.lexists(w._receipt_file(state, job_id)),
+          "conflicted, recovered or inconsistent historical job")
+    _need(w, job["state"] != "interrupted" and not job.get("last_error"),
+          "interrupted or failed historical job")
+    cp = job.get("last_checkpoint")
+    _need(w, HASH.fullmatch(cp or "") and HASH.fullmatch(job.get("base_commit") or "")
+          and job.get("last_remote_checkpoint") == cp and job["branch"] == w.JOB_BRANCH_PREFIX + job_id,
+          "historical checkpoint or branch changed")
+    cutoff = time.time() - HISTORICAL_IDLE_DAYS * 86400
+    created, updated = (calendar.timegm(time.strptime(job[key], "%Y-%m-%dT%H:%M:%SZ"))
+                        for key in ("created_at", "updated_at"))
+    _need(w, created <= updated <= cutoff, "historical job still in retention")
+    wt = _registered_checkout(w, repo, job)
+    _need(w, wt.resolve() == wt and wt.stat().st_mtime <= cutoff,
+          "recent or redirected historical worktree")
+    return job, repo, wt
 
 
 def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
@@ -348,25 +472,7 @@ def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
     _need(w, all(isinstance(x, str) and HASH.fullmatch(x) is not None for x in (cp, commit))
           and cp == job.get("last_checkpoint") and branch == w.JOB_BRANCH_PREFIX + job_id,
           "checkpoint or branch identity mismatch")
-    _need(w, w.repo_id(repo, job.get("remote", "origin")) == job.get("repo_id"),
-          "repository identity hash mismatch")
-    wt = Path(job.get("worktree", ""))
-    _need(w, wt.is_absolute() and wt.name == job_id and not wt.is_symlink() and wt.is_dir(),
-          "worktree missing or symlinked")
-    # Existing production coordinator created worktrees in this exact parent.
-    approved_parent = repo.parent / ".worktrees" / job["repo_id"]
-    _need(w, not (repo.parent / ".worktrees").is_symlink() and
-          not approved_parent.is_symlink() and wt.parent.resolve() == approved_parent.resolve(),
-          "worktree outside coordinator-managed root or symlinked parent")
-    registered = w.git(repo, "worktree", "list", "--porcelain").stdout
-    blocks = [block.splitlines() for block in registered.strip().split("\n\n")]
-    record = next((lines for lines in blocks if f"worktree {wt}" in lines), None)
-    _need(w, record is not None and f"branch refs/heads/{branch}" in record and
-          f"HEAD {cp}" in record and sum(1 for l in record if l.startswith("locked")) == 1,
-          "worktree registration, lock or HEAD mismatch")
-    _need(w, w.git(wt, "rev-parse", "HEAD").stdout.strip() == cp and
-          w.git(repo, "rev-parse", f"refs/heads/{branch}").stdout.strip() == cp,
-          "local checkpoint mismatch")
+    wt = _registered_checkout(w, repo, job)
     receipt = w._receipt_file(state, job_id)
     _need(w, not receipt.is_symlink(), "symlinked integration receipt")
     if receipt.is_file():
@@ -748,11 +854,24 @@ def _retire_locked(w, args, state: Path) -> dict:
     _verify_native_selection(w, args, state)
     if native:
         _need(w, recheck() == identity["maintenance_hold"], "stopped-owner proof changed before removal")
+    return _remove_verified(w, state, job, repo, wt, stats, identity, args.allow_legacy)
+
+
+def _remove_verified(w, state, job, repo, wt, stats, identity, allow_legacy, *, historical=None):
+    """Shared commit point after exact interactive or standing local authorization."""
+    jid = job["job_id"]
+    if historical is not None:
+        _need(w, not allow_legacy and job["integration_commit"] is None and
+              historical["checkpoint"] == job["last_checkpoint"] and
+              historical["main"] == identity["canonical_tip"] and
+              historical["previous_state"] == job["state"],
+              "invalid historical release proof")
+        identity["historical_release"] = historical
     before = _volume_available(wt.parent)
     # A durable exact-job intent is written only *after* all validation.
     # If interrupted between Git removal and final metadata commit, the
     # operator can reconcile absence without resubmitting the deletion.
-    job["retirement_intent"] = {"job_id": args.job,
+    job["retirement_intent"] = {"job_id": jid,
         "checkpoint": job["last_remote_checkpoint"],
         "integration_commit": job["integration_commit"],
         "inspection": stats, "review_identity": identity,
@@ -767,7 +886,7 @@ def _retire_locked(w, args, state: Path) -> dict:
     except BaseException:
         if wt.exists():
             w.git(repo, "worktree", "lock", "--reason",
-                  f"ChatGPT workspace {args.job}", str(wt), check=False)
+                  f"ChatGPT workspace {jid}", str(wt), check=False)
         raise
     # A historical pre-receipt job can be valid only after _check_remote has
     # independently established its exact legacy integration evidence. Do not
@@ -775,7 +894,7 @@ def _retire_locked(w, args, state: Path) -> dict:
     # its immutable receipt did not exist in the older coordinator protocol.
     receipt = w._receipt_file(state, job["job_id"])
     _need(w, w.git(repo, "rev-parse", f"refs/heads/{job['branch']}").stdout.strip() ==
-          job["last_checkpoint"] and (receipt.is_file() or args.allow_legacy),
+          job["last_checkpoint"] and (receipt.is_file() or allow_legacy or historical is not None),
           "worktree removed but recovery references changed: investigate before retrying")
     job["worktree_released_at"] = w.now_iso()
     job.pop("retirement_intent", None)
@@ -785,8 +904,11 @@ def _retire_locked(w, args, state: Path) -> dict:
                                "lfs_pointer_only": stats["lfs_pointer_only"],
                                "volume_measurement": _volume_measurement(
                                    before, _volume_available(wt.parent))}
+    if historical is not None:
+        job["retirement_audit"]["historical_release"] = historical
+        job["state"] = "retired"
     w.save_job(state, job)
-    return {"job": args.job, "retired": True, "metadata": job["retirement_audit"],
+    return {"job": jid, "retired": True, "metadata": job["retirement_audit"],
             "local_branch_kept": True, "remote_branch_kept": True,
             "receipt_kept": receipt.is_file(), "lfs_store_kept": True}
 
@@ -864,7 +986,7 @@ def lifecycle_status(args, w) -> dict:
             out["missing_worktree"] += 1
         kind = job.get("state", "unknown")
         out["by_state"][kind] = out["by_state"].get(kind, 0) + 1
-        if kind == "integrated" and job.get("worktree_released_at"):
+        if kind in ("integrated", "retired") and job.get("worktree_released_at"):
             out["released"] += 1
         elif kind == "integrated":
             out["integrated_retained"] += 1

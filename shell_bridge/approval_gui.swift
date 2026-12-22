@@ -131,6 +131,8 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var updateNotice: NSAlert?
     private var approvedUpdate: (commit: String, fingerprint: String)?
     private var updateMode: String?
+    private var cleanupMode: String?
+    private var cleanupStatus: String?
     private var statusItem: NSStatusItem!
     private var lastDecisionError: String?
     // A summary cannot authorize. Exact payload must be inspected in this app session.
@@ -717,8 +719,9 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
               URL(fileURLWithPath: pythonPath).resolvingSymlinksInPath().path == python,
               let runtime = read(URL(fileURLWithPath: python), limit: 128 * 1024 * 1024, system: true),
               sha(runtime) == manifest["maintenance_python_sha256"] as? String else { return nil }
-        for name in ["operator_stage", "operator_quiescence", "v6_consolidate", "bridge", "local_model",
-                     "project_model_protocol", "project_model_profiles", "project_model_broker"] {
+        for name in ["operator_stage", "operator_quiescence", "v6_consolidate", "bridge",
+                     "local_model", "project_model_protocol", "project_model_profiles", "project_model_broker",
+                     "operator_retirement", "workspace", "workspace_retirement"] {
             guard let asset = read(base.appendingPathComponent(name + ".py"), limit: 1 << 20),
                   sha(asset) == manifest[name + "_sha256"] as? String else { return nil }
         }
@@ -814,14 +817,13 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
                   let commit = value["commit"] as? String,
                   commit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
                   let fingerprint = value["fingerprint"] as? String,
-                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
-                  let readable = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) else {
+                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
                 self.updateMessage("Bridge update paused", "The activation review could not be verified.")
                 return
             }
             self.approvedUpdate = (commit, fingerprint)
             self.presentUpdateReview("Restart into the verified bridge release",
-                                     detail: String(decoding: readable, as: UTF8.self),
+                                     detail: "This replaces the running bridge with the exact verified release and restarts it after the required idle/drain checks. Review the configuration changes and release details below.\n\n" + self.readablePolicy(value),
                                      button: "Install and Restart", action: #selector(self.confirmUpdate(_:)))
         }
     }
@@ -836,7 +838,9 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         text.isEditable = false
         text.isVerticallyResizable = true
         text.autoresizingMask = [.width]
-        text.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        text.font = NSFont.systemFont(ofSize: 13)
+        text.isHorizontallyResizable = false
+        text.textContainer?.widthTracksTextView = true
         text.string = detail
         scroll.documentView = text
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelUpdateReview))
@@ -893,15 +897,14 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
                   let value = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
                   value["kind"] as? String == "upgrade_reconciliation",
                   let fingerprint = value["fingerprint"] as? String,
-                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
-                  let readable = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
+                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
             else {
                 self.updateMessage("No recovery step available", output)
                 return
             }
             self.approvedUpdate = (self.bridgeSourceCommit, fingerprint)
             self.presentUpdateReview("Recover the interrupted bridge update",
-                                     detail: String(decoding: readable, as: UTF8.self),
+                                     detail: "This applies only the verified recovery step shown below. It does not authorise an unrelated update or operation.\n\n" + self.readablePolicy(value),
                                      button: "Apply Recovery Step", action: #selector(self.confirmRecovery(_:)))
         }
     }
@@ -919,16 +922,67 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
             if success, let value = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] {
                 self.updateMode = value["mode"] as? String
                 self.refresh()
+            }
+            // Load the preference separately so an interrupted pass still
+            // leaves the operator a way to turn off future cleanup.
+            self.runBridgeUpdate(["bridge-worktree-policy"]) { ok, policy in
+                self.showCleanupResult(ok, policy)
                 self.checkAutomaticUpdates()
             }
         }
     }
 
     private func checkAutomaticUpdates() {
-        guard updateMode == "automatic", updatePanel == nil, !updateBusy else { return }
+        guard updatePanel == nil, !updateBusy else { return }
+        guard updateMode == "automatic" else { checkWorktrees(); return }
         runBridgeUpdate(["bridge-update-auto"]) { success, output in
             self.lastDecisionError = success ? nil : self.short(output, 180)
             self.refresh()
+            self.checkWorktrees()
+        }
+    }
+
+    private func checkWorktrees() {
+        guard integratedMenu, !bootstrapUpdate, !updateBusy, updatePanel == nil,
+              cleanupMode == "automatic" else { return }
+        runBridgeUpdate(["bridge-worktree-auto"]) { success, output in
+            self.showCleanupResult(success, output)
+        }
+    }
+
+    private func showCleanupResult(_ success: Bool, _ output: String) {
+        guard success,
+              let result = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
+              let mode = result["mode"] as? String else {
+            cleanupStatus = "Cleanup held · " + short(output, 140)
+            refresh()
+            return
+        }
+        cleanupMode = mode
+        cleanupStatus = result["summary"] as? String
+        refresh()
+    }
+
+    @objc private func enableCleanup() {
+        guard !updateBusy, updatePanel == nil else { return }
+        presentUpdateReview("Automatically clean up verified worktrees?",
+                            detail: "Every 15 minutes the bridge may pause when idle and remove one verified checkout. Integrated jobs need a receipt and 14 days. Separately selected historical jobs need 30 idle days and proof of delivery or explicit permission for unchanged copies. Branches, job records and shared LFS data stay on disk.",
+                            button: "Enable Cleanup", action: #selector(confirmCleanup(_:)))
+    }
+
+    @objc private func confirmCleanup(_ button: UpdateConsentButton) {
+        guard button.trackingClick else { return }
+        closeUpdateReview()
+        setCleanupMode("automatic")
+    }
+
+    @objc private func disableCleanup() { setCleanupMode("off") }
+
+    private func setCleanupMode(_ mode: String) {
+        guard !updateBusy, updatePanel == nil else { return }
+        runBridgeUpdate(["bridge-worktree-policy", "--cleanup-mode", mode]) { success, output in
+            self.showCleanupResult(success, output)
+            if success && mode == "automatic" { self.checkWorktrees() }
         }
     }
 
@@ -1081,7 +1135,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.removeAllItems()
         menu.addItem(disabledItem("Local Executor Bridge v" + bridgeVersion + " · " + String(bridgeSourceCommit.prefix(12))))
         if let lastDecisionError { menu.addItem(disabledItem(lastDecisionError)) }
-        if updateBusy { menu.addItem(disabledItem("Checking or installing a bridge update…")) }
+        if updateBusy { menu.addItem(disabledItem("Running bridge maintenance…")) }
         func add(_ title: String, _ action: Selector, enabled: Bool = true) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
@@ -1108,6 +1162,13 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         } else {
             add("Use Automatic Updates…", #selector(useAutomaticUpdates), enabled: !updateBusy)
         }
+        menu.addItem(.separator())
+        if cleanupMode == "automatic" {
+            add("Turn Off Automatic Worktree Cleanup", #selector(disableCleanup), enabled: !updateBusy)
+        } else {
+            add("Enable Automatic Worktree Cleanup…", #selector(enableCleanup), enabled: !updateBusy)
+        }
+        if let cleanupStatus { menu.addItem(disabledItem(cleanupStatus)) }
         if let target = proposedUpdate() {
             let proposal = NSMenuItem(title: "Review Proposed Update " + String(target.prefix(12)) + "…",
                                       action: #selector(openProposedUpdate(_:)), keyEquivalent: "")

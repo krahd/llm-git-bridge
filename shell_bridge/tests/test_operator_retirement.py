@@ -1,6 +1,7 @@
 """Operator retirement console: isolated metadata selection and handoff."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import io
 import json
@@ -40,6 +41,94 @@ class RetirementConsoleTests(unittest.TestCase):
         path.write_text(json.dumps(job))
         path.chmod(0o600)
         return path
+
+    def test_cleanup_policy_is_separate_local_revocable_and_bound(self):
+        cfg = dict.fromkeys(console.stage.IDENTITY, "fixture")
+        cfg["allowed_root"] = str(self.root)
+        policy = console.stage.worktree_policy
+        self.assertEqual(policy(self.home, cfg), "automatic")
+        policy(self.home, cfg, "off")
+        console.stage.bridge_update_policy(self.home, cfg, "automatic")
+        self.assertEqual(policy(self.home, cfg), "off")
+        policy(self.home, cfg, "automatic")
+        self.assertEqual(policy(self.home, cfg), "automatic")
+        with self.assertRaises(console.v6.Hold):
+            policy(self.home, dict(cfg, bridge_instance_id="another"))
+        self.assertEqual(policy(self.home, cfg, "off"), "off")
+        path = console.stage.operator_parent(self.home) / "worktree-maintenance/policy.json"
+        path.rename(path.with_suffix(".old"))
+        path.symlink_to(path.with_suffix(".old"))
+        with self.assertRaises(OSError):
+            policy(self.home, cfg)
+
+    def test_unverified_parent_cannot_enable_or_run(self):
+        stage = console.stage
+        with patch.object(stage.v6, "operator_mutation_guard", return_value=nullcontext()), \
+             patch.object(stage, "read_current_config", return_value=(None, {})), \
+             patch.object(stage, "require_bridge_menu", side_effect=stage.v6.Hold("not menu")), \
+             patch.object(stage, "worktree_policy") as policy:
+            for mode in (None, "automatic"):
+                with self.assertRaisesRegex(stage.v6.Hold, "not menu"):
+                    stage.bridge_worktree_maintenance(self.home, None, {}, None,
+                                                     run_cleanup=mode is None, mode=mode)
+            policy.assert_not_called()
+
+    def test_disabled_policy_never_scans_or_pauses(self):
+        stage = console.stage
+        with patch.object(stage.v6, "operator_mutation_guard", return_value=nullcontext()), \
+             patch.object(stage, "read_current_config", return_value=(None, {})), \
+             patch.object(stage, "require_bridge_menu"), \
+             patch.object(stage, "worktree_policy", return_value="off"), \
+             patch.object(console, "automatic_pass") as run:
+            self.assertEqual(stage.bridge_worktree_maintenance(
+                self.home, None, {}, None, run_cleanup=True), {"mode": "off"})
+            run.assert_not_called()
+
+    def test_queued_request_prevents_pause(self):
+        ctl = MagicMock()
+        ctl.clean_work.return_value = {"queued": ["pending"]}
+        with self.assertRaisesRegex(console.v6.Hold, "queued"):
+            console._with_idle_pause(ctl, self.fail)
+        ctl.execute.assert_not_called()
+
+    def test_new_work_or_removal_failure_restores_only_our_hold(self):
+        for queue in ([], ["arrived"]):
+            with self.subTest(queue=queue):
+                ctl = MagicMock()
+                intent = {"nonce": "our-hold"}
+                ctl.clean_work.return_value = {"queued": []}
+                ctl.read_operation.return_value = intent, {}, True
+                ctl.owner.return_value = 1, "drained"
+                ctl.inspect.side_effect = lambda action, reviews=iter([
+                    dict(step="hold", fingerprint="hold"),
+                    dict(step="stop", intent=intent, work={"queued": queue}, fingerprint="stop"),
+                    dict(step="bootstrap", intent=intent, fingerprint="resume"),
+                    dict(step="bootstrap", intent=intent, fingerprint="resume"),
+                ]): next(reviews)
+                ctl.execute.return_value = intent
+                action = MagicMock(side_effect=RuntimeError("failed removal"))
+                with patch.object(console, "retirement_quiescence", return_value=nullcontext(1)), \
+                     patch.object(console.v6, "wait_until", side_effect=lambda h, p, *_: self.assertTrue(p())):
+                    with self.assertRaises(console.v6.Hold if queue else RuntimeError):
+                        console._with_idle_pause(ctl, action)
+                self.assertEqual(action.call_count, 0 if queue else 1)
+                ctl.execute.assert_called_with("resume", "resume")
+                self.assertEqual(ctl.execute.call_count, 2 if queue else 3)
+
+    def test_rotation_skips_held_jobs_and_never_pauses_on_preflight_failure(self):
+        ctl = MagicMock(home=self.home, root=self.root, state=self.state)
+        ctl.read_operation.return_value = None, {}, False
+        (console.stage.operator_parent(self.home) / "worktree-maintenance").mkdir(mode=0o700)
+        (self.state / "workspaces/locks").mkdir()
+        self.write(dict(self.job, job_id="other"))
+        (self.receipts / "other.json").write_text("{}")
+        with patch.object(console, "_automatic_review", side_effect=ValueError("dirty")), \
+             patch.object(console, "_with_idle_pause") as pause:
+            results = [console.automatic_pass(ctl, lambda: None)["summary"] for _ in range(3)]
+            self.assertIn("other", results[0])
+            self.assertIn("test-job", results[1])
+            self.assertEqual(results[0], results[2])
+            pause.assert_not_called()
 
     def test_only_modern_age_candidates_without_intent(self):
         for jid, flags in [("released", {"worktree_released_at":"yes"}),

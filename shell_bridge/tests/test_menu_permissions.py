@@ -95,6 +95,23 @@ class PermissionTests(unittest.TestCase):
         self.assertNotIn("prettyPrinted", model)
         self.assertIn("readablePolicy(value)", model)
 
+    def test_native_maintenance_controls_preserve_both_verified_paths(self):
+        gui = (ROOT / "shell_bridge/approval_gui.swift").read_text()
+        verification = gui.split("for name in [", 1)[1].split("guard let asset", 1)[0]
+        for helper in ("operator_retirement", "workspace", "workspace_retirement",
+                       "local_model", "project_model_protocol", "project_model_profiles",
+                       "project_model_broker"):
+            self.assertIn('"' + helper + '"', verification)
+        for method in ("prepareUpdate", "reviewInterruptedUpdate"):
+            section = gui.split("private func " + method + "(", 1)[1].split("private func ", 1)[0]
+            self.assertIn("readablePolicy(value)", section)
+            self.assertNotIn("prettyPrinted", section)
+        stage = (ROOT / "shell_bridge/operator_stage.py").read_text()
+        self.assertIn('"bridge-worktree-auto", "bridge-worktree-policy"', stage)
+        self.assertIn('"bridge-update-reconcile", "menu-permission"', stage)
+        self.assertIn("bridge.menu_decide(root", stage)
+        self.assertIn("bridge_worktree_maintenance(home, cfg_path", stage)
+
     def test_reusable_grants_are_refused(self):
         self.assertFalse(self.submit(self.request('first'), 'unavailable'))
         pending = json.loads((self.root / 'pending/first.json').read_bytes())

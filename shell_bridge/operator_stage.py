@@ -1356,6 +1356,66 @@ def bridge_update_policy(home, cfg, mode=None):
     return record["mode"]
 
 
+def worktree_policy(home, cfg, mode=None):
+    """Cleanup defaults on. Explicit preferences remain bound to the mailbox."""
+    import operator_quiescence as q
+    directory = private_dir(operator_parent(home) / "worktree-maintenance")
+    _operator_owned_directory(home, directory, Path(cfg["allowed_root"]), private_leaf=True)
+    path = directory / "policy.json"
+    identity = {k: cfg[k] for k in IDENTITY}
+    if mode is not None:
+        need(mode in ("off", "automatic"), "invalid worktree cleanup preference")
+        if os.path.lexists(path):
+            worktree_policy(home, cfg)
+        with tempfile.NamedTemporaryFile(dir=directory) as tmp:
+            pending = Path(tmp.name + ".json")
+            q.create_private(pending, _canonical_json({
+                "schema": 1, "identity": identity, "mode": mode,
+            }))
+            os.replace(pending, path)
+            v6._fsync_dir(directory)
+        return mode
+    try:
+        raw = q.private_read(path, 16384)
+    except FileNotFoundError:
+        need(not os.path.lexists(path), "invalid worktree cleanup preference")
+        return "automatic"
+    value = json.loads(raw, object_pairs_hook=_unique_object)
+    need(isinstance(value, dict) and set(value) == {"schema", "identity", "mode"}
+         and type(value["schema"]) is int and value["schema"] == 1
+         and value["identity"] == identity and value["mode"] in ("off", "automatic"),
+         "invalid or mismatched worktree cleanup preference")
+    return value["mode"]
+
+
+def bridge_worktree_maintenance(home, cfg_path, cfg, host, *, run_cleanup=False, mode=None):
+    """Only the current verified menu can opt in or request one automatic pass."""
+    import operator_quiescence as q
+    need(not run_cleanup or mode is None, "cannot change consent during cleanup")
+    with v6.operator_mutation_guard(home):
+        need(read_current_config(home, host) == (cfg_path, cfg), "live configuration changed")
+        commit = require_bridge_menu(home, cfg_path, cfg, host)
+        current = worktree_policy(home, cfg, mode)
+        if not run_cleanup or current != "automatic":
+            return {"mode": current}
+        import operator_retirement as retirement
+        path = operator_parent(home) / "operator-plans" / (commit + ".json")
+        ctl = q.installed_controller(home, commit, path, v6.sha256(q.private_read(path, 64000)), host)
+        need(ctl.cfg == cfg, "installed maintenance configuration changed")
+        os.environ.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
+                          GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1",
+                          GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.hooksPath",
+                          GIT_CONFIG_VALUE_0="/dev/null",
+                          GIT_SSH_COMMAND="/usr/bin/ssh -oBatchMode=yes -oConnectTimeout=10")
+
+        def authorize():
+            q.native_parent(ctl, bridge_menu=True)
+            need(worktree_policy(home, cfg) == "automatic", "worktree cleanup consent changed")
+            ctl.validate_paths()
+
+        return {"mode": current, **retirement.automatic_pass(ctl, authorize)}
+
+
 def prepare_bridge_update(home, cfg_path, cfg, host, expected, *, automatic=False, bootstrap=False):
     """Prepare a qualified candidate without stopping admission or modifying the service."""
     import operator_quiescence as q
@@ -1511,6 +1571,7 @@ def main(argv: list[str] | None = None) -> int:
                                             "upgrade-reconcile-preview", "upgrade-reconcile-reviewed",
                                             "bridge-update-preview", "bridge-update-apply",
                                             "bridge-update-auto", "bridge-update-policy",
+                                            "bridge-worktree-auto", "bridge-worktree-policy",
                                             "bridge-update-reconcile", "menu-permission"])
     parser.add_argument('--request-id')
     parser.add_argument('--decision', choices=('allow', 'cancel', 'forever', 'revoke'))
@@ -1523,6 +1584,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-spec", type=Path)
     parser.add_argument("--project-id")
     parser.add_argument("--bootstrap", action="store_true")
+    parser.add_argument("--cleanup-mode", choices=("off", "automatic"))
     parser.add_argument("--update-mode", choices=("review", "automatic"))
     args = parser.parse_args(argv)
     need(sys.platform == "darwin", "operator staging requires macOS")
@@ -1565,6 +1627,14 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 need(args.request_id and args.decision, 'missing decision')
                 bridge.menu_decide(root, args.request_id, args.fingerprint, args.decision)
+        return 0
+    if args.command in ("bridge-worktree-auto", "bridge-worktree-policy"):
+        need(not args.bootstrap and not args.expected and not args.fingerprint,
+             "cleanup takes no release or job selection")
+        result = bridge_worktree_maintenance(home, cfg_path, cfg, v6.Host(),
+                                            run_cleanup=args.command == "bridge-worktree-auto",
+                                            mode=args.cleanup_mode)
+        print(json.dumps(result, sort_keys=True))
         return 0
     if args.command == "bridge-update-policy":
         host = v6.Host()
