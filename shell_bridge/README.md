@@ -236,6 +236,8 @@ python3 ~/.local/share/local-executor-bridge/workspace.py integrate \
   --job unique-job-id --validate 'bin/test' --timeout 300
 ```
 
+The bridge menu offers optional [automatic worktree cleanup](WORKSPACE_LIFECYCLE.md#automatic-worktree-cleanup) for verified jobs at least 14 days past integration. Cleanup starts off and has its own local consent setting.
+
 Each job owns a private branch/worktree and pushed checkpoints. Integration rechecks the latest target, overlap/conflict conditions, validation, push, and remote state before declaring success.
 
 ## ChatGPT-side use
