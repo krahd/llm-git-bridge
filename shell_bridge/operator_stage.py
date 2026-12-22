@@ -1353,7 +1353,7 @@ def bridge_update_policy(home, cfg, mode=None):
 
 
 def worktree_policy(home, cfg, mode=None):
-    """Separate, private standing consent. Never inherit automatic update consent."""
+    """Cleanup defaults on. Explicit preferences remain bound to the mailbox."""
     import operator_quiescence as q
     directory = private_dir(operator_parent(home) / "worktree-maintenance")
     _operator_owned_directory(home, directory, Path(cfg["allowed_root"]), private_leaf=True)
@@ -1375,7 +1375,7 @@ def worktree_policy(home, cfg, mode=None):
         raw = q.private_read(path, 16384)
     except FileNotFoundError:
         need(not os.path.lexists(path), "invalid worktree cleanup preference")
-        return "off"
+        return "automatic"
     value = json.loads(raw, object_pairs_hook=_unique_object)
     need(isinstance(value, dict) and set(value) == {"schema", "identity", "mode"}
          and type(value["schema"]) is int and value["schema"] == 1

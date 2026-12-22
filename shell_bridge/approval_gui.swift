@@ -858,8 +858,8 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func enableCleanup() {
         guard !updateBusy, updatePanel == nil else { return }
-        presentUpdateReview("Automatically clean up integrated worktrees?",
-                            detail: "While this menu runs, the bridge checks every 15 minutes. It may pause briefly when idle and remove one clean checkout integrated into GitHub main at least 14 days ago. A matching receipt and checkpoint are required. Branches, receipts and shared LFS data stay on disk. You can turn this off in the menu.",
+        presentUpdateReview("Automatically clean up verified worktrees?",
+                            detail: "Every 15 minutes the bridge may pause when idle and remove one verified checkout. Integrated jobs need a receipt and 14 days. Separately selected historical jobs need 30 idle days and proof of delivery or explicit permission for unchanged copies. Branches, job records and shared LFS data stay on disk.",
                             button: "Enable Cleanup", action: #selector(confirmCleanup(_:)))
     }
 
