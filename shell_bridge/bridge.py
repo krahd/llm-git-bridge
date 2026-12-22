@@ -1626,9 +1626,10 @@ def permission_context(request, plan, category, command):
     scope = {'conversation': key, 'directory': str(request['cwd']), 'category': category,
              'effective': plan['effective'], 'roots': sorted(map(str, plan.get('write_roots') or [])),
              'reads': sorted(map(str, plan.get('read_roots') or [])), 'network': plan.get('allow_network')}
-    if not key or plan.get('trusted_coordinator') or plan['effective'] == 'trusted_operation':
-        scope['exact_action'] = command
-        scope['input_sha256'] = sha256_bytes(request['stdin'])
+    # Denials are bound to the exact action too; approvals are never reusable.
+    scope['exact_action'] = command
+    scope['input_sha256'] = sha256_bytes(request['stdin'])
+    scope['timeout_seconds'] = request.get('timeout')
     return {'scope': scope, 'scope_id': sha256_bytes(json.dumps(scope, sort_keys=True).encode())}
 
 
@@ -1664,21 +1665,21 @@ def permission_rules(root, scope_id=None):
         if (rule['scope_id'] != path.parent.name or rule['payload_sha256'] != path.stem or
                 rule['decision'] not in ('temporary', 'forever')):
             raise ValueError('invalid saved permission')
-        if rule['decision'] == 'forever' or rule['decided_at'] <= now < rule['decided_at'] + 900:
+        # Retain old preview records as evidence, but never honor reusable grants.
+        if rule['decision'] == 'forever':
             rules.append(rule)
     return sorted(rules, key=lambda rule: rule['decision'])
 
 
 def menu_decide(root, request_id, fingerprint, choice):
-    if not ID_RE.fullmatch(request_id) or choice not in ('allow', 'cancel', 'temporary', 'forever'):
+    if not ID_RE.fullmatch(request_id) or choice not in ('allow', 'cancel', 'forever'):
         raise ValueError('invalid decision')
     pending = load_json_bytes((root / 'pending' / (request_id + '.json')).read_bytes())
     now = time.time()
     finished = root.parent.parent / 'requests' / request_id / 'finished.json'
     if (pending['payload_sha256'] != fingerprint or pending['request_id'] != request_id or
             not pending['created_at'] <= now < pending['expires_at'] or
-            os.path.lexists(finished) or
-            (choice == 'temporary' and not pending['scope']['conversation'])):
+            os.path.lexists(finished)):
         raise ValueError('review changed or expired')
     record = {key: pending[key] for key in ('request_id', 'payload_sha256', 'nonce', 'scope', 'scope_id')}
     record.update(protocol=1, kind='operator_approval_decision', decision=choice, decided_at=now)
@@ -1687,7 +1688,7 @@ def menu_decide(root, request_id, fingerprint, choice):
     rule = root / 'rules' / pending['scope_id'] / (fingerprint + '.json')
     if path.exists() or rule.exists():
         raise ValueError('request already decided')
-    if choice in ('temporary', 'forever'):
+    if choice == 'forever':
         path = rule
     atomic_create(path, data)
 
@@ -1716,7 +1717,7 @@ def request_operator_confirmation(*, request_id: str, cwd: Path, command: str, c
         rules = permission_rules(approval_root, context['scope_id'])
         if rules:
             rule = rules[0]
-            return {**record, 'approved': rule['decision'] == 'temporary',
+            return {**record, 'approved': False,
                     'permission_id': rule['payload_sha256'], 'message': 'Saved decision: ' + rule['decision']}
     pending_path = approval_root / "pending" / f"{request_id}.json"
     decision_path = approval_root / "decisions" / f"{request_id}.json"
@@ -1762,13 +1763,11 @@ def request_operator_confirmation(*, request_id: str, cwd: Path, command: str, c
             decision.get("payload_sha256") != payload_hash):
             return {**record, "message": "operator approval decision failed request binding; request was not started"}
         value = decision.get("decision")
-        if mode == 'menu' and value == 'temporary':
-            return {**record, 'approved': True, 'permission_id': payload_hash,
-                    'message': 'operator approved this scope for 15 minutes'}
         if mode == 'menu' and value == 'forever':
             return {**record, 'message': 'operator denied this scope until revoked'}
         if value == "allow":
-            return {**record, "approved": True, "message": "operator approved elevated request"}
+            return {**record, "approved": True, "message": "operator approved this exact request once",
+                    **({"expires_at": expires_at} if mode == "menu" else {})}
         if value == "cancel":
             return {**record, "message": "operator declined elevated request; request was not started"}
         return {**record, "message": "operator approval decision is invalid; request was not started"}
@@ -2508,7 +2507,15 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
             permission = permission_context(v, write_plan, category, approval_command)
             permission['request_sha256'] = request_sha
             if v['stdin']:
-                approval_command += '\nStandard input (base64): ' + base64.b64encode(v['stdin']).decode()
+                # Readable UTF-8 input is shown separately. For binary input retain exact
+                # bytes, label their representation and never silently truncate.
+                try:
+                    input_text = v['stdin'].decode('utf-8', errors='strict')
+                    if any(ord(c) < 32 and c not in '\n\t' for c in input_text):
+                        raise UnicodeError('binary control bytes')
+                    approval_command += '\n\nStandard input (UTF-8 text):\n' + input_text
+                except UnicodeError:
+                    approval_command += '\n\nStandard input (binary, exact base64):\n' + base64.b64encode(v['stdin']).decode()
         try:
             confirmation = request_operator_confirmation(
                 request_id=v["id"], cwd=v["cwd"], command=approval_command, category=category, cfg=cfg,
@@ -2616,7 +2623,8 @@ def _process_claimed_request(name: str, cfg: dict, preloaded_raw: bytes | None =
                     rules = permission_rules(root, permission['scope_id'])
                     grant = confirmation.get('permission_id')
                     if ((rules and rules[0]['decision'] == 'forever') or
-                            (grant and not any(rule['payload_sha256'] == grant for rule in rules))):
+                            (grant and not any(rule['payload_sha256'] == grant for rule in rules)) or
+                            time.time() >= confirmation.get('expires_at', 0)):
                         result = result_envelope(v['id'], request_sha, 'rejected', {
                             'message': 'Permission denied, expired or revoked before admission'})
                         _persist_then_publish(result, local_result, finished_marker, name, cfg)

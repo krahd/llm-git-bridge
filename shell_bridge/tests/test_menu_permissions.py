@@ -56,19 +56,56 @@ class PermissionTests(unittest.TestCase):
         self.assertEqual(shell.called, (folder / 'started.json').exists())
         return shell.called
 
-    def test_grant_is_scoped_and_revocable(self):
-        self.assertTrue(self.submit(self.request('first'), 'temporary'))
-        self.assertTrue(self.submit(self.request('second', command='ls')))
-        self.assertFalse(self.submit(self.request('third', key='two'), 'cancel'))
-        rule, = bridge.permission_rules(self.root)
-        with patch.object(bridge.time, 'time', return_value=rule['decided_at'] + 900):
-            self.assertFalse(bridge.permission_rules(self.root))
-        bridge.atomic_create(self.root / 'revoked' / (rule['payload_sha256'] + '.json'), b'{}')
-        self.assertFalse(self.submit(self.request('fourth'), 'cancel'))
+    def test_approval_is_exactly_one_request(self):
+        self.assertTrue(self.submit(self.request('first'), 'allow'))
+        self.assertFalse(self.submit(self.request('second', command='ls'), 'cancel'))
+        self.assertFalse(self.submit(self.request('third'), 'cancel'))
+        self.assertEqual(bridge.permission_rules(self.root), [])
+
+    def test_permission_expires_before_started(self):
+        original = bridge.request_operator_confirmation
+
+        def expire_after_review(**kwargs):
+            result = original(**kwargs)
+            self.assertTrue(result["approved"])
+            return dict(result, expires_at=0)
+
+        with patch.object(bridge, "request_operator_confirmation", expire_after_review):
+            self.assertFalse(self.submit(self.request("expired"), "allow"))
+        self.assertFalse((self.state / "requests/expired/started.json").exists())
+
+    def test_scope_binds_signed_exact_command_and_input(self):
+        request = dict(conversation_key="key", cwd=self.cwd, stdin=b"one", timeout=10)
+        plan = dict(effective="read_only", allow_network=False)
+        scope = lambda cmd: bridge.permission_context(request, plan, "conversation_read_only", cmd)["scope_id"]
+        first = scope("pwd")
+        self.assertNotEqual(first, scope("ls"))
+        request["stdin"] = b"two"
+        self.assertNotEqual(first, scope("pwd"))
+
+    def test_native_review_prioritises_effect_and_no_reusable_allowance(self):
+        source = (ROOT / "shell_bridge/approval_gui.swift").read_text()
+        review = source.split("private func reviewRequest(", 1)[1].split("private func closeReview", 1)[0]
+        self.assertLess(review.index("WHAT THE AGENT"), review.index("TECHNICAL IDENTIFIERS"))
+        self.assertLess(review.index("ACCESS AND EFFECT"), review.index("EXACT ACTION"))
+        self.assertIn("Allow once applies only to this request", review)
+        self.assertNotIn("Allow all in scope", review)
+        self.assertIn("contents.textContainer?.widthTracksTextView = true", review)
+        model = source.split("private func previewModel(", 1)[1].split("private func enableModels", 1)[0]
+        self.assertNotIn("prettyPrinted", model)
+        self.assertIn("readablePolicy(value)", model)
+
+    def test_reusable_grants_are_refused(self):
+        self.assertFalse(self.submit(self.request('first'), 'unavailable'))
+        pending = json.loads((self.root / 'pending/first.json').read_bytes())
+        with self.assertRaisesRegex(ValueError, 'invalid decision'):
+            bridge.menu_decide(self.root, 'first', pending['payload_sha256'], 'temporary')
+        self.assertEqual(bridge.permission_rules(self.root), [])
 
     def test_denial_persists_until_lifted(self):
         self.assertFalse(self.submit(self.request('first'), 'forever'))
         self.assertFalse(self.submit(self.request('second')))
+        self.assertTrue(self.submit(self.request('different', command='ls'), 'allow'))
         rule, = bridge.permission_rules(self.root)
         bridge.atomic_create(self.root / 'revoked' / (rule['payload_sha256'] + '.json'), b'{}')
         self.assertTrue(self.submit(self.request('third'), 'allow'))
@@ -94,7 +131,7 @@ class PermissionTests(unittest.TestCase):
         self.assertFalse(self.submit(self.request('closed'), 'unavailable'))
         pending = json.loads((self.root / 'pending/closed.json').read_bytes())
         with self.assertRaisesRegex(ValueError, 'review changed or expired'):
-            bridge.menu_decide(self.root, 'closed', pending['payload_sha256'], 'temporary')
+            bridge.menu_decide(self.root, 'closed', pending['payload_sha256'], 'forever')
         self.assertEqual(bridge.permission_rules(self.root), [])
 
     def test_trusted_actions_and_roots_are_distinct(self):

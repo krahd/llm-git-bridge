@@ -82,8 +82,16 @@ struct PermissionScope: Codable {
     let network: Bool?
 
     var description: String {
-        let subject = conversation ?? "Unsigned requests matching this exact action"
-        return "Conversation key: \(subject)\nDirectory: \(directory)\nScope: \(effective) · \(category)\nRead roots: \(reads.joined(separator: ", "))\nWrite roots: \(roots.joined(separator: ", "))\nNetwork: \(network == true ? "yes" : "no")\nApplies to: \(exact_action ?? "all commands in this scope and category")"
+        let writes = roots.isEmpty ? "None" : roots.joined(separator: "\n  ")
+        let reading = reads.isEmpty ? "No additional read roots listed" : reads.joined(separator: "\n  ")
+        return """
+        Working directory: \(directory)
+        Files that can be read:
+          \(reading)
+        Files that can be written:
+          \(writes)
+        Network access: \(network == true ? "Allowed" : network == false ? "Not allowed" : "Not specified by this plan")
+        """
     }
 }
 
@@ -314,35 +322,55 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         closeReview()
         // Keep this a menu-bar accessory even during review. Accessory apps
         // can activate and present key windows without a Dock/Cmd-Tab entry.
+        let scopeText = req.scope?.description ?? "Working directory: \(req.cwd)"
         let detail = """
-        Bridge instance: \(instanceLabel)
-        Request: \(req.request_id)
-        Scope / reason: \(req.category)
-        Directory: \(req.cwd)
-        \(req.scope?.description ?? "")
-        Payload SHA-256: \(req.payload_sha256)
-        Expires: \(Date(timeIntervalSince1970: req.expires_at))
-
-        Agent description (unverified):
+        WHAT THE AGENT IS ASKING TO DO (agent summary, unverified)
         \(req.explanation)
 
+        ACCESS AND EFFECT
+        \(riskDescription(req.category))
+        \(scopeText)
+
+        APPROVAL
+        Allow once applies only to this request. It does not grant future access.
+        The request expires at \(Date(timeIntervalSince1970: req.expires_at)).
+
+        EXACT ACTION
         Exact command (read the entire command before allowing):
         \(req.command)
+
+        TECHNICAL IDENTIFIERS
+        Bridge: \(instanceLabel)
+        Request: \(req.request_id)
+        Category: \(req.category)
+        Conversation key: \(req.scope?.conversation ?? "Unsigned request")
+        Payload fingerprint: \(req.payload_sha256)
         """
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 650, height: 380))
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 650, height: 420))
         scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = true
-        let contents = NSTextView(frame: NSRect(x: 0, y: 0, width: 635, height: 380))
+        scroll.hasHorizontalScroller = false
+        let contents = NSTextView(frame: NSRect(x: 0, y: 0, width: 635, height: 420))
         contents.isEditable = false
         contents.isSelectable = true
         contents.isRichText = false
-        contents.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        contents.string = detail
-        contents.minSize = NSSize(width: 635, height: 380)
-        contents.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        contents.font = NSFont.systemFont(ofSize: 13)
+        // Make formatting/control characters visible instead of letting caller
+        // text hide content or reorder the displayed approval.
+        contents.string = detail.unicodeScalars.map { scalar in
+            if scalar.value == 10 || scalar.value == 9 { return String(scalar) }
+            if CharacterSet.controlCharacters.contains(scalar) || CharacterSet.illegalCharacters.contains(scalar) ||
+                (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value) ||
+                scalar.value == 0x200E || scalar.value == 0x200F {
+                return String(format: "\\u{%04X}", scalar.value)
+            }
+            return String(scalar)
+        }.joined()
+        contents.minSize = NSSize(width: 635, height: 420)
+        contents.maxSize = NSSize(width: 635, height: CGFloat.greatestFiniteMagnitude)
         contents.isVerticallyResizable = true
-        contents.textContainer?.widthTracksTextView = false
-        contents.textContainer?.containerSize = NSSize(width: 3000, height: CGFloat.greatestFiniteMagnitude)
+        contents.isHorizontallyResizable = false
+        contents.textContainer?.widthTracksTextView = true
+        contents.textContainer?.containerSize = NSSize(width: 635, height: CGFloat.greatestFiniteMagnitude)
         scroll.documentView = contents
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -357,12 +385,8 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         alert.addButton(withTitle: "Allow once")
         var actions = [#selector(rejectReview(_:)), #selector(deferReview(_:)), #selector(allowReview(_:))]
         if integratedMenu {
-            alert.addButton(withTitle: "Deny forever")
+            alert.addButton(withTitle: "Deny this action until lifted")
             actions.append(#selector(denyForever))
-            if req.scope?.conversation != nil {
-                alert.addButton(withTitle: "Allow all in scope for 15 min")
-                actions.append(#selector(allowTemporarily))
-            }
         }
         // runModal used to perform this layout implicitly. Nonmodal windows need it
         // before presentation so the entire command accessory is actually visible.
@@ -418,12 +442,6 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func denyForever() {
         if let request = activeRequest { decideRequest(request, "forever") }
-    }
-
-    @objc private func allowTemporarily() {
-        if let request = activeRequest, request.scope?.conversation != nil {
-            decideRequest(request, "temporary")
-        }
     }
 
     private func decideRequest(_ req: ApprovalRequest, _ decision: String) {
@@ -963,9 +981,8 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
                   !files.fileExists(atPath: approvalRoot.appendingPathComponent("revoked/" + file.lastPathComponent).path),
                   let data = try? Data(contentsOf: file),
                   let rule = try? JSONDecoder().decode(SavedPermission.self, from: data) else { continue }
-            let expiry = Date(timeIntervalSince1970: rule.decided_at + 900)
-            if rule.decision == "temporary" && expiry <= Date() { continue }
-            let label = rule.decision == "temporary" ? "Allowed until " + DateFormatter.localizedString(from: expiry, dateStyle: .none, timeStyle: .medium) : "Denied forever"
+            guard rule.decision == "forever" else { continue }
+            let label = "Denied until lifted"
             let item = submenu.addItem(withTitle: label + " · " + rule.scope.category + " · " + rule.scope.directory,
                                        action: #selector(reviewRule(_:)), keyEquivalent: "")
             item.target = self
@@ -978,7 +995,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func reviewRule(_ sender: NSMenuItem) {
         guard updatePanel == nil, let rule = sender.representedObject as? SavedPermission else { return }
         pendingAction = ["menu-permission", "--decision", "revoke", "--fingerprint", rule.payload_sha256]
-        presentUpdateReview("\(sender.title)", detail: rule.scope.description + "\n\nLifting this rule restores review for future requests.",
+        presentUpdateReview("\(sender.title)", detail: rule.scope.description + "\n\nExact action:\n" + (rule.scope.exact_action ?? "Legacy scope") + "\n\nLifting this rule restores review for future requests.",
                             button: "Lift rule", action: #selector(confirmAction(_:)))
     }
 
@@ -990,21 +1007,41 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    // Keep every returned value visible; change presentation, not the signed
+    // preview or the fingerprint used by the independently verified apply.
+    private func readablePolicy(_ value: Any, indent: String = "") -> String {
+        if let object = value as? [String: Any] {
+            return object.keys.sorted().map { key in
+                let label = key.replacingOccurrences(of: "_", with: " ").capitalized
+                let child = object[key]!
+                if child is [String: Any] || child is [Any] {
+                    return indent + label + ":\n" + readablePolicy(child, indent: indent + "  ")
+                }
+                return indent + label + ": " + readablePolicy(child)
+            }.joined(separator: "\n")
+        }
+        if let items = value as? [Any] {
+            if items.isEmpty { return indent + "None" }
+            return items.map { indent + "• " + readablePolicy($0, indent: indent + "  ") }.joined(separator: "\n")
+        }
+        if value is NSNull { return indent + "Not specified" }
+        return indent + String(describing: value)
+    }
+
     private func previewModel(_ command: String, _ arguments: [String], _ kind: String) {
         guard updatePanel == nil else { return }
         runBridgeUpdate([command + "-preview"] + arguments) { success, output in
             guard success, let value = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
                   value["kind"] as? String == kind, value["release_commit"] as? String == self.bridgeSourceCommit,
                   let fingerprint = value["fingerprint"] as? String,
-                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
-                  let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) else {
+                  fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
                 self.updateMessage("Model review paused", output)
                 return
             }
             self.pendingAction = [command + "-apply"] + arguments + ["--fingerprint", fingerprint]
             let notice = command == "local-model-profile" && arguments.last == "enable" ?
                 "Confirm the executable and installed models. Keep model tags fixed during inference. This permits bounded inference without repeated prompts. Prompts and results are journalled locally.\n\n" : ""
-            self.presentUpdateReview("Review model policy", detail: notice + String(decoding: data, as: UTF8.self),
+            self.presentUpdateReview("Review model policy", detail: notice + self.readablePolicy(value),
                                      button: "Apply review", action: #selector(self.confirmAction(_:)))
         }
     }

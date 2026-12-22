@@ -67,10 +67,11 @@ commit and is eligible for manual inspection and retry only. **Switch to
 Review Every Update** revokes standing authority for future restarts.
 
 The Bridge menu handles eligible requests before STARTED. Signed conversations
-can request one action or receive a 15-minute grant for the displayed directory,
-resolved roots and category. Trusted helpers and coordinator commands remain
-bound to the exact action. Unsigned requests can receive one-time approval or
-a matching exact-action denial. **Permissions and Denials** lists active rules.
+can request one exact action. Approval expires with the reviewed request and
+never covers another request, even in the same conversation. Signed and unsigned
+requests can receive one-time approval or an exact-action denial until lifted.
+Old preview-only reusable grants are retained as evidence but cannot authorize
+execution. **Permissions and Denials** lists active denials.
 Lift a rule to restore review for future requests. Each decision and revocation
 is preserved. The legacy helper remains configured to reject.
 Repository and workspace scopes and explicitly preapproved fixed operations

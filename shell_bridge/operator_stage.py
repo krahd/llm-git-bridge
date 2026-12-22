@@ -1513,7 +1513,7 @@ def main(argv: list[str] | None = None) -> int:
                                             "bridge-update-auto", "bridge-update-policy",
                                             "bridge-update-reconcile", "menu-permission"])
     parser.add_argument('--request-id')
-    parser.add_argument('--decision', choices=('allow', 'cancel', 'temporary', 'forever', 'revoke'))
+    parser.add_argument('--decision', choices=('allow', 'cancel', 'forever', 'revoke'))
     parser.add_argument("--expected", help="exact SHA obtained from reviewed preview")
     parser.add_argument("--action", choices=ACTIONS)
     parser.add_argument("--plan", type=Path)
