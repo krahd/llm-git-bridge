@@ -195,7 +195,11 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 self?.pollPermissions()
             }
             timer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in
-                self?.checkAutomaticUpdates()
+                // Startup can overlap a release handoff holding the operator lock.
+                // Re-read an unavailable preference, without replaying any operation.
+                guard let self, !self.updateBusy, self.updatePanel == nil else { return }
+                if self.cleanupMode == nil { self.refreshUpdatePolicy() }
+                else { self.checkAutomaticUpdates() }
             }
             DispatchQueue.main.async { self.refreshUpdatePolicy() }
             return

@@ -127,6 +127,105 @@ class RetireTests(unittest.TestCase):
         cfg.update(state_dir=str(self.state), allowed_root=str(self.repo.parent))
         return cfg
 
+    def _interrupted_checkout(self):
+        import operator_retirement as menu
+        from types import SimpleNamespace
+        wt, path, selection = self._old_workspace(idle=True)
+        original = w.git
+        def interrupt(repo, *args, **kwargs):
+            if args[:2] == ("worktree", "remove"):
+                # Model Git dropping its registration with a nonempty folder
+                # left behind by a concurrent Finder write. Only this fixture's
+                # isolated disposable repository is touched.
+                parked = self.root / "parked"
+                wt.rename(parked)
+                original(repo, "worktree", "prune", "--expire", "now")
+                parked.rename(wt)
+                (wt / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1fixture")
+                raise w.WorkspaceError("interrupted")
+            return original(repo, *args, **kwargs)
+        with patch.object(w, "git", side_effect=interrupt):
+            with self.assertRaisesRegex(v6.Hold, "interrupted worktree"):
+                self._menu_pass()
+        self.assertIn("retirement_intent", json.loads(path.read_text()))
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+        ctl = SimpleNamespace(home=self.root, root=self.repo.parent, state=self.state,
+                              cfg=self._identity())
+        import re
+        with patch.object(menu, "GITHUB_ORIGIN", re.compile(re.escape(str(self.origin)))), \
+             patch.object(ret, "_check_handles"), patch.dict(os.environ, GIT_OPTIONAL_LOCKS="0"):
+            raw = menu.archive_selection_bytes(ctl, "old-job")
+        approval = selection.with_name("archive-selection.json")
+        w.atomic_json(approval, json.loads(raw))
+        return wt, path, approval
+
+    def test_history_archive_requires_separate_review_and_preserves_contents(self):
+        wt, path, approval = self._interrupted_checkout()
+        before = {p.name: p.read_bytes() for p in wt.iterdir() if p.is_file()}
+        with patch.object(ret, "_remove_verified", side_effect=AssertionError("replayed removal")):
+            self.assertIn("Archived interrupted", self._menu_pass()["summary"])
+            self.assertIn("No eligible", self._menu_pass()["summary"])
+        self.assertFalse(wt.exists())
+        job = json.loads(path.read_text())
+        self.assertEqual(job["state"], "retired")
+        self.assertNotIn("retirement_intent", job)
+        folder = Path(job["retirement_audit"]["recovery_directory"])
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertIn("retirement_intent", json.loads((folder / "review.json").read_text())["job"])
+        self.assertEqual({p.name: p.read_bytes() for p in (folder / "checkout").iterdir()
+                          if p.is_file()}, before)
+        self.assertEqual(w.git(self.repo, "rev-parse", job["branch"]).stdout.strip(), job["last_checkpoint"])
+
+    def test_history_archive_refuses_late_writes_and_revocation(self):
+        wt, path, approval = self._interrupted_checkout()
+        def late_write():
+            (wt / "file.txt").write_text("unpublished")
+            return {"nonce": "pause"}
+        before = (wt / "file.txt").read_bytes()
+        with self.assertRaisesRegex(v6.Hold, "unique recovery"):
+            self._menu_pass(recheck=late_write)
+        self.assertEqual((wt / "file.txt").read_text(), "unpublished")
+        (wt / "file.txt").write_bytes(before)
+        approval.unlink()
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+        self.assertIn("retirement_intent", json.loads(path.read_text()))
+        self.assertTrue(wt.is_dir())
+
+    def test_history_archive_refuses_changed_pointer_or_nested_repo(self):
+        wt, path, approval = self._interrupted_checkout()
+        (wt / "nested/.git").mkdir(parents=True)
+        with self.assertRaisesRegex(v6.Hold, "nested repository"):
+            self._menu_pass()
+        (wt / "nested/.git").rmdir()
+        (wt / ".git").write_text("gitdir: /tmp/not-our-worktree\n")
+        with self.assertRaisesRegex(v6.Hold, "unexpected Git pointer"):
+            self._menu_pass()
+        self.assertTrue(wt.exists())
+
+    def test_history_archive_never_replays_existing_attempt(self):
+        wt, path, approval = self._interrupted_checkout()
+        data = json.loads(approval.read_text())
+        destination = approval.parent / ("archive-" + data["job_sha256"])
+        destination.mkdir(mode=0o700)
+        (destination / "review.json").write_text("earlier attempt")
+        with self.assertRaisesRegex(v6.Hold, "already attempted"):
+            self._menu_pass()
+        self.assertTrue(wt.is_dir())
+        self.assertEqual((destination / "review.json").read_text(), "earlier attempt")
+        w.atomic_json(approval, dict(data, created=1))
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+        self.assertIn("retirement_intent", json.loads(path.read_text()))
+
+    def test_history_archive_revocation_during_queue_census_stops_move(self):
+        wt, path, approval = self._interrupted_checkout()
+        def revoke():
+            approval.unlink()
+            return {"nonce": "fixed"}
+        with self.assertRaisesRegex(v6.Hold, "approval revoked"):
+            self._menu_pass(recheck=revoke)
+        self.assertTrue(wt.exists())
+        self.assertIn("retirement_intent", json.loads(path.read_text()))
+
     def test_history_direct_delivery_keeps_branches_without_fabricating_integration(self):
         wt, path, _ = self._old_workspace(changed=True)
         before = json.loads(path.read_text())

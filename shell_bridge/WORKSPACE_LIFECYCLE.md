@@ -156,6 +156,29 @@ use Local Executor Maintenance to inspect the hold and restore admission.
 An unresolved removal intent needs separate exact-job reconciliation.
 The timer cannot replay that removal or adopt another maintenance operation.
 
+### Interrupted historical removal on macOS
+
+The menu retries an unavailable startup preference at the next timer tick
+when activation held the operator lock. It keeps an explicit opt-out.
+
+A directory can remain after Git drops its registration. The bridge leaves
+the recorded intent in place and skips ordinary retirement. While the
+original selection is valid, a local operator can separately review one
+small remainder. The private `archive-selection.json` in the same support
+directory is encoded by `operator_retirement.archive_selection_bytes` for
+that one job and expires in 24 hours. Remove this file to revoke the review.
+No mailbox request can provide an archive selection.
+
+The menu verifies the original intent, directory identity, GitHub evidence,
+remaining files, Git pointer, absent registration and approved inventory.
+It refuses unique content, links, nested repositories and active handles.
+Under the same idle pause and locks it renames the complete remainder into
+a fresh private `archive-<job digest>/checkout` on the same volume. A sibling
+`review.json` preserves the prior job and the exact hold. A changed review
+or prior archive attempt blocks the move. No Git removal is replayed.
+Inspect the archive and retained intent independently if interrupted.
+Archiving preserves the data and claims no recovered disk space.
+
 On macOS, qualify source changes using both Python test suites, the native
 macOS CI lane, and the canonical
 [V6 production operations](V6_PRODUCTION_OPERATIONS.md) before upgrading the

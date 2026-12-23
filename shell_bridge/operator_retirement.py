@@ -406,6 +406,187 @@ def _with_idle_pause(ctl, action):
         _resume_own_pause(ctl, hold["nonce"])
 
 
+def _archive_inventory(repo, wt, job):
+    """Fingerprint a small unregistered remainder. Never run Git inside it."""
+    import stat
+    import hashlib
+
+    cp = job["last_checkpoint"]
+    admin = repo / ".git/worktrees" / job["job_id"]
+    require(not os.path.lexists(admin), "worktree administration still present")
+    tree = {}
+    for entry in ret._git_bytes(repo, "ls-tree", "-rz", cp).split(b"\0"):
+        if entry:
+            header, name = entry.split(b"\t", 1)
+            mode, kind, oid = header.split()
+            if kind == b"blob" and mode in (b"100644", b"100755"):
+                tree[os.fsdecode(name)] = (mode, oid)
+    entries = {}
+    total = 0
+    device = wt.lstat().st_dev
+
+    def visit(path):
+        nonlocal total
+        info = path.lstat()
+        name = str(path.relative_to(wt))
+        require(len(entries) < 512 and info.st_dev == device and info.st_uid == os.getuid()
+                and not info.st_mode & 0o022, "unsafe or excessive recovery data")
+        stamp = [info.st_ino, info.st_mode, info.st_mtime_ns]
+        entries[name] = stamp
+        if stat.S_ISDIR(info.st_mode):
+            require(path.name.lower() != ".git" and len(path.relative_to(wt).parts) < 32,
+                    "nested repository or excessive depth")
+            for child in path.iterdir():
+                visit(child)
+            return
+        total += info.st_size
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and total <= 8 << 20,
+                "unexpected recovery file")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            data = stream.read(info.st_size + 1)
+            require(os.path.samestat(info, os.fstat(fd)) and len(data) == info.st_size,
+                    "recovery file changed")
+        stamp.append(v6.sha256(data))
+        if name == ".git":
+            require(data == os.fsencode(f"gitdir: {admin}\n"), "unexpected Git pointer")
+        elif path.name == ".DS_Store":
+            require(data.startswith(b"\x00\x00\x00\x01Bud1"), "unknown Finder data")
+            # Rename preserves Finder metadata and macOS provenance in place.
+            # Keep the stricter existing deletion path unchanged.
+            if sys.platform == "darwin":
+                attrs = ret._bytes(["/usr/bin/xattr", str(path)]).splitlines()
+                require(set(attrs) <= {b"com.apple.FinderInfo", b"com.apple.provenance"},
+                        "unknown Finder attributes")
+                stamp.append(sorted(os.fsdecode(a) for a in attrs))
+            else:
+                ret._safe_finder_xattrs(w, path)
+        else:
+            blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest().encode()
+            mode = b"100755" if info.st_mode & 0o100 else b"100644"
+            require(tree.get(name) == (mode, blob), "unique recovery content")
+    visit(wt)
+    require(".git" in entries, "missing Git pointer")
+    return v6.sha256(stage._canonical_json(entries))
+
+
+def _archive_review(ctl, jid, *, online):
+    """Only a reviewed historical intent whose Git registration is already gone."""
+    row = _historical_selection(ctl).get(jid)
+    require(row is not None, "historical selection expired or revoked")
+    job = ret._load_exact_job(w, ctl.state, jid)
+    intent = job["retirement_intent"]
+    identity = intent["review_identity"]
+    proof = identity["historical_release"]
+    original = dict(job, updated_at=proof["previous_update"])
+    del original["retirement_intent"]
+    saved = (json.dumps(original, indent=2, sort_keys=True) + "\n").encode()
+    cp = job["last_checkpoint"]
+    require(proof["selection_sha256"] == row["selection_sha256"]
+            and proof["job_sha256"] == row["job_sha256"] == v6.sha256(saved)
+            and job["state"] == proof["previous_state"] and job["state"] in ("active", "ready")
+            and not job.get("worktree_released_at") and job["integration_commit"] is None
+            and not os.path.lexists(w._receipt_file(ctl.state, jid))
+            and intent["job_id"] == jid and intent["integration_commit"] is None
+            and ret.HASH.fullmatch(cp) and cp == intent["checkpoint"] == proof["checkpoint"]
+            and job["branch"] == w.JOB_BRANCH_PREFIX + jid and job["target_branch"] == "main"
+            and job["remote"] == "origin" and GITHUB_ORIGIN.fullmatch(job["remote_url"]),
+            "interrupted job identity changed")
+    repo, wt = Path(job["repo"]), Path(job["worktree"])
+    require(repo.is_relative_to(ctl.root) and repo != ctl.root and repo.resolve(strict=True) == repo
+            and (repo / ".git").is_dir() and not (repo / ".git").is_symlink()
+            and repo.samefile(w.repo_root(repo)) and w.repo_id(repo) == job["repo_id"]
+            and wt == repo.parent / ".worktrees" / job["repo_id"] / jid
+            and wt.resolve(strict=True) == wt and wt.is_dir()
+            and wt.stat().st_ino == identity["worktree_inode"]
+            and wt.stat().st_dev == identity["worktree_device"], "recovery directory changed")
+    ret._review_git_configuration(w, repo, ctl.root)
+    require(w.git(repo, "rev-parse", "refs/heads/" + job["branch"]).stdout.strip() == cp,
+            "recovery branch changed")
+    records = ret._git_bytes(repo, "worktree", "list", "--porcelain", "-z").split(b"\0")
+    require(os.fsencode("worktree " + str(wt)) not in records
+            and os.fsencode("branch refs/heads/" + job["branch"]) not in records,
+            "worktree still registered")
+    if online:
+        fresh = _historical_proof(original, repo, row, w._fetch_target(job))
+        require(fresh["reason"] == proof["reason"], "delivery evidence changed")
+    digest = _archive_inventory(repo, wt, job)
+    ret._check_handles(w, wt)
+    return {"job_id": jid, "inventory": digest, "job_sha256": v6.sha256(
+        ret._state_bytes(w, ctl.state, w.job_path(ctl.state, jid)))}
+
+
+def archive_selection_bytes(ctl, jid):
+    """Encode a separate one-day local archive approval. Never authorizes deletion."""
+    return stage._canonical_json(dict(_archive_review(ctl, jid, online=True),
+                                     created=int(time.time()), schema=1))
+
+
+def _archive_selection(ctl):
+    import operator_quiescence as q
+    path = stage.operator_parent(ctl.home) / "worktree-maintenance/archive-selection.json"
+    try:
+        raw = q.private_read(path, 4096)
+    except FileNotFoundError:
+        require(not os.path.lexists(path), "invalid archive review")
+        return None
+    data = json.loads(raw, object_pairs_hook=stage._unique_object)
+    require(type(data) is dict and set(data) == {"created", "schema", "job_id", "inventory", "job_sha256"}
+            and type(data["created"]) is int and data["schema"] == 1
+            and ret.JOB_ID.fullmatch(data["job_id"]), "invalid archive selection")
+    jid = data["job_id"]
+    if not 0 <= time.time() - data["created"] < 86400 or jid not in _historical_selection(ctl):
+        return None
+    job = ret._load_exact_job(w, ctl.state, jid)
+    if job.get("worktree_released_at") or not job.get("retirement_intent"):
+        return None
+    return data
+
+
+def _archive_pass(ctl, authorize, approval):
+    """Move the entire folder once into private custody. Never retry Git removal."""
+    import operator_quiescence as q
+    jid = approval["job_id"]
+    def check(online):
+        review = _archive_review(ctl, jid, online=online)
+        require(all(approval[k] == v for k, v in review.items()), "archive review changed")
+        authorize()
+        require(_archive_selection(ctl) == approval, "archive approval revoked")
+    with ret._retirement_job_lock(w, ctl.state, jid):
+        check(True)
+        def archive(recheck):
+            check(True)
+            hold = recheck()
+            job = ret._load_exact_job(w, ctl.state, jid)
+            wt = Path(job["worktree"])
+            root = stage.operator_parent(ctl.home) / "worktree-maintenance"
+            stage._operator_owned_directory(ctl.home, root, ctl.root, private_leaf=True)
+            dest = root / ("archive-" + approval["job_sha256"])
+            require(root.stat().st_dev == wt.stat().st_dev and not os.path.lexists(dest),
+                    "archive path unavailable or already attempted")
+            ret._check_quiescent_state(w, ctl.state)
+            check(False)
+            dest.mkdir(mode=0o700)
+            q.create_private(dest / "review.json", stage._canonical_json(
+                {"job": job, "approval": approval, "hold": hold}))
+            v6._fsync_dir(root)
+            target = dest / "checkout"
+            wt.rename(target)
+            v6._fsync_dir(wt.parent)
+            v6._fsync_dir(dest)
+            require(not os.path.lexists(wt) and _archive_inventory(
+                Path(job["repo"]), target, job) == approval["inventory"],
+                "archive needs operator inspection")
+            intent = job.pop("retirement_intent")
+            job.update(state="retired", worktree_released_at=w.now_iso(), gc_remote_deleted=False,
+                       retirement_audit={"historical_release": intent["review_identity"]["historical_release"],
+                                         "recovery_directory": str(dest), "inventory": approval["inventory"],
+                                         "volume_measurement": {"status": "unavailable"}})
+            w.save_job(ctl.state, job)
+        _with_idle_pause(ctl, archive)
+    return {"summary": "Archived interrupted checkout " + jid}
+
+
 def automatic_pass(ctl, authorize):
     """Check one candidate per menu tick. A held job cannot starve the rest."""
     import operator_quiescence as q
@@ -415,6 +596,9 @@ def automatic_pass(ctl, authorize):
     report = candidates(ctl.home, ctl.root, ctl.state, limit=MAX_RECORDS,
                         historical=_historical_selection(ctl))
     rows = report["candidates"]
+    approval = _archive_selection(ctl)
+    if approval:
+        rows.append({"job_id": approval["job_id"], "archive": approval})
     if not rows:
         return {"summary": "No eligible worktrees", "excluded": report["invalid"]}
     cursor = stage.operator_parent(ctl.home) / "worktree-maintenance" / "cursor.json"
@@ -427,6 +611,8 @@ def automatic_pass(ctl, authorize):
     row = next((row for row in rows if row["job_id"] > last), rows[0])
     jid = row["job_id"]
     w.atomic_json(cursor, jid)
+    if "archive" in row:
+        return _archive_pass(ctl, authorize, row["archive"])
 
     def confirm_selection():
         authorize()
