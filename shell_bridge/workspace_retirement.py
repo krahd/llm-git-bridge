@@ -233,7 +233,7 @@ def _safe_finder_xattrs(w, path: Path) -> None:
 
 
 def _check_checkout(w, repo: Path, wt: Path, *, allowed_root: Path | None = None,
-                    automatic: bool = False, historical: bool = False) -> dict:
+                    automatic: bool = False, historical: bool = False, cache=None) -> dict:
     """Review all ignored files and tracked content, including hydrated LFS.
 
     Plain Git `status` cannot see ignored payloads, hidden skip-worktree flags,
@@ -265,12 +265,27 @@ def _check_checkout(w, repo: Path, wt: Path, *, allowed_root: Path | None = None
     names = [x for x in _git_bytes(wt, "ls-files", "--others", "--ignored",
                                  "--exclude-standard", "--no-empty-directory", "-z").split(b"\0") if x]
     ignored_digest = hashlib.sha256()
+    cache_size = 0
     for rel in sorted(names):
         path = wt / os.fsdecode(rel)
         st = path.lstat()
-        _need(w, path.name == ".DS_Store" and stat.S_ISREG(st.st_mode) and
+        bytecode = (automatic and historical and cache is not None
+                    and path.parent.name == "__pycache__"
+                    and re.fullmatch(r"[\w.-]+\.cpython-3[0-9]{1,2}(?:\.opt-[12])?\.pyc",
+                                     path.name) is not None)
+        _need(w, (path.name == ".DS_Store" or bytecode) and stat.S_ISREG(st.st_mode) and
               st.st_nlink == 1 and 8 <= st.st_size <= MAX_DS_STORE_BYTES,
               "unexpected ignored content (including non-Finder files)")
+        if bytecode:
+            cache_size += st.st_size
+            _need(w, len(cache) < 256 and cache_size <= 2 * 1024 * 1024
+                  and path.resolve() == path and st.st_uid == os.getuid()
+                  and not st.st_mode & 0o111, "unsafe or oversized bytecode cache")
+            if platform.system() == "Darwin":
+                attrs = _bytes(["/usr/bin/xattr", str(path)], timeout=20)
+                _need(w, attrs in (b"", b"com.apple.provenance\n"), "bytecode has extended attributes")
+            else:
+                _need(w, hasattr(os, "listxattr") and not os.listxattr(path), "unexpected attributes")
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as source:
             current = os.fstat(source.fileno())
@@ -278,9 +293,14 @@ def _check_checkout(w, repo: Path, wt: Path, *, allowed_root: Path | None = None
                   and stat.S_ISREG(current.st_mode) and current.st_nlink == 1
                   and current.st_size == st.st_size, "ignored file identity changed")
             data = source.read(MAX_DS_STORE_BYTES + 1)
-            _need(w, len(data) == current.st_size and data[:8] == b"\x00\x00\x00\x01Bud1",
-                  "invalid or changed Finder file")
-        _safe_finder_xattrs(w, path)
+            _need(w, len(data) == current.st_size == st.st_size, "ignored content changed")
+            if bytecode:
+                _need(w, len(data) >= 16 and data[2:4] == b"\r\n", "invalid bytecode header")
+                # Opaque bytes only. Never import, deserialize or run repository code.
+                cache[rel.decode("utf-8")] = data.hex()
+            else:
+                _need(w, data[:8] == b"\x00\x00\x00\x01Bud1", "invalid or changed Finder file")
+                _safe_finder_xattrs(w, path)
         ignored_digest.update(len(rel).to_bytes(8, "big") + rel)
         ignored_digest.update(hashlib.sha256(data).digest())
     paths = [v[2] for v in entries]
@@ -416,7 +436,7 @@ def _registered_checkout(w, repo, job):
     return wt
 
 
-def _historical_snapshot(w, state, job_id, repo_arg):
+def _historical_snapshot(w, state, job_id, repo_arg, *, checkout_only=False):
     """Only for operator-selected historical jobs. No inferred integration receipt."""
     job = _load_exact_job(w, state, job_id)
     repo = Path(repo_arg)
@@ -425,15 +445,13 @@ def _historical_snapshot(w, state, job_id, repo_arg):
     _need(w, job.get("schema") == 1 and job.get("repo") == str(repo)
           and repo.resolve(strict=True) == repo and repo.samefile(w.repo_root(repo)),
           "historical repository changed")
-    _need(w, job.get("state") in ("active", "ready", "interrupted")
-          and job.get("integration_commit", False) is None
-          and not any(k in job for k in (
-              "conflict_target", "overlap_paths", "resource_overlap", "recovery_note",
-              "retirement_intent", "worktree_released_at", "retirement_audit", "integrated_at"))
-          and not os.path.lexists(w._receipt_file(state, job_id)),
-          "conflicted, recovered or inconsistent historical job")
-    _need(w, job["state"] != "interrupted" and not job.get("last_error"),
-          "interrupted or failed historical job")
+    if checkout_only and job.get("state") == "integrated":
+        _need(w, not os.path.lexists(w._receipt_file(state, job_id))
+              and not any(k in job for k in ("recovery_note", "retirement_intent", "retirement_audit")),
+              "legacy integration needs independent review")
+        _snapshot(w, state, job_id, repo_arg, HISTORICAL_IDLE_DAYS, True)
+    else:
+        _unfinished_record(w, state, job_id, job, checkout_only)
     cp = job.get("last_checkpoint")
     _need(w, HASH.fullmatch(cp or "") and HASH.fullmatch(job.get("base_commit") or "")
           and job.get("last_remote_checkpoint") == cp and job["branch"] == w.JOB_BRANCH_PREFIX + job_id,
@@ -446,6 +464,22 @@ def _historical_snapshot(w, state, job_id, repo_arg):
     _need(w, wt.resolve() == wt and wt.stat().st_mtime <= cutoff,
           "recent or redirected historical worktree")
     return job, repo, wt
+
+
+def _unfinished_record(w, state, job_id, job, checkout_only):
+    states = ("active", "ready", "interrupted")
+    if checkout_only:
+        states += ("conflicted", "failed")
+    _need(w, job.get("state") in states
+          and job.get("integration_commit", False) is None
+          and (checkout_only or not any(k in job for k in (
+              "conflict_target", "overlap_paths", "resource_overlap")))
+          and not any(k in job for k in ("recovery_note",
+              "retirement_intent", "worktree_released_at", "retirement_audit", "integrated_at"))
+          and not os.path.lexists(w._receipt_file(state, job_id)),
+          "conflicted, recovered or inconsistent historical job")
+    _need(w, checkout_only or (job["state"] != "interrupted" and not job.get("last_error")),
+          "interrupted or failed historical job")
 
 
 def _snapshot(w, state: Path, job_id: str, repo_arg: str, retention_days: int,
@@ -507,7 +541,11 @@ def _check_remote(w, state: Path, job: dict, repo: Path, allow_legacy: bool, *,
     tip = w.git(repo, "rev-parse", f"refs/remotes/{job['remote']}/{target}^{{commit}}").stdout.strip()
     _need(w, w._remote_ref(repo, target_url, target) == tip,
           "canonical target moved during verification")
-    integ = job["integration_commit"]
+    return _integration_evidence(w, state, job, repo, tip, allow_legacy)
+
+
+def _integration_evidence(w, state, job, repo, tip, allow_legacy):
+    integ, cp = job["integration_commit"], job["last_remote_checkpoint"]
     _need(w, w.git(repo, "merge-base", "--is-ancestor", integ, tip, check=False).returncode == 0,
           "integration not in canonical GitHub history")
     message = w.git(repo, "show", "-s", "--format=%B", integ).stdout.splitlines()
@@ -861,7 +899,9 @@ def _remove_verified(w, state, job, repo, wt, stats, identity, allow_legacy, *, 
     """Shared commit point after exact interactive or standing local authorization."""
     jid = job["job_id"]
     if historical is not None:
-        _need(w, not allow_legacy and job["integration_commit"] is None and
+        legacy = (job["state"] == "integrated" and historical["reason"] == "legacy_integration"
+                  and historical["integration"] == job["integration_commit"])
+        _need(w, not allow_legacy and (legacy or job["integration_commit"] is None) and
               historical["checkpoint"] == job["last_checkpoint"] and
               historical["main"] == identity["canonical_tip"] and
               historical["previous_state"] == job["state"],
@@ -906,7 +946,8 @@ def _remove_verified(w, state, job, repo, wt, stats, identity, allow_legacy, *, 
                                    before, _volume_available(wt.parent))}
     if historical is not None:
         job["retirement_audit"]["historical_release"] = historical
-        job["state"] = "retired"
+        if not legacy:
+            job["state"] = "retired"
     w.save_job(state, job)
     return {"job": jid, "retired": True, "metadata": job["retirement_audit"],
             "local_branch_kept": True, "remote_branch_kept": True,

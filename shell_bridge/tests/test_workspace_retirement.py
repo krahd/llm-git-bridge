@@ -121,16 +121,119 @@ class RetireTests(unittest.TestCase):
         w.atomic_json(selected, json.loads(raw))
         return wt, path, selected
 
+    def _checkout_review(self, state):
+        import operator_retirement as menu
+        wt, path, previous = self._old_workspace(changed=True, state=state)
+        job = json.loads(path.read_text())
+        # The only remote copy of this commit is the job branch.
+        w.git(self.repo, "push", "--force", "origin", job["base_commit"] + ":refs/heads/main")
+        job["last_error"] = "validation failed"
+        if state == "conflicted":
+            job["overlap_paths"] = ["file.txt"]
+        w.atomic_json(path, job)
+        previous.unlink()
+        selected = previous.with_name("checkout-selection.json")
+        raw = menu.checkout_selection_bytes(
+            self._identity(), {"old-job": v6.sha256(path.read_bytes())})
+        w.atomic_json(selected, json.loads(raw))
+        return wt, path, selected
+
+    def test_checkout_only_releases_clean_conflict_without_claiming_delivery(self):
+        wt, path, selected = self._checkout_review("conflicted")
+        before = json.loads(path.read_text())
+        result = self._menu_pass()
+        self.assertIn("Retired worktree", result["summary"])
+        self.assertFalse(result["continue_cleanup"])
+        self.assertFalse(wt.exists())
+        after = json.loads(path.read_text())
+        proof = after["retirement_audit"]["historical_release"]
+        self.assertEqual(proof["reason"], "branch_preserved")
+        self.assertEqual(proof["previous_state"], "conflicted")
+        self.assertEqual(proof["main"], before["base_commit"])
+        self.assertEqual(after["last_error"], before["last_error"])
+        self.assertEqual(after["overlap_paths"], before["overlap_paths"])
+        self.assertIsNone(after["integration_commit"])
+        self.assertFalse(w._receipt_file(self.state, "old-job").exists())
+        w._verify_remote_branch(self.repo, str(self.origin), before["branch"], before["last_checkpoint"])
+
+    def test_checkout_only_interrupted_job_honors_revocation_and_expiry(self):
+        wt, path, selected = self._checkout_review("interrupted")
+        doc = json.loads(selected.read_text())
+        w.atomic_json(selected, dict(doc, created=1))
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+        w.atomic_json(selected, doc)
+        def revoke():
+            selected.unlink()
+            return {}
+        self.assertIn("selection revoked", self._menu_pass(recheck=revoke)["summary"])
+        self.assertTrue(wt.is_dir())
+        self.assertNotIn("retirement_intent", json.loads(path.read_text()))
+
+    def test_checkout_only_failed_job_kept_after_late_write(self):
+        wt, path, selected = self._checkout_review("failed")
+        def change():
+            (wt / "new.txt").write_text("unique")
+            return {}
+        self.assertIn("Kept", self._menu_pass(recheck=change)["summary"])
+        self.assertEqual((wt / "new.txt").read_text(), "unique")
+
+    def test_checkout_only_stale_branch_preserved(self):
+        wt, path, selected = self._checkout_review("active")
+        job = json.loads(path.read_text())
+        w.git(self.repo, "push", "origin", "--delete", job["branch"])
+        self.assertIn("Kept", self._menu_pass()["summary"])
+        self.assertTrue(wt.exists())
+
+    def test_checkout_only_reflog_must_be_preserved_on_branch(self):
+        wt, path, selected = self._checkout_review("ready")
+        log = Path(w.git(wt, "rev-parse", "--absolute-git-dir").stdout.strip()) / "logs/HEAD"
+        saved = log.read_bytes()
+        def add_entry(oid):
+            log.write_bytes(saved + (oid + " " + oid + " checkout\n").encode())
+            os.utime(log, (950000000, 950000000))
+        add_entry("b" * 40)
+        self.assertIn("additional local reflog", self._menu_pass()["summary"])
+        add_entry(w.git(wt, "rev-parse", "HEAD~2").stdout.strip())
+        self.assertIn("Retired worktree", self._menu_pass()["summary"])
+
+    def _bytecode_checkout(self):
+        wt, path, selected = self._checkout_review("interrupted")
+        (self.repo / ".git/info/exclude").write_text("*.pyc\n")
+        file = wt / "__pycache__/old.cpython-311.pyc"
+        file.parent.mkdir()
+        data = b"xx\r\n" + bytes(20)
+        file.write_bytes(data)
+        for f in (file, file.parent, wt):
+            os.utime(f, (950000000, 950000000))
+        return wt, path, selected, file, data
+
+    def test_checkout_only_archives_ignored_bytecode_as_opaque_bytes(self):
+        wt, path, selected, file, data = self._bytecode_checkout()
+        self.assertIn("Retired worktree", self._menu_pass()["summary"])
+        proof = json.loads(path.read_bytes())["retirement_audit"]["historical_release"]
+        archive = selected.parent / ("bytecode-" + proof["cache_sha256"] + ".json")
+        self.assertEqual(v6.sha256(archive.read_bytes()), proof["cache_sha256"])
+        self.assertEqual(bytes.fromhex(json.loads(archive.read_bytes())[str(file.relative_to(wt))]), data)
+        self.assertFalse(wt.exists())
+
+    def test_checkout_only_preserves_source_on_archive_failure(self):
+        wt, path, selected, file, data = self._bytecode_checkout()
+        with patch("operator_retirement._save_cache", side_effect=OSError("disk full")):
+            self.assertIn("disk full", self._menu_pass()["summary"])
+        self.assertEqual(file.read_bytes(), data)
+        self.assertNotIn("retirement_intent", json.loads(path.read_bytes()))
+
     def _identity(self):
         import operator_retirement as menu
         cfg = dict.fromkeys(menu.stage.IDENTITY, "fixture")
         cfg.update(state_dir=str(self.state), allowed_root=str(self.repo.parent))
         return cfg
 
-    def _interrupted_checkout(self):
+    def _interrupted_checkout(self, checkout_only=False):
         import operator_retirement as menu
         from types import SimpleNamespace
-        wt, path, selection = self._old_workspace(idle=True)
+        wt, path, selection = (self._checkout_review("failed") if checkout_only
+                               else self._old_workspace(idle=True))
         original = w.git
         def interrupt(repo, *args, **kwargs):
             if args[:2] == ("worktree", "remove"):
@@ -158,6 +261,14 @@ class RetireTests(unittest.TestCase):
         approval = selection.with_name("archive-selection.json")
         w.atomic_json(approval, json.loads(raw))
         return wt, path, approval
+
+    def test_checkout_only_archive_retains_failure_after_partial_removal(self):
+        wt, path, approval = self._interrupted_checkout(checkout_only=True)
+        self.assertIn("Archived interrupted", self._menu_pass()["summary"])
+        proof = json.loads(path.read_bytes())["retirement_audit"]["historical_release"]
+        self.assertEqual(proof["reason"], "branch_preserved")
+        self.assertEqual(proof["previous_state"], "failed")
+        self.assertFalse(wt.exists())
 
     def test_history_archive_requires_separate_review_and_preserves_contents(self):
         wt, path, approval = self._interrupted_checkout()

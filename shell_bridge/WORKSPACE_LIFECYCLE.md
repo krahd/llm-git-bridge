@@ -110,7 +110,7 @@ Each pass rotates through one candidate, so a blocked job cannot keep others
 from being checked. The menu shows the latest outcome. An integrated checkout must be
 at least 14 days past integration, carry the bridge's exact lock and modern
 receipt, and match both its GitHub checkpoint and the verified integration
-on `origin/main`. Older integrated jobs without receipts stay in place.
+on `origin/main`. Older integrated jobs without receipts stay in place by default.
 
 ### Reviewing unfinished historical records
 
@@ -140,11 +140,44 @@ task was completed. The bridge records `idle_duplicate` or
 marks the checkout retired and retains both branches and job history.
 It never creates an integration receipt for these jobs.
 
+### Releasing a checkout without declaring delivery
+
+A separate operator selection allows recovery of disk space for an inactive
+job even if it was interrupted, failed, conflicted or never integrated.
+Use `operator_retirement.checkout_selection_bytes` with the reviewed job
+digests and the same private creation procedure for
+`worktree-maintenance/checkout-selection.json`. This grant has its own
+purpose, the same 100-record limit, identity, expiry and revocation rules.
+The earlier review list never grants this permission.
+
+The bridge still requires 30 days of inactivity, a clean locked checkout,
+a recorded base reachable from its checkpoint and the exact local and live
+GitHub job branches at that checkpoint. Additional checkout reflog revisions
+must be ancestors of that same commit. A saved recovery note, pending
+operation, or inconsistent integration record blocks release. A pre-receipt
+integration also needs the original job trailers and verified ancestry on
+GitHub main. A missing modern receipt cannot use that exception.
+
+The audit records the prior state and whether the proof was
+`branch_preserved` or `legacy_integration`. Retiring the former preserves
+error details without asserting completion. Integrated jobs stay integrated.
+After success with more selected checkouts pending, the menu checks again
+after 30 seconds. Each check requires fresh authorization, an idle bridge
+and its own pause and resume. Holds leave the normal timer in charge.
+
+Only this explicit checkout selection can preserve ignored CPython bytecode
+under `__pycache__`. For up to 256 regular files and 2 MiB total the bridge
+saves opaque bytes in a private `bytecode-<sha256>.json` in the maintenance
+directory. It verifies the entire archive before removal and records the hash
+in the audit. Each JSON key is a relative filename and its value is hexadecimal
+file content. Missing evidence, archive failure or other ignored content
+apart from verified Finder metadata keeps the checkout in place.
+
 ### Shared preservation checks
 
 The bridge inspects tracked bytes and LFS content, Git settings and index
 flags, ignored and untracked files, open handles, and worktree registration.
-It skips populated submodules and nested repositories. Only empty gitlink
+It skips populated submodules and nested repositories. Outside this bytecode exception, only empty gitlink
 directories and validated ignored Finder metadata are allowed as exceptions.
 Local extras stay in the worktree. Cleanup never purges backups or snapshots.
 
