@@ -195,7 +195,11 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 self?.pollPermissions()
             }
             timer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in
-                self?.checkAutomaticUpdates()
+                // Startup can overlap a release handoff holding the operator lock.
+                // Re-read an unavailable preference, without replaying any operation.
+                guard let self, !self.updateBusy, self.updatePanel == nil else { return }
+                if self.cleanupMode == nil { self.refreshUpdatePolicy() }
+                else { self.checkAutomaticUpdates() }
             }
             DispatchQueue.main.async { self.refreshUpdatePolicy() }
             return
@@ -945,8 +949,15 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func checkWorktrees() {
         guard integratedMenu, !bootstrapUpdate, !updateBusy, updatePanel == nil,
               cleanupMode == "automatic" else { return }
-        runBridgeUpdate(["bridge-worktree-auto"]) { success, output in
+        runBridgeUpdate(["bridge-worktree-auto"]) { [self] success, output in
             self.showCleanupResult(success, output)
+            if success, let result = try? JSONSerialization.jsonObject(
+                with: Data(output.utf8)) as? [String: Any],
+                result["continue_cleanup"] as? Bool == true {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                    self?.checkWorktrees()
+                }
+            }
         }
     }
 
@@ -966,7 +977,7 @@ final class ApprovalController: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func enableCleanup() {
         guard !updateBusy, updatePanel == nil else { return }
         presentUpdateReview("Automatically clean up verified worktrees?",
-                            detail: "Every 15 minutes the bridge may pause when idle and remove one verified checkout. Integrated jobs need a receipt and 14 days. Separately selected historical jobs need 30 idle days and proof of delivery or explicit permission for unchanged copies. Branches, job records and shared LFS data stay on disk.",
+                            detail: "The bridge checks every 15 minutes. Each idle pause can release one verified checkout. Integrated jobs normally need a receipt and 14 days. Separately selected jobs need 30 idle days. Explicit checkout selection allows failed or unfinished jobs backed by exact GitHub branches, with another check 30 seconds after success. Branches, job records and shared LFS data stay on disk.",
                             button: "Enable Cleanup", action: #selector(confirmCleanup(_:)))
     }
 

@@ -13,6 +13,15 @@ import operator_stage as stage
 
 
 class BridgeUpdateMenuTests(unittest.TestCase):
+    def test_timer_recovers_unread_preference_after_activation_guard(self):
+        source = (Path(__file__).resolve().parents[1] / "approval_gui.swift").read_text()
+        tick = source.split("withTimeInterval: 900, repeats: true)", 1)[1].split("DispatchQueue.main", 1)[0]
+        self.assertIn("!self.updateBusy, self.updatePanel == nil", tick)
+        self.assertIn("if self.cleanupMode == nil { self.refreshUpdatePolicy() }", tick)
+        self.assertIn("else { self.checkAutomaticUpdates() }", tick)
+        self.assertNotIn("setCleanupMode", tick)
+        self.assertNotIn("bridge-worktree-auto", tick)
+
     def test_reviewed_and_automatic_preparation_use_qualified_target(self):
         self.cfg['operator_approval_app'] = str(self.home / 'installed/Local Executor Approval.app')
         plan = {'release_dir': str(self.home / self.commit), 'release_commit': self.commit}
