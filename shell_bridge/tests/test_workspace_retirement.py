@@ -344,6 +344,70 @@ class RetireTests(unittest.TestCase):
         self.assertFalse((archive / "complete.json").exists())
         self.assertIn("No eligible", self._menu_pass()["summary"])
 
+    def _pending_handover(self):
+        import operator_retirement as menu
+        wt, path, grant, archive = self._preservation_fixture()
+        original = w.git
+        def stop(repo, *args, **kwargs):
+            if args[:2] == ("worktree", "unlock"):
+                raise OSError("unavailable")
+            return original(repo, *args, **kwargs)
+        with patch.object(w, "git", side_effect=stop):
+            with self.assertRaisesRegex(v6.Hold, "preservation evidence"):
+                self._menu_pass()
+        self.assertTrue((archive / "preservation-hold.json").is_file())
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+        row = json.loads(grant.read_bytes())["rows"][0]
+        row["handover"] = menu._snapshot_id([v6.sha256((archive / "intent.json").read_bytes()),
+                                              v6.sha256(path.read_bytes())])
+        grant.rename(grant.with_name("paused.json"))
+        grant.write_bytes(menu.custody_selection_bytes(self._identity(), [row]))
+        grant.chmod(0o600)
+        return wt, path, grant, archive
+
+    def test_preservation_custody_verified_locked_handover(self):
+        wt, path, grant, archive = self._pending_handover()
+        before = (archive / "intent.json").read_bytes()
+        self.assertIn("released old-job", self._menu_pass()["summary"])
+        self.assertEqual(before, (archive / "intent.json").read_bytes())
+        self.assertTrue((archive / "reconciliation.json").is_file())
+        self.assertTrue((archive / "complete.json").is_file())
+        self.assertEqual((archive / "files/file.txt").read_bytes(), b"not yet staged")
+        self.assertFalse((archive / "files/.bridge/validation.json").exists())
+        self.assertEqual(json.loads(path.read_bytes())["state"], "retired")
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+
+    def test_preservation_custody_changed_handover_stops(self):
+        wt, path, grant, archive = self._pending_handover()
+        (archive / "files/notes").write_text("late edit")
+        with self.assertRaisesRegex(v6.Hold, "preservation evidence"):
+            self._menu_pass()
+        self.assertTrue((archive / "recovery-hold.json").is_file())
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+        self.assertEqual((archive / "files/notes").read_text(), "late edit")
+        self.assertIn("locked", w.git(self.repo, "worktree", "list", "--porcelain").stdout)
+        self.assertIn("retirement_intent", json.loads(path.read_bytes()))
+
+    def test_preservation_custody_handover_refuses_reused_path(self):
+        wt, path, grant, archive = self._pending_handover()
+        wt.mkdir()
+        (wt / "new").write_text("unrelated")
+        with self.assertRaisesRegex(v6.Hold, "preservation evidence"):
+            self._menu_pass()
+        self.assertEqual((wt / "new").read_text(), "unrelated")
+        self.assertTrue((archive / "files/.bridge/validation.json").is_file())
+        self.assertFalse((archive / "reconciliation.json").exists())
+
+    def test_preservation_custody_handover_refuses_modified_job(self):
+        wt, path, grant, archive = self._pending_handover()
+        job = json.loads(path.read_bytes())
+        job["state"] = "integrated"
+        w.save_job(self.state, job)
+        with self.assertRaisesRegex(v6.Hold, "preservation evidence"):
+            self._menu_pass()
+        self.assertTrue((archive / "files/.bridge/validation.json").is_file())
+        self.assertFalse((archive / "reconciliation.json").exists())
+
     def test_preservation_custody_lfs_requires_shared_content(self):
         import hashlib
         data = b"locally hydrated"

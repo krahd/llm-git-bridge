@@ -233,6 +233,27 @@ An attempted directory without `complete.json` requires local inspection.
 Keep both paths and the journal intact. The timer skips prior attempts,
 including incomplete ones. Never replay an interrupted removal.
 
+### Reviewing a stopped handover before Git removal
+
+An ordinary selection always skips prior attempts. If the full directory has
+moved but Git still has the original locked registration and unchanged job
+intent, a local operator can inspect both paths and all saved evidence. Keep
+the original grant under a separate private name. For this specific case only,
+create a fresh selection with an extra `handover` field on the inspected row.
+Its value is `_snapshot_id([sha256_of_original_intent_json, sha256_of_live_job_file])`
+using lowercase hex digests of the exact file bytes. Bind the original
+snapshot and do not infer consent from an earlier attempt.
+
+The menu prioritizes that review. Under a fresh idle pause it must still find
+the exact job, lock, untouched administration data, local recovery refs, live
+GitHub history and a matching complete inventory in private storage. The
+original checkout path must remain absent. No checkout is moved again.
+Before Git can unregister, the controller exclusively creates
+`reconciliation.json`. That marker, a completed attempt, or a recovery hold
+prevents another automatic attempt. Changed evidence, an unlocked registration
+or a prior removal needs separate inspection. Private diagnostic records
+capture the failing step without recording command output or file contents.
+
 ### Interrupted historical removal on macOS
 
 The menu retries an unavailable startup preference at the next timer tick
