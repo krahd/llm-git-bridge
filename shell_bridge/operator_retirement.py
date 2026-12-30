@@ -880,7 +880,9 @@ def _validate_custody(doc, cfg):
             "invalid preservation grant")
     seen = set()
     for row in doc["rows"]:
-        require(type(row) is dict and set(row) == {"repo", "worktree", "job_id", "snapshot"}
+        require(type(row) is dict and set(row) - {"handover"} == {"repo", "worktree", "job_id", "snapshot"}
+                and ("handover" not in row or (row["job_id"] and
+                     re.fullmatch("[0-9a-f]{64}", row["handover"])))
                 and all(type(row[k]) is str and Path(row[k]).is_absolute()
                         and ".." not in Path(row[k]).parts for k in ("worktree", "repo"))
                 and (row["job_id"] is None or ret.JOB_ID.fullmatch(row["job_id"]))
@@ -965,9 +967,105 @@ def _custody_release(ctl, folder, review, row, hold, confirm):
     wt.rename(checkout)
     v6._fsync_dir(wt.parent)
     v6._fsync_dir(folder)
+    _finish_handover(ctl, folder, review, row, hold, confirm, before)
+
+
+def _handover_review(ctl, folder, row):
+    """Review a separately selected, still-locked handover before any Git removal."""
+    import operator_quiescence as q
+    stage._operator_owned_directory(ctl.home, folder, ctl.root, private_leaf=True)
+    require(not any(os.path.lexists(folder / f) for f in (
+        "complete.json", "git-pointer", "reconciliation.json")), "prior registration decision")
+    raw = q.private_read(folder / "intent.json", 2 << 20)
+    jid = row["job_id"]
+    live = ret._state_bytes(w, ctl.state, w.job_path(ctl.state, jid))
+    require(_snapshot_id([v6.sha256(raw), v6.sha256(live)]) == row["handover"],
+            "handover record or pending job changed")
+    record = json.loads(raw, object_pairs_hook=stage._unique_object)
+    key, original = record["evidence"], record["job"]
+    require(_snapshot_id(key) == row["snapshot"] and all(
+        record["grant"][k] == row[k] for k in ("snapshot", "repo", "worktree", "job_id"))
+        and all(key[k] == row[k] for k in ("repo", "worktree", "job_id"))
+        and original["job_id"] == jid and original["worktree"] == row["worktree"]
+        and v6.sha256((json.dumps(original, indent=2, sort_keys=True) + "\n").encode())
+        == key["job_sha256"], "original handover does not match selection")
+    job = json.loads(live, object_pairs_hook=stage._unique_object)
+    pending = job["retirement_intent"]
+    require(pending == dict(job_id=jid, preservation=row["snapshot"], directory=str(folder),
+                            created_at=pending["created_at"])
+            and job == dict(original, updated_at=job["updated_at"], retirement_intent=pending),
+            "unexpected pending job")
+    repo, wt, admin = (Path(key[k]) for k in ("repo", "worktree", "admin"))
+    checkout = folder / "files"
+    head, branch = key["head"], key["branch"]
+    require(not os.path.lexists(wt) and wt.parent.resolve(strict=True) == wt.parent
+            and wt.is_relative_to(ctl.root) and repo.is_relative_to(ctl.root)
+            and repo.samefile(original["repo"]) and branch == "refs/heads/" + w.JOB_BRANCH_PREFIX + jid
+            and all(p.resolve(strict=True) == p and p.is_dir() and p.stat().st_uid == os.getuid()
+                    for p in (repo, checkout, admin)) and admin.parent == repo / ".git/worktrees"
+            and [[p.stat().st_dev, p.stat().st_ino] for p in (repo, checkout, admin)] == key["nodes"],
+            "unverified handover paths")
+    require([ret._review_git_configuration(w, p, ctl.root) for p in (repo, checkout)] == key["config"]
+            and not os.path.lexists(repo / ".git/info/grafts")
+            and (repo / ".git/objects").resolve() == repo / ".git/objects"
+            and not os.path.lexists(repo / ".git/objects/info/alternates")
+            and w.git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "false"
+            and repo.samefile(w.repo_root(repo)), "repository changed after handover")
+    saved = {}
+    for group in ("metadata", "objects"):
+        dest = folder / group
+        require(dest.resolve(strict=True) == dest and dest.is_dir(), "redirected recovery data")
+        for name, sha in key[group].items():
+            data = q.private_read(dest / name.replace("/", "-"), 129 << 20)
+            require(v6.sha256(data) == sha, "saved Git data changed")
+            if group == "metadata":
+                saved[name] = data
+    require(saved["locked"].strip() == os.fsencode("ChatGPT workspace " + jid)
+            and saved["gitdir"] == os.fsencode(str(wt / ".git") + "\n")
+            and saved["HEAD"] == os.fsencode("ref: " + branch + "\n")
+            and (checkout / ".git").is_file() and not (checkout / ".git").is_symlink()
+            and (checkout / ".git").read_bytes() == os.fsencode(f"gitdir: {admin}\n")
+            and w.git(repo, "rev-parse", branch).stdout.strip() == head, "lock or branch changed")
+    _custody_registration(repo, wt, head, branch)
+    prefix = "refs/bridge-recovery/" + row["snapshot"] + "/"
+    independent = w.git(repo, "merge-base", "--independent", *key["pins"]).stdout.splitlines()
+    for oid in {head, *independent}:
+        require(w.git(repo, "rev-parse", prefix + oid).stdout.strip() == oid,
+                "missing recovery history")
+    _custody_remote(repo, key["url"], head, branch)
+    inventory = q.private_read(folder / "inventory.json", 256 << 20)
+    require(v6.sha256(inventory) == key["inventory"], "saved inventory changed")
+    ret._check_handles(w, admin)
+    ret._check_handles(w, checkout)
+    return key, json.loads(inventory), job, saved, {}
+
+
+def _finish_handover(ctl, folder, review, row, hold, confirm, before):
+    import operator_quiescence as q
+    key, inventory, job, saved, _ = review
+    repo, wt, admin = (Path(key[k]) for k in ("repo", "worktree", "admin"))
+    head, branch = key["head"], key["branch"]
+    checkout = folder / "files"
+    prefix = "refs/bridge-recovery/" + row["snapshot"] + "/"
+    require(checkout.resolve(strict=True) == checkout and
+            [checkout.stat().st_dev, checkout.stat().st_ino] == key["nodes"][1],
+            "moved checkout replaced")
+    # A just-moved folder may have transient readers. Never proceed without
+    # a clean scan. Re-read all content after the last handle check.
+    for attempt in range(3):
+        try:
+            ret._check_handles(w, checkout)
+            break
+        except w.WorkspaceError:
+            if attempt == 2:
+                raise
+            time.sleep(2)
     require(ret.preservation_inventory(w, repo, checkout, head) == inventory,
             "checkout changed during handover, retained complete recovery directory")
     ret._check_handles(w, checkout)
+    ret._check_handles(w, admin)
+    if job:
+        require(ret._load_exact_job(w, ctl.state, job["job_id"]) == job, "pending job changed")
     confirm()
     require(admin.resolve(strict=True) == admin and
             [admin.stat().st_dev, admin.stat().st_ino] == key["nodes"][2]
@@ -976,6 +1074,9 @@ def _custody_release(ctl, folder, review, row, hold, confirm):
                  if not p.is_dir()} == saved, "Git metadata changed during handover")
     _custody_registration(repo, wt, head, branch)
     require(not os.path.lexists(wt), "checkout path reused during handover")
+    if "handover" in row:
+        q.create_private(folder / "reconciliation.json", stage._canonical_json(
+            {"grant": row, "hold": hold}))
     if job:
         w.git(repo, "worktree", "unlock", str(wt))
     require(not os.path.lexists(wt), "checkout path reappeared")
@@ -1022,21 +1123,45 @@ def _custody_pass(ctl, authorize, row, more):
         return result
     try:
         with ret._retirement_job_lock(w, ctl.state, jid) if jid else contextlib.nullcontext():
-            require(not os.path.lexists(folder), "prior preservation attempt")
-            evidence = review()[0]
-            ret._check_handles(w, wt)
-            ret._check_handles(w, Path(evidence["admin"]))
-            def preserve(recheck):
-                hold = recheck()
-                current = review()
-                _custody_release(ctl, folder, current, row, hold, confirm)
-            _with_idle_pause(ctl, preserve)
+            if "handover" in row:
+                def reconcile(recheck):
+                    hold = recheck()
+                    confirm()
+                    current = _handover_review(ctl, folder, row)
+                    ret._check_quiescent_state(w, ctl.state)
+                    _finish_handover(ctl, folder, current, row, hold, confirm,
+                                     ret._volume_available(folder))
+                confirm()
+                _handover_review(ctl, folder, row)
+                _with_idle_pause(ctl, reconcile)
+            else:
+                require(not os.path.lexists(folder), "prior preservation attempt")
+                evidence = review()[0]
+                ret._check_handles(w, wt)
+                ret._check_handles(w, Path(evidence["admin"]))
+                def preserve(recheck):
+                    hold = recheck()
+                    current = review()
+                    _custody_release(ctl, folder, current, row, hold, confirm)
+                _with_idle_pause(ctl, preserve)
         return {"summary": "Preserved local changes and released " + wt.name,
                 "continue_cleanup": more}
     except (w.WorkspaceError, OSError, ValueError, KeyError, TypeError, RuntimeError,
             subprocess.SubprocessError, v6.Hold) as exc:
         intent, _, present = ctl.read_operation()
         if intent or present or os.path.lexists(folder):
+            if folder.is_dir() and folder.resolve() == folder:
+                import operator_quiescence as q
+                name = "recovery-hold.json" if "handover" in row else "preservation-hold.json"
+                frames = []
+                tb = exc.__traceback__
+                while tb:
+                    frames.append([tb.tb_frame.f_code.co_name, tb.tb_lineno])
+                    tb = tb.tb_next
+                if not os.path.lexists(folder / name):
+                    q.create_private(folder / name, stage._canonical_json({
+                        "error": type(exc).__name__, "errno": getattr(exc, "errno", None),
+                        "frames": frames, "snapshot": row["snapshot"]}))
             raise v6.Hold("Inspect preservation evidence for " + row["snapshot"]) from exc
         return {"summary": "Kept " + wt.name + " after preservation review"}
 
@@ -1053,7 +1178,10 @@ def automatic_pass(ctl, authorize):
     rows = report["candidates"]
     for entry in _custody_selection(ctl):
         dest = _custody_root(ctl) / ("preserved-" + entry["snapshot"])
-        if not os.path.lexists(dest):
+        if ("handover" in entry and dest.is_dir() and not dest.is_symlink()
+                and not any(os.path.lexists(dest / name) for name in (
+                    "complete.json", "git-pointer", "reconciliation.json", "recovery-hold.json"))
+                or "handover" not in entry and not os.path.lexists(dest)):
             rows.append({"job_id": "preserve-" + entry["snapshot"], "custody": entry})
     approval = _archive_selection(ctl)
     if approval:
@@ -1068,6 +1196,8 @@ def automatic_pass(ctl, authorize):
     require(isinstance(last, str), "invalid worktree cleanup cursor")
     rows.sort(key=lambda row: row["job_id"])
     row = next((row for row in rows if row["job_id"] > last), rows[0])
+    # Reconcile an individually reviewed, pending handover first.
+    row = next((r for r in rows if "handover" in r.get("custody", {})), row)
     jid = row["job_id"]
     w.atomic_json(cursor, jid)
     more = any((r.get("checkout_only") or "custody" in r) and r is not row for r in rows)
