@@ -189,6 +189,50 @@ use Local Executor Maintenance to inspect the hold and restore admission.
 An unresolved removal intent needs separate exact-job reconciliation.
 The timer cannot replay that removal or adopt another maintenance operation.
 
+### Preserving local changes before releasing a checkout
+
+The local operator can review an old linked checkout with
+`operator_retirement.custody_review`. This is separate from ordinary retirement.
+The review compares files with the actual Git commit and independently checks
+shared LFS payloads. It binds the path, repository, branch, commit, job record,
+Git settings, checkout metadata, staged blobs, file inventory and inode identities.
+The operator can use `custody_selection_bytes` to encode the reviewed rows
+(`repo`, `worktree`, `job_id` and the canonical SHA-256 of the returned evidence
+as `snapshot`). Create the private `preservation-selection.json` under
+`worktree-maintenance` using the same operator guard and private creation
+procedure. Removing it revokes the grant. Earlier selections cannot grant this
+permission. It expires after 30 days and accepts up to 100 exact reviews.
+
+The menu requires 30 idle days, matching live GitHub history, a linked checkout
+under the allowed root and a verified idle pause. A saved job needs its own
+branch, lock, repository and preserved checkpoints. An explicitly selected
+unlocked scratch checkout in a recognized temporary directory can qualify
+without a job. A moved published branch, foreign lock, nested repository,
+interrupted Git operation, active handle or changed review blocks the operation.
+The menu never pushes branches or infers integration from this workflow.
+
+Each attempt creates a private, same-volume `preserved-<snapshot>` directory.
+The bridge verifies copies of the Git metadata and staged blobs, creates local
+recovery refs, and renames the checkout into `files`. It compares the full
+inventory again before asking Git to unregister the absent original path. It
+then discards only individual regular files inside private storage that match
+verified Git or shared LFS content, after rechecking identity and bytes.
+Links, unusual metadata, local edits and extra files remain in storage.
+Nothing executes from the preserved checkout.
+
+To recover, use `intent.json` to identify the original repository and commit.
+In a fresh separate checkout of that commit, consult `inventory.json` for missing
+paths, original modes, hashes and local versions under `files`. Inspect links
+before copying them. The original index is in `metadata/index`. The `objects`
+directory contains staged blobs differing from the commit, named by Git ID.
+The matching recovery ref prefix is recorded in `complete.json`. Keep the
+shared repository and LFS store. This is a local recovery record, not an
+independent repository backup.
+
+An attempted directory without `complete.json` requires local inspection.
+Keep both paths and the journal intact. The timer skips prior attempts,
+including incomplete ones. Never replay an interrupted removal.
+
 ### Interrupted historical removal on macOS
 
 The menu retries an unavailable startup preference at the next timer tick

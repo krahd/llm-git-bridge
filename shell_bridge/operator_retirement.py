@@ -649,6 +649,398 @@ def _save_cache(ctl, cache, proof):
     require(q.private_read(dest, 5 * 1024 * 1024) == raw, "bytecode archive mismatch")
 
 
+
+# Separate exact grants for preserving local work. Ordinary retirement can
+# never select these paths or infer permission from a GitHub branch alone.
+def _custody_root(ctl):
+    folder = stage.operator_parent(ctl.home) / "worktree-maintenance"
+    stage._operator_owned_directory(ctl.home, folder, ctl.root, private_leaf=True)
+    return folder
+
+
+def _snapshot_id(value):
+    return v6.sha256(stage._canonical_json(value))
+
+
+def _custody_admin(repo, wt, job):
+    """Identify the exact live linked checkout and preserve per-worktree Git data."""
+    import stat
+    pointer = wt / ".git"
+    require(pointer.is_file() and not pointer.is_symlink() and pointer.stat().st_size < 4096,
+            "not a linked checkout")
+    admin = Path(os.fsdecode(ret._git_bytes(wt, "rev-parse", "--absolute-git-dir").strip()))
+    require(admin.resolve(strict=True) == admin and admin.parent.samefile(repo / ".git/worktrees")
+            and pointer.read_bytes() == os.fsencode(f"gitdir: {admin}\n"),
+            "mismatched linked checkout pointer")
+    allowed = {"HEAD", "index", "gitdir", "commondir", "ORIG_HEAD", "logs/HEAD",
+               "FETCH_HEAD", "COMMIT_EDITMSG", "locked"}
+    saved = {}
+    for item in admin.rglob("*"):
+        info = item.lstat()
+        name = str(item.relative_to(admin))
+        if stat.S_ISDIR(info.st_mode):
+            require(name in ("logs", "refs", "refs/worktree"), "private Git operation or refs")
+            continue
+        require(name in allowed and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_uid == os.getuid() and not info.st_mode & 0o022 and info.st_size < 16 << 20,
+                "unsafe Git metadata or operation in progress")
+        require(info.st_mtime <= time.time() - ret.HISTORICAL_IDLE_DAYS * 86400,
+                "recent Git activity")
+        saved[name] = item.read_bytes()
+    require(saved.get("gitdir") == os.fsencode(str(pointer) + "\n")
+            and saved.get("commondir") == b"../..\n" and "index" in saved
+            and "logs/HEAD" in saved and "HEAD" in saved, "incomplete linked Git metadata")
+    if job:
+        require(saved.get("locked", b"").strip() == os.fsencode("ChatGPT workspace " + job["job_id"]),
+                "worktree lock ownership changed")
+    else:
+        require("locked" not in saved, "unattributed or foreign lock")
+    return admin, saved
+
+
+def _custody_registration(repo, wt, head, branch):
+    listing = ret._git_bytes(repo, "worktree", "list", "--porcelain", "-z")
+    rows = [block.split(b"\0") for block in listing.split(b"\0\0") if block]
+    path = os.fsencode("worktree " + str(wt))
+    matches = [r for r in rows[1:] if r[0] == path]
+    wanted = os.fsencode("branch " + branch) if branch else b"detached"
+    require(len(matches) == 1 and os.fsencode("HEAD " + head) in matches[0]
+            and wanted in matches[0] and rows[0][0] != path,
+            "worktree registration mismatch")
+    # A second linked checkout inside this path must never move with it.
+    require(not any(Path(os.fsdecode(r[0][9:])).is_relative_to(wt) for r in rows
+                    if r[0] != path), "nested registered checkout")
+    return listing
+
+
+def _custody_job(ctl, repo, wt, jid, head, branch):
+    if not jid:
+        require(not branch.startswith("refs/heads/" + w.JOB_BRANCH_PREFIX)
+                and not os.path.lexists(w.job_path(ctl.state, wt.name))
+                and (any(part in (".worktrees", ".tmp-worktrees", ".chatgpt-worktrees",
+                                  ".bridge-worktrees", ".qr-worktrees", ".workspace-tmp", ".local")
+                         for part in wt.relative_to(ctl.root).parts[:-1])
+                     or wt.name.startswith(".chatgpt-")),
+                "no attributable scratch checkout")
+        return None, None
+    require(ret.JOB_ID.fullmatch(jid), "invalid checkout job")
+    raw = ret._state_bytes(w, ctl.state, w.job_path(ctl.state, jid))
+    job = ret._load_exact_job(w, ctl.state, jid)
+    require(job["schema"] == 1 and job.get("state") in (
+        "active", "interrupted", "ready", "conflicted", "failed", "integrated")
+        and job["job_id"] == jid and job["worktree"] == str(wt)
+        and Path(job["repo"]).samefile(repo) and Path(job["repo"]).resolve() == Path(job["repo"])
+        and w.repo_id(Path(job["repo"])) == job["repo_id"]
+        and (wt == Path(job["repo"]).parent / ".worktrees" / job["repo_id"] / jid
+             or wt == ctl.root / ".worktrees" / jid
+             or wt.parent == repo / ".chatgpt-worktrees")
+        and job["remote"] == "origin" and job["target_branch"] == "main"
+        and job["branch"] == w.JOB_BRANCH_PREFIX + jid and branch == "refs/heads/" + job["branch"]
+        and not any(k in job for k in ("retirement_intent", "retirement_audit", "worktree_released_at")),
+        "inconsistent saved job, branch or repository")
+    cutoff = time.time() - ret.HISTORICAL_IDLE_DAYS * 86400
+    created, updated = (calendar.timegm(time.strptime(job[k], "%Y-%m-%dT%H:%M:%SZ"))
+                        for k in ("created_at", "updated_at"))
+    require(created <= updated <= cutoff, "job still inside retention")
+    for key in ("base_commit", "last_checkpoint", "last_remote_checkpoint"):
+        oid = job.get(key)
+        if key == "last_remote_checkpoint" and oid is None:
+            continue
+        require(ret.HASH.fullmatch(oid or "") and w.git(repo, "merge-base", "--is-ancestor",
+                oid, head, check=False).returncode == 0, "checkout does not preserve recorded history")
+    return job, v6.sha256(raw)
+
+
+def _custody_remote(repo, url, head, branch):
+    require(GITHUB_ORIGIN.fullmatch(url) and w.remote_url(repo, "origin") == url,
+            "unverified GitHub origin")
+    remote = w.git(repo, "ls-remote", "--heads", url).stdout.splitlines()
+    heads = {ref: oid for oid, ref in (line.split("\t") for line in remote)}
+    require("refs/heads/main" in heads and all(ret.HASH.fullmatch(x) for x in heads.values()),
+            "incomplete GitHub heads")
+    if branch and branch in heads:
+        require(heads[branch] == head, "published branch moved")
+        return branch
+    if head in heads.values():
+        return min(k for k, v in heads.items() if v == head)
+    # Detached temporary checkouts often predate the current main tip. Match
+    # an actual live descendant by object identity, never a stale remote alias.
+    descendants = set(w.git(repo, "for-each-ref", "--contains", head,
+                            "--format=%(objectname)", "refs/heads", "refs/remotes").stdout.splitlines())
+    for name, tip in sorted(heads.items()):
+        if tip in descendants and w.git(repo, "merge-base", "--is-ancestor", head, tip,
+                                        check=False).returncode == 0:
+            return name
+    raise v6.Hold("no live GitHub copy of checkout commit")
+
+
+def custody_review(ctl, repo, wt, jid, *, online=True):
+    """Read-only exact-path review. Neither registration nor job record grants consent."""
+    require(all(p.is_absolute() and p != ctl.root and p.is_relative_to(ctl.root)
+                and p.resolve(strict=True) == p and p.is_dir() and p.stat().st_uid == os.getuid()
+                for p in (repo, wt)) and not repo.is_relative_to(wt)
+            and (repo / ".git").is_dir() and (repo / ".git").resolve() == repo / ".git"
+            and not wt.is_relative_to(repo / ".git") and wt.stat().st_dev == _custody_root(ctl).stat().st_dev,
+            "outside managed root, redirected path or different volume")
+    config = [ret._review_git_configuration(w, p, ctl.root) for p in (repo, wt)]
+    require(not os.path.lexists(repo / ".git/info/grafts")
+            and (repo / ".git/objects").resolve() == repo / ".git/objects"
+            and not os.path.lexists(repo / ".git/objects/info/alternates")
+            and w.git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "false"
+            and repo.samefile(w.repo_root(repo)), "incomplete or redirected repository")
+    head = w.git(wt, "rev-parse", "HEAD^{commit}").stdout.strip()
+    ref = w.git(wt, "symbolic-ref", "-q", "HEAD", check=False)
+    branch = ref.stdout.strip()
+    require(ret.HASH.fullmatch(head) and ((ref.returncode == 1 and not branch) or (
+        ref.returncode == 0 and branch.startswith("refs/heads/") and
+        branch not in ("refs/heads/main", "refs/heads/master") and
+        w.git(repo, "rev-parse", branch).stdout.strip() == head)), "ambiguous checkout branch")
+    job, job_sha = _custody_job(ctl, repo, wt, jid, head, branch)
+    admin, saved = _custody_admin(repo, wt, job)
+    _custody_registration(repo, wt, head, branch)
+    url = w._fetch_target(job) if job else w.remote_url(repo, "origin")
+    require(GITHUB_ORIGIN.fullmatch(url), "not a GitHub repository")
+    if online:
+        _custody_remote(repo, url, head, branch)
+    # A private ref protects detached HEAD and otherwise unreachable reflog tips.
+    pins = {head}
+    for entry in saved["logs/HEAD"].splitlines():
+        fields = entry.split(b" ", 2)
+        require(len(fields) == 3, "invalid checkout reflog")
+        pins.update(x.decode("ascii") for x in fields[:2])
+    if "ORIG_HEAD" in saved:
+        pins.add(saved["ORIG_HEAD"].decode("ascii").strip())
+    for entry in saved.get("FETCH_HEAD", b"").splitlines():
+        pins.add(entry.split(b"\t", 1)[0].decode("ascii"))
+    pins.discard("0" * 40)
+    require(len(pins) <= 256 and all(ret.HASH.fullmatch(x) for x in pins),
+            "invalid or oversized checkout history")
+    types = ret._git_bytes(repo, "cat-file", "--batch-check=%(objecttype)",
+                          input_data="".join(x + "\n" for x in sorted(pins)).encode())
+    require(types.splitlines() == [b"commit"] * len(pins), "unavailable checkout history")
+    tree = {}
+    for line in ret._git_bytes(repo, "ls-tree", "-rz", head).split(b"\0"):
+        if line:
+            header, path = line.split(b"\t", 1)
+            tree[path] = header.split()[2]
+    staged = set()
+    for line in ret._git_bytes(wt, "ls-files", "--stage", "-z").split(b"\0"):
+        if not line:
+            continue
+        header, path = line.split(b"\t", 1)
+        mode, oid, stage_no = header.split()
+        if mode == b"160000" and stage_no == b"0" and tree.get(path) == oid:
+            sub = wt / os.fsdecode(path)
+            require(sub.resolve() == sub and sub.is_dir() and not any(sub.iterdir()),
+                    "populated submodule")
+            continue
+        require(stage_no == b"0" and mode in (b"100644", b"100755", b"120000"),
+                "unmerged index or submodule")
+        if tree.get(path) != oid:
+            staged.add(oid.decode("ascii"))
+    require(len(staged) <= 1024, "large staged data set")
+    objects = {}
+    total = 0
+    for oid, raw in ret._object_bytes(w, repo, staged, 32 << 20):
+        total += len(raw)
+        require(total <= 128 << 20, "large staged payload")
+        objects[oid] = raw
+    require(objects.keys() == staged, "oversized staged object")
+    inventory = ret.preservation_inventory(w, repo, wt, head)
+    require(inventory["newest_ns"] <= (time.time() - ret.HISTORICAL_IDLE_DAYS * 86400) * 1e9,
+            "recent checkout content")
+    require(any(row[0] in ("git", "lfs") for row in inventory["paths"].values()),
+            "no verified duplicate files to release")
+    key = {"repo": str(repo), "worktree": str(wt), "job_id": jid, "head": head, "branch": branch,
+           "url": url, "config": config, "job_sha256": job_sha, "pins": sorted(pins),
+           "admin": str(admin), "metadata": {k: v6.sha256(v) for k, v in saved.items()},
+           "objects": {k: v6.sha256(v) for k, v in objects.items()},
+           "inventory": _snapshot_id(inventory),
+           "nodes": [[p.stat().st_dev, p.stat().st_ino] for p in (repo, wt, admin)]}
+    return key, inventory, job, saved, objects
+
+
+
+def custody_selection_bytes(cfg, rows):
+    """Encode reviewed local snapshots only. The ordinary grant cannot enable this."""
+    doc = {"schema": 1, "purpose": "preserve_local_checkout", "created": int(time.time()),
+           "identity": {k: cfg[k] for k in stage.IDENTITY}, "rows": rows}
+    raw = stage._canonical_json(doc)
+    require(len(raw) < 65536, "preservation list too large")
+    _validate_custody(doc, cfg)
+    return raw
+
+
+def _validate_custody(doc, cfg):
+    require(type(doc) is dict and set(doc) == {"schema", "purpose", "created", "identity", "rows"}
+            and type(doc["schema"]) is int and doc["schema"] == 1
+            and doc["purpose"] == "preserve_local_checkout" and type(doc["created"]) is int
+            and doc["identity"] == {k: cfg[k] for k in stage.IDENTITY}
+            and type(doc["rows"]) is list and 0 < len(doc["rows"]) <= MAX_CANDIDATES,
+            "invalid preservation grant")
+    seen = set()
+    for row in doc["rows"]:
+        require(type(row) is dict and set(row) == {"repo", "worktree", "job_id", "snapshot"}
+                and all(type(row[k]) is str and Path(row[k]).is_absolute()
+                        and ".." not in Path(row[k]).parts for k in ("worktree", "repo"))
+                and (row["job_id"] is None or ret.JOB_ID.fullmatch(row["job_id"]))
+                and re.fullmatch("[0-9a-f]{64}", row["snapshot"])
+                and row["worktree"] not in seen, "invalid exact checkout selection")
+        seen.add(row["worktree"])
+
+
+def _custody_selection(ctl):
+    import operator_quiescence as q
+    path = stage.operator_parent(ctl.home) / "worktree-maintenance/preservation-selection.json"
+    if not os.path.lexists(path):
+        return []
+    _custody_root(ctl)
+    raw = q.private_read(path, 65536)
+    doc = json.loads(raw, object_pairs_hook=stage._unique_object)
+    _validate_custody(doc, ctl.cfg)
+    if not 0 <= time.time() - doc["created"] < 30 * 86400:
+        return []
+    return [dict(row, approval=v6.sha256(raw)) for row in doc["rows"]]
+
+
+def _custody_write(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_EXCL | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    v6._fsync_dir(path.parent)
+    require(path.read_bytes() == data, "private recovery copy mismatch")
+
+
+def _custody_save(folder, review, hold, row):
+    key, inventory, job, saved, objects = review
+    folder.mkdir(mode=0o700)
+    v6._fsync_dir(folder.parent)
+    _custody_write(folder / "intent.json", stage._canonical_json(
+        {"evidence": key, "job": job, "grant": row, "hold": hold}))
+    _custody_write(folder / "inventory.json", stage._canonical_json(inventory))
+    for group, files in (("metadata", saved), ("objects", objects)):
+        dest = folder / group
+        dest.mkdir(mode=0o700)
+        for name, data in files.items():
+            # Metadata names are allowlisted. Staged object names are Git IDs.
+            _custody_write(dest / name.replace("/", "-"), data)
+        v6._fsync_dir(dest)
+    v6._fsync_dir(folder)
+
+
+def _custody_release(ctl, folder, review, row, hold, confirm):
+    import operator_quiescence as q
+    key, inventory, job, saved, _ = review
+    repo, wt, admin = (Path(key[k]) for k in ("repo", "worktree", "admin"))
+    head, branch = key["head"], key["branch"]
+    before = ret._volume_available(wt.parent)
+    _custody_save(folder, review, hold, row)
+    # Create only new private local references. No existing or remote ref is updated.
+    prefix = "refs/bridge-recovery/" + row["snapshot"] + "/"
+    independent = w.git(repo, "merge-base", "--independent", *key["pins"]).stdout.splitlines()
+    keep = sorted({head, *independent})
+    require(keep and set(keep) <= set(key["pins"]), "invalid recovery history")
+    batch = "".join(f"create {prefix}{oid} {oid}\n" for oid in keep)
+    ret._git_bytes(repo, "update-ref", "--stdin", input_data=batch.encode("ascii"))
+    _custody_remote(repo, key["url"], head, branch)
+    require(_custody_admin(repo, wt, job) == (admin, saved), "Git state changed before preservation")
+    _custody_registration(repo, wt, head, branch)
+    ret._check_handles(w, wt)
+    ret._check_handles(w, admin)
+    ret._check_quiescent_state(w, ctl.state)
+    confirm()
+    if job:
+        require(v6.sha256(ret._state_bytes(w, ctl.state, w.job_path(ctl.state, job["job_id"])))
+                == key["job_sha256"], "job changed before preservation")
+        job["retirement_intent"] = {"job_id": job["job_id"], "preservation": row["snapshot"],
+                                    "directory": str(folder), "created_at": w.now_iso()}
+        w.save_job(ctl.state, job)
+    # Move every byte before unregistering. Preserve all additions, deletions,
+    # modes, symlinks and staged versions. Never force a dirty Git removal.
+    checkout = folder / "files"
+    require(not os.path.lexists(checkout) and wt.resolve() == wt
+            and [wt.stat().st_dev, wt.stat().st_ino] == key["nodes"][1], "checkout replaced")
+    wt.rename(checkout)
+    v6._fsync_dir(wt.parent)
+    v6._fsync_dir(folder)
+    require(ret.preservation_inventory(w, repo, checkout, head) == inventory,
+            "checkout changed during handover, retained complete recovery directory")
+    ret._check_handles(w, checkout)
+    confirm()
+    require(admin.resolve(strict=True) == admin and
+            [admin.stat().st_dev, admin.stat().st_ino] == key["nodes"][2]
+            and not any(p.is_symlink() for p in admin.rglob("*"))
+            and {str(p.relative_to(admin)): p.read_bytes() for p in admin.rglob("*")
+                 if not p.is_dir()} == saved, "Git metadata changed during handover")
+    _custody_registration(repo, wt, head, branch)
+    require(not os.path.lexists(wt), "checkout path reused during handover")
+    if job:
+        w.git(repo, "worktree", "unlock", str(wt))
+    require(not os.path.lexists(wt), "checkout path reappeared")
+    w.git(repo, "worktree", "remove", str(wt))
+    listing = ret._git_bytes(repo, "worktree", "list", "--porcelain", "-z").split(b"\0")
+    require(not os.path.lexists(admin) and not os.path.lexists(wt)
+            and os.fsencode("worktree " + str(wt)) not in listing
+            and (not branch or w.git(repo, "rev-parse", branch).stdout.strip() == head)
+            and w.git(repo, "rev-parse", prefix + head).stdout.strip() == head,
+            "registration or recovery references require review")
+    (checkout / ".git").rename(folder / "git-pointer")
+    v6._fsync_dir(checkout)
+    v6._fsync_dir(folder)
+    confirm()
+    removed, size = ret._discard_verified_copies(w, checkout, inventory)
+    report = {"snapshot": row["snapshot"], "approval": row["approval"], "head": head,
+              "branch": branch, "recovery_directory": str(folder), "ref_prefix": prefix,
+              "removed_copies": removed, "removed_bytes": size, "completed_at": w.now_iso(),
+              "volume_measurement": ret._volume_measurement(before, ret._volume_available(folder))}
+    if job:
+        require(ret._load_exact_job(w, ctl.state, job["job_id"]) == job,
+                "job changed during preservation")
+        job.pop("retirement_intent")
+        job["worktree_released_at"] = report["completed_at"]
+        job["retirement_audit"] = report
+        job["gc_remote_deleted"] = False
+        if job["state"] != "integrated":
+            job["state"] = "retired"
+        w.save_job(ctl.state, job)
+    q.create_private(folder / "complete.json", stage._canonical_json(report))
+
+
+def _custody_pass(ctl, authorize, row, more):
+    import contextlib
+    repo, wt, jid = Path(row["repo"]), Path(row["worktree"]), row["job_id"]
+    folder = _custody_root(ctl) / ("preserved-" + row["snapshot"])
+    def confirm():
+        authorize()
+        require(row in _custody_selection(ctl), "checkout preservation consent revoked")
+    def review():
+        confirm()
+        result = custody_review(ctl, repo, wt, jid)
+        require(_snapshot_id(result[0]) == row["snapshot"], "checkout evidence changed")
+        return result
+    try:
+        with ret._retirement_job_lock(w, ctl.state, jid) if jid else contextlib.nullcontext():
+            require(not os.path.lexists(folder), "prior preservation attempt")
+            evidence = review()[0]
+            ret._check_handles(w, wt)
+            ret._check_handles(w, Path(evidence["admin"]))
+            def preserve(recheck):
+                hold = recheck()
+                current = review()
+                _custody_release(ctl, folder, current, row, hold, confirm)
+            _with_idle_pause(ctl, preserve)
+        return {"summary": "Preserved local changes and released " + wt.name,
+                "continue_cleanup": more}
+    except (w.WorkspaceError, OSError, ValueError, KeyError, TypeError, RuntimeError,
+            subprocess.SubprocessError, v6.Hold) as exc:
+        intent, _, present = ctl.read_operation()
+        if intent or present or os.path.lexists(folder):
+            raise v6.Hold("Inspect preservation evidence for " + row["snapshot"]) from exc
+        return {"summary": "Kept " + wt.name + " after preservation review"}
+
+
 def automatic_pass(ctl, authorize):
     """Check one candidate per menu tick. A held job cannot starve the rest."""
     import operator_quiescence as q
@@ -659,6 +1051,10 @@ def automatic_pass(ctl, authorize):
     selected.update(_historical_selection(ctl, checkout_only=True))
     report = candidates(ctl.home, ctl.root, ctl.state, limit=MAX_RECORDS, historical=selected)
     rows = report["candidates"]
+    for entry in _custody_selection(ctl):
+        dest = _custody_root(ctl) / ("preserved-" + entry["snapshot"])
+        if not os.path.lexists(dest):
+            rows.append({"job_id": "preserve-" + entry["snapshot"], "custody": entry})
     approval = _archive_selection(ctl)
     if approval:
         rows.append({"job_id": approval["job_id"], "archive": approval})
@@ -674,7 +1070,9 @@ def automatic_pass(ctl, authorize):
     row = next((row for row in rows if row["job_id"] > last), rows[0])
     jid = row["job_id"]
     w.atomic_json(cursor, jid)
-    more = any(r.get("checkout_only") and r is not row for r in rows)
+    more = any((r.get("checkout_only") or "custody" in r) and r is not row for r in rows)
+    if "custody" in row:
+        return _custody_pass(ctl, authorize, row["custody"], more)
     if "archive" in row:
         result = _archive_pass(ctl, authorize, row["archive"])
         return {**result, "continue_cleanup": more}
