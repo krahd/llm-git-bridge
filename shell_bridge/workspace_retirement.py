@@ -7,6 +7,8 @@ Receipts, local branches, remote checkpoint branches, and LFS objects survive.
 from __future__ import annotations
 
 import calendar
+import ctypes
+import functools
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -1100,3 +1102,179 @@ def lifecycle_status(args, w) -> dict:
         out["registered_orphans"] = sum(jid not in observed_ids for jid, _ in registered)
         out["registered_locked"] = sum(locked for _, locked in registered)
     return out
+
+# Explicit, operator-reviewed preservation of idle linked checkouts. No filters,
+# checkout hooks, project interpreters or repository-provided commands are run.
+def _object_bytes(w, repo, objects, limit):
+    """Read bounded Git blobs, verifying batch framing and object identity."""
+    from itertools import islice
+    pending = iter(sorted(objects))
+    while group := list(islice(pending, 512)):
+        ids = b"".join(oid.encode("ascii") + b"\n" for oid in group)
+        lines = _git_bytes(repo, "cat-file", "--batch-check", input_data=ids).splitlines()
+        _need(w, len(lines) == len(group), "incomplete Git object inventory")
+        batch = []
+        total = 0
+        for oid, line in zip(group, lines):
+            parts = line.split()
+            _need(w, len(parts) == 3 and parts[:2] == [oid.encode(), b"blob"],
+                  "missing Git blob")
+            size = int(parts[2])
+            if size > limit:
+                continue  # Source is retained. Oversized staged blobs block release.
+            batch.append((oid, line, size))
+            total += size
+            if total >= 8 << 20:
+                yield from _read_blobs(w, repo, batch)
+                batch, total = [], 0
+        if batch:
+            yield from _read_blobs(w, repo, batch)
+
+
+def _read_blobs(w, repo, batch):
+    data = _git_bytes(repo, "cat-file", "--batch", input_data=b"".join(
+        oid.encode() + b"\n" for oid, _, _ in batch))
+    offset = 0
+    for oid, line, size in batch:
+        _need(w, data.startswith(line + b"\n", offset), "Git blob header mismatch")
+        offset += len(line) + 1
+        raw = data[offset:offset + size]
+        offset += size
+        _need(w, data[offset:offset + 1] == b"\n" and
+              hashlib.sha1(b"blob %d\0" % size + raw).hexdigest() == oid,
+              "Git blob identity mismatch")
+        offset += 1
+        yield oid, raw
+    _need(w, offset == len(data), "unexpected Git object data")
+
+
+def _file_stamp(st):
+    return [st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_nlink,
+            st.st_size, st.st_mtime_ns, st.st_ctime_ns, getattr(st, "st_flags", 0)]
+
+
+@functools.lru_cache(maxsize=1)
+def _metadata_library():
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def _plain_metadata(fd):
+    """Keep tagged files, resource forks and unexpected filesystem metadata."""
+    if sys.platform != "darwin":
+        return hasattr(os, "listxattr") and not os.listxattr(fd)
+    libc = _metadata_library()
+    buf = ctypes.create_string_buffer(1024)
+    count = libc.flistxattr(fd, buf, len(buf), 0)
+    if count < 0 or buf.raw[:count] not in (b"", b"com.apple.provenance\0"):
+        return False
+    # An extended ACL can matter even when all data bytes are duplicated.
+    get_acl = libc.acl_get_fd_np
+    get_acl.restype = ctypes.c_void_p
+    acl = get_acl(fd, 0x100)  # ACL_TYPE_EXTENDED
+    if acl:
+        libc.acl_free(ctypes.c_void_p(acl))
+        return False
+    import errno
+    return ctypes.get_errno() == errno.ENOENT
+
+
+def _file_digest(w, parent, name, stamp):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, "rb") as f:
+        _need(w, _file_stamp(os.fstat(fd)) == stamp and stat.S_ISREG(stamp[2]),
+              "file replaced during preservation")
+        digest = hashlib.sha256()
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+        plain = stamp[5] == 1 and stamp[3] == os.getuid() and not stamp[-1] and _plain_metadata(fd)
+        _need(w, _file_stamp(os.fstat(fd)) == stamp, "file changed during preservation")
+        return digest.hexdigest(), plain
+
+
+def _preservation_tree(w, repo, head):
+    tree = {}
+    for entry in _git_bytes(repo, "ls-tree", "-rz", head).split(b"\0"):
+        if not entry:
+            continue
+        header, path = entry.split(b"\t", 1)
+        mode, kind, oid = header.decode("ascii").split()
+        _need(w, kind in ("blob", "commit") and HASH.fullmatch(oid), "unexpected tree object")
+        name = unicodedata.normalize("NFC", os.fsdecode(path))
+        _need(w, name not in tree, "ambiguous normalized tree path")
+        tree[name] = (mode, oid)
+    blobs = {}
+    for oid, raw in _object_bytes(w, repo, {oid for mode, oid in tree.values()
+                                          if mode in ("100644", "100755")}, 104 << 20):
+        match = LFS_POINTER.fullmatch(raw)
+        blobs[oid] = (hashlib.sha256(raw).hexdigest(),
+                      (match[1].decode(), int(match[2])) if match else None)
+    return tree, blobs
+
+
+def preservation_inventory(w, repo, wt, head):
+    """Compare actual bytes to the commit, never to a possibly dirty index."""
+    tree, blobs = _preservation_tree(w, repo, head)
+    records, seen, verified = {}, set(), set()
+    device = wt.stat().st_dev
+    newest = wt.stat().st_mtime_ns
+    def failed(exc):
+        raise w.WorkspaceError("incomplete checkout inventory") from exc
+    for directory, dirs, files, parent in os.fwalk(wt, onerror=failed, follow_symlinks=False):
+        for name in dirs + files:
+            rel = str(Path(directory, name).relative_to(wt))
+            key = unicodedata.normalize("NFC", rel)
+            st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            stamp = _file_stamp(st)
+            newest = max(newest, st.st_mtime_ns)
+            _need(w, st.st_dev == device and key not in seen and len(records) < 250000
+                  and not stamp[-1] & 0x40000000, "mount, placeholder or ambiguous paths")
+            seen.add(key)
+            _need(w, name.lower() != ".git" or rel == ".git", "nested Git repository")
+            digest, action = "", "keep"
+            if stat.S_ISDIR(st.st_mode):
+                action = "directory"
+            elif stat.S_ISLNK(st.st_mode):
+                digest = hashlib.sha256(os.fsencode(os.readlink(name, dir_fd=parent))).hexdigest()
+                action = "link"
+            else:
+                _need(w, stat.S_ISREG(st.st_mode), "special file in checkout")
+                digest, plain = _file_digest(w, parent, name, stamp)
+                mode, oid = tree.get(key, ("", ""))
+                if rel == ".git":
+                    action = "pointer"
+                elif plain and oid in blobs and stat.S_IMODE(st.st_mode) in {
+                        "100644": (0o600, 0o644), "100755": (0o700, 0o755)}.get(mode, ()):
+                    expected, lfs = blobs[oid]
+                    if digest == expected:
+                        action = "git"
+                    elif lfs == (digest, st.st_size):
+                        obj = repo / ".git/lfs/objects" / digest[:2] / digest[2:4] / digest
+                        if digest not in verified and obj.resolve() == obj and obj.is_file():
+                            _hash_file(w, obj, digest, st.st_size)
+                            verified.add(digest)
+                        if digest in verified:
+                            action = "lfs"
+            records[rel] = [action, digest, stamp]
+    return {"paths": records, "missing": sorted(set(tree) - seen), "newest_ns": newest}
+
+
+def _discard_verified_copies(w, archived, inventory):
+    """Only inside private custody, after unregistering. Keep every discrepancy."""
+    count = size = 0
+    for directory, dirs, files, parent in os.fwalk(archived, topdown=False, follow_symlinks=False):
+        for name in files:
+            rel = str(Path(directory, name).relative_to(archived))
+            action, digest, stamp = inventory["paths"].get(rel, ("keep", None, None))
+            if action not in ("git", "lfs"):
+                continue
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if _file_stamp(current) != stamp or not stat.S_ISREG(current.st_mode):
+                continue
+            if _file_digest(w, parent, name, stamp) != (digest, True):
+                continue
+            if _file_stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != stamp:
+                continue
+            os.unlink(name, dir_fd=parent)
+            count += 1
+            size += current.st_size
+    return count, size

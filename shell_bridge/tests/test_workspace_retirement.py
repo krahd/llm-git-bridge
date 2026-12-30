@@ -223,6 +223,161 @@ class RetireTests(unittest.TestCase):
         self.assertEqual(file.read_bytes(), data)
         self.assertNotIn("retirement_intent", json.loads(path.read_bytes()))
 
+    def _preservation_fixture(self, *, scratch=False):
+        import operator_retirement as menu
+        from types import SimpleNamespace
+        import re
+        wt, path, earlier = self._old_workspace(changed=True, state="interrupted")
+        earlier.unlink()
+        jid = "old-job"
+        if scratch:
+            wt = self.repo.parent / ".tmp-worktrees" / "scratch"
+            wt.parent.mkdir()
+            w.git(self.repo, "worktree", "add", "--detach", str(wt), w.JOB_BRANCH_PREFIX + jid)
+            jid = None
+        with (self.repo / ".git/info/exclude").open("a") as f:
+            f.write("local.bin\n")
+        (wt / "file.txt").write_bytes(b"staged")
+        w.git(wt, "add", "file.txt")
+        (wt / "file.txt").write_bytes(b"not yet staged")
+        (wt / "local.bin").write_bytes(b"ignored")
+        w.git(wt, "check-ignore", "local.bin")
+        (wt / "notes").write_text("local note")
+        (wt / "link").symlink_to("notes")
+        admin = Path(w.git(wt, "rev-parse", "--absolute-git-dir").stdout.strip())
+        for directory in (wt, admin):
+            for f in [directory, *directory.rglob("*")]:
+                os.utime(f, (950000000, 950000000), follow_symlinks=False)
+        ctl = SimpleNamespace(home=self.root, root=self.repo.parent, state=self.state,
+                              cfg=self._identity())
+        guard = patch.object(menu, "GITHUB_ORIGIN", re.compile(re.escape(str(self.origin))))
+        guard.start()
+        self.addCleanup(guard.stop)
+        git_env = patch.dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1")
+        git_env.start()
+        self.addCleanup(git_env.stop)
+        key, inventory, _, _, objects = menu.custody_review(ctl, self.repo, wt, jid)
+        self.assertIn(b"staged", objects.values())
+        row = dict(repo=str(self.repo), worktree=str(wt), job_id=jid, snapshot=menu._snapshot_id(key))
+        grant = earlier.with_name("preservation-selection.json")
+        grant.write_bytes(menu.custody_selection_bytes(ctl.cfg, [row]))
+        grant.chmod(0o600)
+        return wt, path, grant, grant.parent / ("preserved-" + row["snapshot"])
+
+    def test_preservation_custody_keeps_edits_index_links_and_ignored(self):
+        wt, path, grant, archive = self._preservation_fixture()
+        before = json.loads(path.read_bytes())
+        self.assertIn("released old-job", self._menu_pass()["summary"])
+        self.assertFalse(wt.exists())
+        files = archive / "files"
+        self.assertEqual((files / "file.txt").read_bytes(), b"not yet staged")
+        self.assertEqual((files / "local.bin").read_bytes(), b"ignored")
+        self.assertEqual((files / "notes").read_text(), "local note")
+        self.assertTrue((files / "link").is_symlink())
+        self.assertFalse((files / ".bridge/validation.json").exists())
+        self.assertTrue((archive / "metadata/index").is_file())
+        self.assertIn(b"staged", [p.read_bytes() for p in (archive / "objects").iterdir()])
+        self.assertTrue((archive / "complete.json").is_file())
+        self.assertEqual(json.loads(path.read_bytes())["state"], "retired")
+        self.assertEqual(w.git(self.repo, "rev-parse", before["branch"]).stdout.strip(),
+                         before["last_checkpoint"])
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+
+    def test_preservation_custody_unlocked_scratch_detached_keeps_head(self):
+        wt, path, grant, archive = self._preservation_fixture(scratch=True)
+        before = path.read_bytes()
+        self.assertIn("released scratch", self._menu_pass()["summary"])
+        report = json.loads((archive / "complete.json").read_bytes())
+        self.assertEqual(w.git(self.repo, "rev-parse", report["ref_prefix"] + report["head"])
+                         .stdout.strip(), report["head"])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_preservation_custody_refuses_late_write(self):
+        wt, path, grant, archive = self._preservation_fixture()
+        def change():
+            (wt / "notes").write_text("new user content")
+            return {}
+        self.assertIn("Kept", self._menu_pass(recheck=change)["summary"])
+        self.assertEqual((wt / "notes").read_text(), "new user content")
+        self.assertFalse(archive.exists())
+
+    def test_preservation_custody_revoke_before_commit(self):
+        wt, path, grant, archive = self._preservation_fixture()
+        def revoke():
+            grant.unlink()
+            return {}
+        self.assertIn("Kept", self._menu_pass(recheck=revoke)["summary"])
+        self.assertTrue(wt.exists())
+        self.assertFalse(archive.exists())
+
+    def test_preservation_custody_no_replay_after_storage_error(self):
+        wt, path, grant, archive = self._preservation_fixture()
+        with patch("operator_retirement._custody_write", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(v6.Hold, "preservation evidence"):
+                self._menu_pass()
+        self.assertTrue(wt.is_dir())
+        self.assertTrue(archive.is_dir())
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+
+    def test_preservation_custody_moved_remote_is_not_delivery(self):
+        wt, path, grant, archive = self._preservation_fixture()
+        job = json.loads(path.read_bytes())
+        w.git(self.repo, "push", "--force", "origin",
+              job["base_commit"] + ":refs/heads/" + job["branch"])
+        self.assertIn("Kept", self._menu_pass()["summary"])
+        self.assertTrue(wt.exists())
+        self.assertFalse(archive.exists())
+
+    def test_preservation_custody_interruption_after_rename_never_replays(self):
+        wt, path, grant, archive = self._preservation_fixture()
+        original = w.git
+        def interrupt(repo, *args, **kwargs):
+            if args[:2] == ("worktree", "unlock"):
+                raise OSError("unavailable")
+            return original(repo, *args, **kwargs)
+        with patch.object(w, "git", side_effect=interrupt):
+            with self.assertRaisesRegex(v6.Hold, "preservation evidence"):
+                self._menu_pass()
+        self.assertTrue((archive / "files/.bridge/validation.json").is_file())
+        self.assertEqual((archive / "files/notes").read_text(), "local note")
+        self.assertIn("retirement_intent", json.loads(path.read_bytes()))
+        self.assertFalse((archive / "complete.json").exists())
+        self.assertIn("No eligible", self._menu_pass()["summary"])
+
+    def test_preservation_custody_lfs_requires_shared_content(self):
+        import hashlib
+        data = b"locally hydrated"
+        digest = hashlib.sha256(data).hexdigest()
+        pointer = (f"version https://git-lfs.github.com/spec/v1\n"
+                   f"oid sha256:{digest}\nsize {len(data)}\n").encode()
+        p = self.wt / "sample.bin"
+        p.write_bytes(pointer)
+        p.chmod(0o600)
+        w.git(self.wt, "add", "sample.bin")
+        w.git(self.wt, "commit", "-qm", "fixture pointer")
+        head = w.git(self.wt, "rev-parse", "HEAD").stdout.strip()
+        p.write_bytes(data)
+        def review():
+            return ret.preservation_inventory(w, self.repo, self.wt, head)
+        self.assertEqual(review()["paths"][p.name][0], "keep")
+        store = self.repo / ".git/lfs/objects" / digest[:2] / digest[2:4] / digest
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_bytes(data)
+        self.assertEqual(review()["paths"][p.name][0], "lfs")
+        store.write_bytes(b"x" * len(data))
+        with self.assertRaisesRegex(w.WorkspaceError, "LFS payload"):
+            review()
+
+    def test_preservation_custody_keeps_new_bytes_even_after_handover(self):
+        wt, path, grant, archive = self._preservation_fixture()
+        discard = ret._discard_verified_copies
+        def write_then_discard(workspace, root, inventory):
+            (root / ".bridge/validation.json").write_text("new edit")
+            return discard(workspace, root, inventory)
+        with patch.object(ret, "_discard_verified_copies", side_effect=write_then_discard):
+            self.assertIn("released", self._menu_pass()["summary"])
+        self.assertEqual((archive / "files/.bridge/validation.json").read_text(), "new edit")
+
     def _identity(self):
         import operator_retirement as menu
         cfg = dict.fromkeys(menu.stage.IDENTITY, "fixture")
