@@ -245,6 +245,8 @@ class RetireTests(unittest.TestCase):
         (wt / "notes").write_text("local note")
         (wt / "link").symlink_to("notes")
         admin = Path(w.git(wt, "rev-parse", "--absolute-git-dir").stdout.strip())
+        if getattr(self, "_empty_head_log", False):
+            (admin / "logs/HEAD").write_bytes(b"")
         for directory in (wt, admin):
             for f in [directory, *directory.rglob("*")]:
                 os.utime(f, (950000000, 950000000), follow_symlinks=False)
@@ -407,6 +409,66 @@ class RetireTests(unittest.TestCase):
             self._menu_pass()
         self.assertTrue((archive / "files/.bridge/validation.json").is_file())
         self.assertFalse((archive / "reconciliation.json").exists())
+
+    def test_preservation_custody_waits_for_indexer_and_requires_clear_scan(self):
+        import operator_retirement as menu
+        with patch.object(ret, "_check_handles", side_effect=[
+                w.WorkspaceError("busy"), w.WorkspaceError("busy"), None]) as check, \
+             patch.object(menu.time, "sleep"):
+            consent = Mock()
+            self.assertTrue(menu._wait_for_readers(self.repo, consent))
+            self.assertEqual(check.call_count, 3)
+            self.assertEqual(consent.call_count, 4)
+        with patch.object(ret, "_check_handles", side_effect=w.WorkspaceError("busy")), \
+             patch.object(menu.time, "sleep"):
+            with self.assertRaisesRegex(w.WorkspaceError, "busy"):
+                menu._wait_for_readers(self.repo, consent)
+            with self.assertRaisesRegex(v6.Hold, "revoked"):
+                menu._wait_for_readers(self.repo, Mock(side_effect=v6.Hold("revoked")))
+
+    def test_preservation_custody_handover_verifies_empty_reflog(self):
+        import operator_quiescence as q
+        with patch.object(self, "_empty_head_log", True, create=True):
+            wt, path, grant, archive = self._pending_handover()
+        log = archive / "metadata/logs-HEAD"
+        self.assertEqual(log.read_bytes(), b"")
+        with self.assertRaises(v6.Hold):
+            q.private_read(log)
+        self.assertIn("released old-job", self._menu_pass()["summary"])
+
+    def test_preservation_custody_handover_requires_exact_retained_ctime(self):
+        import operator_retirement as menu
+        wt, path, grant, archive = self._pending_handover()
+        note = archive / "files/notes"
+        before = note.stat()
+        note.chmod(0o400)
+        note.chmod(before.st_mode & 0o777)
+        record = json.loads((archive / "intent.json").read_bytes())
+        fresh = ret.preservation_inventory(w, self.repo, archive / "files", record["evidence"]["head"])
+        original = json.loads((archive / "inventory.json").read_bytes())
+        self.assertNotEqual(original, fresh)
+        row = json.loads(grant.read_bytes())["rows"][0]
+        with self.assertRaises(v6.Hold):
+            menu._retained_inventory_changes(original, fresh, row)
+        row["retained_inventory"] = menu._snapshot_id(fresh)
+        grant.write_bytes(menu.custody_selection_bytes(self._identity(), [row]))
+        self.assertIn("released old-job", self._menu_pass()["summary"])
+        decision = json.loads((archive / "reconciliation.json").read_bytes())
+        self.assertEqual(decision["retained_ctime_ns"], {"notes": note.stat().st_ctime_ns})
+        self.assertEqual(note.read_text(), "local note")
+
+    def test_preservation_custody_rejects_changes_even_with_new_digest(self):
+        import operator_retirement as menu
+        import copy
+        initial = {"paths": {"x": ["keep", "abc", list(range(10))],
+                             "y": ["git", "abc", list(range(10))]},
+                   "missing": [], "newest_ns": 42}
+        for name, index in (("x", 1), ("x", 7), ("y", 8)):
+            new = copy.deepcopy(initial)
+            new["paths"][name][2][index] += 1
+            row = {"handover": "a"*64, "retained_inventory": menu._snapshot_id(new)}
+            with self.assertRaises(v6.Hold):
+                menu._retained_inventory_changes(initial, new, row)
 
     def test_preservation_custody_lfs_requires_shared_content(self):
         import hashlib

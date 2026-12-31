@@ -41,13 +41,14 @@ def canonical(value):
     return stage._canonical_json(value)
 
 
-def private_read(path: Path, limit: int = MAX_EVIDENCE) -> bytes:
+def private_read(path: Path, limit: int = MAX_EVIDENCE, *, allow_empty=False) -> bytes:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
         need(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
              and not before.st_mode & 0o077 and before.st_nlink == 1
-             and 0 < before.st_size < limit, "unsafe private quiescence evidence")
+             and (before.st_size > 0 or allow_empty) and before.st_size < limit,
+             "unsafe private quiescence evidence")
         raw = stream.read(limit)
         after = os.fstat(stream.fileno())
         current = path.lstat()

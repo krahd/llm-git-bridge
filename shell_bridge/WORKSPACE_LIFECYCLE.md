@@ -254,6 +254,21 @@ prevents another automatic attempt. Changed evidence, an unlocked registration
 or a prior removal needs separate inspection. Private diagnostic records
 capture the failing step without recording command output or file contents.
 
+On macOS the controller waits up to three minutes between open-file probes
+at each post-move check. Every reader must clear, including indexers.
+Revocation during a wait stops the operation. A genuinely empty saved
+`logs/HEAD` must match the empty digest and the live file. Other private
+records still reject empty input.
+
+For an inspected handover only, if a retained file has the same bytes, inode,
+mode, owner, link count, size, modification time and flags, but its filesystem
+status change time has changed, the operator can specify `retained_inventory`
+as the exact fresh inventory digest on that handover row. This permits only
+the reviewed status timestamps for up to 128 regular files already classified
+as `keep`. The reconciliation record saves the new timestamps beside the
+unchanged initial inventory. The files stay in recovery. A change to a copy
+selected for release, any other difference or a stale review stops the action.
+
 ### Interrupted historical removal on macOS
 
 The menu retries an unavailable startup preference at the next timer tick
