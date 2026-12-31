@@ -367,6 +367,28 @@ class RetireTests(unittest.TestCase):
         grant.chmod(0o600)
         return wt, path, grant, archive
 
+    def test_preservation_custody_admin_case_requires_same_physical_parent(self):
+        import operator_retirement as menu
+        expected = self.repo / ".git/worktrees"
+        self.assertTrue(menu._same_admin_parent(self.repo, expected / "record"))
+        alternative = self.repo.with_name(self.repo.name.swapcase()) / ".git/worktrees"
+        if alternative.exists():
+            self.assertTrue(alternative.samefile(expected))
+            self.assertTrue(menu._same_admin_parent(self.repo, alternative / "record"))
+        else:
+            alternative.mkdir(parents=True)
+            self.assertFalse(menu._same_admin_parent(self.repo, alternative / "record"))
+        self.assertTrue(expected.is_dir())
+        with patch.object(Path, "samefile", return_value=False):
+            self.assertFalse(menu._same_admin_parent(self.repo, expected / "record"))
+
+    def test_preservation_custody_admin_refuses_redirected_directory(self):
+        import operator_retirement as menu
+        repo = self.root / "another"
+        repo.mkdir()
+        (repo / ".git").symlink_to(self.repo / ".git", target_is_directory=True)
+        self.assertFalse(menu._same_admin_parent(repo, repo / ".git/worktrees/record"))
+
     def test_preservation_custody_verified_locked_handover(self):
         wt, path, grant, archive = self._pending_handover()
         before = (archive / "intent.json").read_bytes()
