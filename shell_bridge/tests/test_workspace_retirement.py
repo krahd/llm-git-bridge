@@ -223,6 +223,178 @@ class RetireTests(unittest.TestCase):
         self.assertEqual(file.read_bytes(), data)
         self.assertNotIn("retirement_intent", json.loads(path.read_bytes()))
 
+    def _review_fixture(self):
+        import operator_retirement as menu
+        from types import SimpleNamespace
+        import re
+        wt, job, previous = self._old_workspace(changed=True, state="interrupted")
+        previous.unlink()
+        for guard in (patch.object(menu, "GITHUB_ORIGIN", re.compile(re.escape(str(self.origin)))),
+                      patch.dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1")):
+            guard.start()
+            self.addCleanup(guard.stop)
+        ctl = SimpleNamespace(home=self.root, root=self.repo.parent, state=self.state,
+                              cfg=self._identity())
+        row = dict(worktree=str(wt), repo=str(self.repo), job_id=wt.name,
+                   head=w.git(wt, "rev-parse", "HEAD").stdout.strip())
+        return menu, ctl, row, previous.with_name(menu._REVIEW_PLAN), job
+
+    def _review_build(self):
+        menu, ctl, row, grant, job = self._review_fixture()
+        wt = Path(row["worktree"])
+        with (self.repo / ".git/info/exclude").open("a") as stream:
+            stream.write("/target/\n")
+        rel = "target/debug/incremental/crate/example.o"
+        src = wt / rel
+        src.parent.mkdir(parents=True)
+        (wt / "target/CACHEDIR.TAG").write_bytes(b"Signature: 8a477f597d28d172789f06886806bc55")
+        src.write_bytes(b"binary")
+        (src.parent / "other.o").write_bytes(b"unselected")
+        os.utime(src, (950000000, 950000000))
+        row.update(kind="build", files=[[rel, 6, menu.v6.sha256(b"binary"), ""]])
+        key = menu.build_review(ctl, self.repo, wt, row["head"], row["files"])
+        row.update(snapshot=menu._snapshot_id(key))
+        menu._custody_write(grant, menu.review_plan_bytes(ctl.cfg, [row]))
+        return src, grant.parent / ("build-" + row["snapshot"]), grant
+
+    def test_reviewed_cmake_and_uv_evidence(self):
+        menu, ctl, row, grant, job = self._review_fixture()
+        wt = Path(row["worktree"])
+        with (self.repo / ".git/info/exclude").open("a") as stream:
+            stream.write("/build/\n/.uv-cache/\n/.venv/\n")
+        target = "CMakeFiles/test.dir/asset.o"
+        obj = "build/plugin-debug/" + target
+        cached = ".uv-cache/archive-v0/example/file"
+        kept = ".venv/lib/example/file"
+        for rel in (obj, cached, kept):
+            file = wt / rel
+            file.parent.mkdir(parents=True)
+            file.write_bytes(b"data")
+            os.utime(file, (950000000, 950000000))
+        tag = wt / ".uv-cache/CACHEDIR.TAG"
+        tag.write_bytes(b"Signature: 8a477f597d28d172789f06886806bc55")
+        script = (wt / obj).parent / "cmake_clean.cmake"
+        script.write_text('file(REMOVE_RECURSE\n  "' + target + '"\n)\n')
+        sha = menu.v6.sha256(b"data")
+        files = [[obj, 4, sha, ""], [cached, 4, sha, kept]]
+        self.assertEqual(len(menu.build_review(ctl, self.repo, wt, row["head"], files)["stamps"]), 2)
+        (wt / kept).write_bytes(b"oops")
+        with self.assertRaises(v6.Hold):
+            menu.build_review(ctl, self.repo, wt, row["head"], files)
+        script.write_text("file(REMOVE_RECURSE)\n")
+        with self.assertRaises(v6.Hold):
+            menu.build_review(ctl, self.repo, wt, row["head"], files[:1])
+
+    def test_reviewed_cache_archive_round_trip_and_replay(self):
+        import gzip
+        src, dest, grant = self._review_build()
+        self.assertIn("Archived", self._menu_pass()["summary"])
+        self.assertFalse(src.exists())
+        self.assertEqual((src.parent / "other.o").read_bytes(), b"unselected")
+        self.assertEqual(gzip.decompress((dest / "0.gz").read_bytes()), b"binary")
+        self.assertEqual(json.loads((dest / "complete.json").read_bytes())["files"], 1)
+        src.write_bytes(b"new")
+        self._menu_pass()
+        self.assertEqual(src.read_bytes(), b"new")
+
+    def test_reviewed_cache_changed_or_linked(self):
+        src, dest, grant = self._review_build()
+        src.rename(src.with_suffix(".keep"))
+        src.symlink_to(src.with_suffix(".keep"))
+        self.assertIn("held", self._menu_pass()["summary"])
+        self.assertTrue(src.is_symlink())
+        self.assertFalse(dest.exists())
+
+    def test_reviewed_cache_revoke_at_drain(self):
+        src, dest, grant = self._review_build()
+
+        def revoke():
+            grant.unlink()
+            return {}
+        self.assertIn("held", self._menu_pass(recheck=revoke)["summary"])
+        self.assertEqual(src.read_bytes(), b"binary")
+        self.assertFalse(dest.exists())
+
+    def test_reviewed_cache_changed_during_archive(self):
+        import operator_retirement as menu
+        src, dest, grant = self._review_build()
+        write = menu._custody_write
+
+        def changed(path, data):
+            write(path, data)
+            if path.suffix == ".gz":
+                src.write_bytes(b"unique")
+        with patch.object(menu, "_custody_write", side_effect=changed):
+            self.assertIn("held", self._menu_pass()["summary"])
+        self.assertEqual(src.read_bytes(), b"unique")
+        self.assertFalse((dest / "complete.json").exists())
+
+    def test_reviewed_schedule_read_only_even_after_approval_expires(self):
+        menu, ctl, row, grant, job = self._review_fixture()
+        row.update(kind="recheck", due=1)
+        raw = json.loads(menu.review_plan_bytes(ctl.cfg, [row]))
+        raw["created"] = 1
+        menu._custody_write(grant, json.dumps(raw).encode())
+        before = job.read_bytes()
+        self.assertIn("eligible_for_review", self._menu_pass()["summary"])
+        self.assertTrue(Path(row["worktree"]).exists())
+        self.assertEqual(job.read_bytes(), before)
+        self.assertIsNone(menu._reviewed_pass(ctl, lambda: None))
+        with self.assertRaises(v6.Hold):
+            menu.review_plan_bytes(ctl.cfg, [dict(row, snapshot="f"*64)])
+
+    def test_reviewed_schedule_waits_for_latest_activity(self):
+        menu, ctl, row, grant, job = self._review_fixture()
+        now = int(menu.time.time())
+        row.update(kind="recheck", due=now + 100)
+        menu._custody_write(grant, menu.review_plan_bytes(ctl.cfg, [row]))
+        self.assertIsNone(menu._reviewed_pass(ctl, lambda: None))
+        src = Path(row["worktree"]) / "notes"
+        src.write_bytes(b"unique")
+        with patch.object(menu.time, "time", return_value=now + 120):
+            self.assertIn("deferred", self._menu_pass()["summary"])
+            self.assertIsNone(menu._reviewed_pass(ctl, lambda: None))
+        receipt = json.loads(next(grant.parent.glob("recheck-*.json")).read_bytes())
+        self.assertGreaterEqual(receipt["next_due"], now + 30 * 86400)
+        self.assertEqual(src.read_bytes(), b"unique")
+
+    def test_reviewed_relocation_preserves_old_pointer(self):
+        menu, ctl, row, grant, job = self._review_fixture()
+        wt = Path(row["worktree"])
+        original = (wt / ".git").read_bytes()
+        data = json.loads(job.read_bytes())
+        data["state"] = "integrated"
+        w.atomic_json(job, data)
+        repo = self.repo.parent / "projects" / self.repo.name
+        repo.parent.mkdir()
+        self.repo.rename(repo)
+        key = menu.custody_review(ctl, repo, wt, wt.name, exception="relocated")[0]
+        row.update(kind="relocated", repo=str(repo), snapshot=menu._snapshot_id(key))
+        menu._custody_write(grant, menu.review_plan_bytes(ctl.cfg, [row]))
+        self.assertIn("released", self._menu_pass()["summary"])
+        dest = grant.parent / ("preserved-" + row["snapshot"])
+        self.assertEqual((dest / "git-pointer").read_bytes(), original)
+        self.assertEqual(json.loads(job.read_bytes())["repo"], str(self.repo))
+        self.assertFalse(wt.exists())
+
+    def test_reviewed_archived_child_requires_both_remote_tips(self):
+        menu, ctl, row, grant, job = self._review_fixture()
+        wt = Path(row["worktree"])
+        branch = json.loads(job.read_bytes())["branch"]
+        ref = "refs/heads/archive/recovery-20250101/" + branch
+        (wt / "file.txt").write_text("extra work\n")
+        w.git(wt, "commit", "-qam", "child")
+        w.git(wt, "push", "origin", "HEAD:" + ref)
+        for folder in (wt, Path(w.git(wt, "rev-parse", "--absolute-git-dir").stdout.strip())):
+            for path in [folder, *folder.rglob("*")]:
+                os.utime(path, (950000000, 950000000))
+        key = menu.custody_review(ctl, self.repo, wt, wt.name, exception="archived", archive_ref=ref)[0]
+        row.update(kind="archived", head=key["head"], snapshot=menu._snapshot_id(key), archive_ref=ref)
+        menu._custody_write(grant, menu.review_plan_bytes(ctl.cfg, [row]))
+        w.git(wt, "push", "origin", "HEAD:refs/heads/" + branch)
+        self.assertIn("held", self._menu_pass()["summary"])
+        self.assertTrue(wt.exists())
+
     def _preservation_fixture(self, *, scratch=False):
         import operator_retirement as menu
         from types import SimpleNamespace
