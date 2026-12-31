@@ -248,6 +248,10 @@ The menu prioritizes that review. Under a fresh idle pause it must still find
 the exact job, lock, untouched administration data, local recovery refs, live
 GitHub history and a matching complete inventory in private storage. The
 original checkout path must remain absent. No checkout is moved again.
+On a case-insensitive volume the recorded spelling of the Git administration
+parent may differ only in case. The controller checks both original spellings
+for redirection and requires the same device and inode. The exact job and
+checkout paths, original Git pointer and recorded identities still have to match.
 Before Git can unregister, the controller exclusively creates
 `reconciliation.json`. That marker, a completed attempt, or a recovery hold
 prevents another automatic attempt. Changed evidence, an unlocked registration

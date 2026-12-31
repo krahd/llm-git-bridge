@@ -972,6 +972,16 @@ def _custody_release(ctl, folder, review, row, hold, confirm):
     _finish_handover(ctl, folder, review, row, hold, confirm, before)
 
 
+def _same_admin_parent(repo, admin):
+    """The exact Git paths may differ in case on a case-insensitive volume."""
+    expected = repo / ".git/worktrees"
+    actual = admin.parent
+    return (str(actual).casefold() == str(expected).casefold()
+            and expected.resolve(strict=True) == expected
+            and actual.resolve(strict=True) == actual
+            and actual.is_dir() and actual.samefile(expected))
+
+
 def _handover_review(ctl, folder, row):
     """Review a separately selected, still-locked handover before any Git removal."""
     import operator_quiescence as q
@@ -1004,7 +1014,7 @@ def _handover_review(ctl, folder, row):
             and wt.is_relative_to(ctl.root) and repo.is_relative_to(ctl.root)
             and repo.samefile(original["repo"]) and branch == "refs/heads/" + w.JOB_BRANCH_PREFIX + jid
             and all(p.resolve(strict=True) == p and p.is_dir() and p.stat().st_uid == os.getuid()
-                    for p in (repo, checkout, admin)) and admin.parent == repo / ".git/worktrees"
+                    for p in (repo, checkout, admin)) and _same_admin_parent(repo, admin)
             and [[p.stat().st_dev, p.stat().st_ino] for p in (repo, checkout, admin)] == key["nodes"],
             "unverified handover paths")
     require([ret._review_git_configuration(w, p, ctl.root) for p in (repo, checkout)] == key["config"]
