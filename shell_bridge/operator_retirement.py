@@ -880,7 +880,9 @@ def _validate_custody(doc, cfg):
             "invalid preservation grant")
     seen = set()
     for row in doc["rows"]:
-        require(type(row) is dict and set(row) - {"handover"} == {"repo", "worktree", "job_id", "snapshot"}
+        require(type(row) is dict and set(row) - {"handover", "retained_inventory"} == {"repo", "worktree", "job_id", "snapshot"}
+                and ("retained_inventory" not in row or ("handover" in row and
+                     re.fullmatch("[0-9a-f]{64}", row["retained_inventory"])))
                 and ("handover" not in row or (row["job_id"] and
                      re.fullmatch("[0-9a-f]{64}", row["handover"])))
                 and all(type(row[k]) is str and Path(row[k]).is_absolute()
@@ -1016,7 +1018,9 @@ def _handover_review(ctl, folder, row):
         dest = folder / group
         require(dest.resolve(strict=True) == dest and dest.is_dir(), "redirected recovery data")
         for name, sha in key[group].items():
-            data = q.private_read(dest / name.replace("/", "-"), 129 << 20)
+            data = q.private_read(dest / name.replace("/", "-"), 129 << 20,
+                                  allow_empty=(group == "metadata" and name == "logs/HEAD"
+                                               and sha == v6.sha256(b"")))
             require(v6.sha256(data) == sha, "saved Git data changed")
             if group == "metadata":
                 saved[name] = data
@@ -1040,6 +1044,46 @@ def _handover_review(ctl, folder, row):
     return key, json.loads(inventory), job, saved, {}
 
 
+def _wait_for_readers(checkout, confirm):
+    """Wait for transient macOS indexing without exempting any process."""
+    waited = False
+    deadline = time.monotonic() + 180
+    for delay in (2, 4, 8, 16, 30, 30, 30, 30, 30, 0):
+        try:
+            ret._check_handles(w, checkout)
+            return waited
+        except w.WorkspaceError:
+            waited = True
+            if not delay or time.monotonic() + delay >= deadline:
+                raise
+            confirm()
+            time.sleep(delay)
+            confirm()
+
+
+def _retained_inventory_changes(original, current, row):
+    """An exact fresh review may record only ctime changes on files we keep."""
+    if current == original:
+        require("retained_inventory" not in row, "retained file review changed")
+        return {}
+    require("handover" in row and row.get("retained_inventory") == _snapshot_id(current)
+            and current["paths"].keys() == original["paths"].keys()
+            and current["missing"] == original["missing"]
+            and current["newest_ns"] == original["newest_ns"],
+            "checkout changed during handover, retained complete recovery directory")
+    changes = {}
+    for rel, previous in original["paths"].items():
+        actual = current["paths"][rel]
+        if actual == previous:
+            continue
+        require(previous[0] == "keep" and previous[:2] == actual[:2]
+                and previous[2][:8] == actual[2][:8] and previous[2][9:] == actual[2][9:],
+                "only reviewed status timestamps on retained files may differ")
+        changes[rel] = actual[2][8]
+    require(0 < len(changes) <= 128, "unexpected retained file changes")
+    return changes
+
+
 def _finish_handover(ctl, folder, review, row, hold, confirm, before):
     import operator_quiescence as q
     key, inventory, job, saved, _ = review
@@ -1050,19 +1094,13 @@ def _finish_handover(ctl, folder, review, row, hold, confirm, before):
     require(checkout.resolve(strict=True) == checkout and
             [checkout.stat().st_dev, checkout.stat().st_ino] == key["nodes"][1],
             "moved checkout replaced")
-    # A just-moved folder may have transient readers. Never proceed without
-    # a clean scan. Re-read all content after the last handle check.
-    for attempt in range(3):
-        try:
-            ret._check_handles(w, checkout)
-            break
-        except w.WorkspaceError:
-            if attempt == 2:
-                raise
-            time.sleep(2)
-    require(ret.preservation_inventory(w, repo, checkout, head) == inventory,
-            "checkout changed during handover, retained complete recovery directory")
-    ret._check_handles(w, checkout)
+    _wait_for_readers(checkout, confirm)
+    current = ret.preservation_inventory(w, repo, checkout, head)
+    changes = _retained_inventory_changes(inventory, current, row)
+    if _wait_for_readers(checkout, confirm):
+        require(ret.preservation_inventory(w, repo, checkout, head) == current,
+                "checkout changed while waiting for readers")
+        ret._check_handles(w, checkout)
     ret._check_handles(w, admin)
     if job:
         require(ret._load_exact_job(w, ctl.state, job["job_id"]) == job, "pending job changed")
@@ -1074,9 +1112,12 @@ def _finish_handover(ctl, folder, review, row, hold, confirm, before):
                  if not p.is_dir()} == saved, "Git metadata changed during handover")
     _custody_registration(repo, wt, head, branch)
     require(not os.path.lexists(wt), "checkout path reused during handover")
+    require(checkout.resolve(strict=True) == checkout and
+            [checkout.stat().st_dev, checkout.stat().st_ino] == key["nodes"][1],
+            "checkout changed during reader checks")
     if "handover" in row:
         q.create_private(folder / "reconciliation.json", stage._canonical_json(
-            {"grant": row, "hold": hold}))
+            {"grant": row, "hold": hold, "retained_ctime_ns": changes}))
     if job:
         w.git(repo, "worktree", "unlock", str(wt))
     require(not os.path.lexists(wt), "checkout path reappeared")
