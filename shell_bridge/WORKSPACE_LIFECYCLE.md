@@ -300,3 +300,37 @@ On macOS, qualify source changes using both Python test suites, the native
 macOS CI lane, and the canonical
 [V6 production operations](V6_PRODUCTION_OPERATIONS.md) before upgrading the
 single production LaunchAgent. This source change is not a deployed service.
+
+## Individually reviewed maintenance
+
+The installed menu reads an optional private `worktree-maintenance/reviewed-maintenance.json`
+under Application Support in automatic mode. An operator prepares exact rows with
+`operator_retirement.review_plan_bytes` against the installed identity. Keep the
+plan and all receipts outside repositories. The mailbox has no submission path.
+Switching off automatic cleanup or withdrawing the plan prevents further work.
+Keep prior evidence for inspection. One row runs per pass under the existing
+operator guard. A failed attempt or existing recovery directory blocks replay.
+
+* A build row names one linked branch and commit plus exact ignored files,
+  sizes, hashes and any retained environment counterparts. Only declared CMake
+  products, Cargo incremental files and matched uv cache copies qualify.
+  The bridge checks the index, history tip, cache evidence, metadata, idle age
+  and handles, and drains the keeper. It verifies every compressed copy before
+  moving any originals. No clean script runs. To recover, find the zero-based
+  position of the relative path in `build-<snapshot>/intent.json` under
+  `grant.files`. Decompress the corresponding numbered gzip file into a fresh
+  location, verify its listed size and SHA-256, and restore with the mode and
+  modification time in `evidence.stamps` only if the destination is still
+  absent. Inspect any remaining numbered originals before recovery.
+* The two checkout exceptions require unchanged snapshots and indexes.
+  An integrated job relocated into projects must still point to the absent
+  original root and match its recorded identity and the new registration.
+  An interrupted job one commit ahead needs the exact remote job checkpoint
+  and a named recovery branch at the child commit. Both use local recovery
+  refs, original metadata and the normal preservation handover. Neither case
+  changes remote branches. Destructive selections expire after 30 days.
+* A scheduled row carries only a job, paths, commit and earliest UTC epoch.
+  The next enabled menu pass at or after that time checks inactivity again.
+  Recent job, Git or filesystem activity defers the review. The bridge writes
+  a private recheck receipt with the outcome or next due time. This route
+  cannot retire a checkout or turn a result into a cleanup selection.

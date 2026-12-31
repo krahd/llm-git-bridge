@@ -155,7 +155,7 @@ def _apple_git_default(origin: str, key: str, setting: str) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
 
 
-def _review_git_configuration(w, directory: Path, allowed_root: Path) -> str:
+def _review_git_configuration(w, directory: Path, allowed_root: Path, *, build_only=False) -> str:
     """Inspect effective config without running repository-defined helpers."""
     raw = _git_bytes(directory, "config", "--null", "--show-origin", "--show-scope", "--list")
     _need(w, len(raw) < 1 << 20 and raw.endswith(b"\0"),
@@ -189,7 +189,13 @@ def _review_git_configuration(w, directory: Path, allowed_root: Path) -> str:
             _need(w, setting == "/dev/null", "unreviewed Git hook path; preserve checkout")
             continue
         if scope in ("local", "worktree"):
-            safe = (key in _LOCAL_GIT_KEYS or
+            # Only the file-level cache path can accept passive submodule
+            # declarations. It never invokes a submodule operation.
+            passive = (build_only and (
+                (re.fullmatch(r"submodule\.[a-z0-9_./-]+\.active", key) and setting == "true")
+                or (re.fullmatch(r"submodule\.[a-z0-9_./-]+\.url", key) and
+                    re.fullmatch(r"https://github\.com/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", setting))))
+            safe = (key in _LOCAL_GIT_KEYS or passive or
                     (setting == "basic" and re.fullmatch(
                         r"lfs\.https://github\.com/[a-z0-9_.-]+/[a-z0-9_.-]+/info/lfs\.access", key)) or
                     re.fullmatch(r"remote\.[a-z0-9_.-]+\.(url|pushurl|fetch|push|tagopt|prune|prunetags|gh-resolved)", key) or

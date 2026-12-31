@@ -662,15 +662,21 @@ def _snapshot_id(value):
     return v6.sha256(stage._canonical_json(value))
 
 
-def _custody_admin(repo, wt, job):
+def _custody_admin(repo, wt, job, *, moved=False):
     """Identify the exact live linked checkout and preserve per-worktree Git data."""
     import stat
     pointer = wt / ".git"
     require(pointer.is_file() and not pointer.is_symlink() and pointer.stat().st_size < 4096,
             "not a linked checkout")
-    admin = Path(os.fsdecode(ret._git_bytes(wt, "rev-parse", "--absolute-git-dir").strip()))
+    if moved:
+        original = Path(job["repo"]) / ".git/worktrees" / job["job_id"]
+        admin = repo / ".git/worktrees" / job["job_id"]
+        require(not os.path.lexists(job["repo"]) and not os.path.lexists(admin / "config.worktree"),
+                "old repository reappeared or checkout-specific configuration")
+    else:
+        admin = original = Path(os.fsdecode(ret._git_bytes(wt, "rev-parse", "--absolute-git-dir").strip()))
     require(admin.resolve(strict=True) == admin and admin.parent.samefile(repo / ".git/worktrees")
-            and pointer.read_bytes() == os.fsencode(f"gitdir: {admin}\n"),
+            and pointer.read_bytes() == os.fsencode(f"gitdir: {original}\n"),
             "mismatched linked checkout pointer")
     allowed = {"HEAD", "index", "gitdir", "commondir", "ORIG_HEAD", "logs/HEAD",
                "FETCH_HEAD", "COMMIT_EDITMSG", "locked"}
@@ -713,7 +719,7 @@ def _custody_registration(repo, wt, head, branch):
     return listing
 
 
-def _custody_job(ctl, repo, wt, jid, head, branch):
+def _custody_job(ctl, repo, wt, jid, head, branch, *, moved=False):
     if not jid:
         require(not branch.startswith("refs/heads/" + w.JOB_BRANCH_PREFIX)
                 and not os.path.lexists(w.job_path(ctl.state, wt.name))
@@ -726,11 +732,20 @@ def _custody_job(ctl, repo, wt, jid, head, branch):
     require(ret.JOB_ID.fullmatch(jid), "invalid checkout job")
     raw = ret._state_bytes(w, ctl.state, w.job_path(ctl.state, jid))
     job = ret._load_exact_job(w, ctl.state, jid)
+    recorded = Path(job["repo"])
+    if moved:
+        require(recorded == ctl.root / repo.name and repo == ctl.root / "projects" / repo.name
+                and not os.path.lexists(recorded) and job["state"] == "integrated"
+                and wt == recorded.parent / ".worktrees" / job["repo_id"] / jid
+                and job["last_checkpoint"] == job["last_remote_checkpoint"] == head
+                and v6.sha256(os.fsencode(recorded) + b"\0" + job["remote_url"].encode())[:16]
+                == job["repo_id"], "unverified repository relocation")
+    else:
+        require(recorded.samefile(repo) and recorded.resolve() == recorded
+                and w.repo_id(recorded) == job["repo_id"], "inconsistent saved job, branch or repository")
     require(job["schema"] == 1 and job.get("state") in (
         "active", "interrupted", "ready", "conflicted", "failed", "integrated")
         and job["job_id"] == jid and job["worktree"] == str(wt)
-        and Path(job["repo"]).samefile(repo) and Path(job["repo"]).resolve() == Path(job["repo"])
-        and w.repo_id(Path(job["repo"])) == job["repo_id"]
         and (wt == Path(job["repo"]).parent / ".worktrees" / job["repo_id"] / jid
              or wt == ctl.root / ".worktrees" / jid
              or wt.parent == repo / ".chatgpt-worktrees")
@@ -751,13 +766,17 @@ def _custody_job(ctl, repo, wt, jid, head, branch):
     return job, v6.sha256(raw)
 
 
-def _custody_remote(repo, url, head, branch):
+def _custody_remote(repo, url, head, branch, proof=None):
     require(GITHUB_ORIGIN.fullmatch(url) and w.remote_url(repo, "origin") == url,
             "unverified GitHub origin")
     remote = w.git(repo, "ls-remote", "--heads", url).stdout.splitlines()
     heads = {ref: oid for oid, ref in (line.split("\t") for line in remote)}
     require("refs/heads/main" in heads and all(ret.HASH.fullmatch(x) for x in heads.values()),
             "incomplete GitHub heads")
+    if proof:
+        require(heads.get(branch) == proof["checkpoint"] and heads.get(proof["ref"]) == head,
+                "reviewed GitHub branch or recovery tip moved")
+        return proof["ref"]
     if branch and branch in heads:
         require(heads[branch] == head, "published branch moved")
         return branch
@@ -774,7 +793,12 @@ def _custody_remote(repo, url, head, branch):
     raise v6.Hold("no live GitHub copy of checkout commit")
 
 
-def custody_review(ctl, repo, wt, jid, *, online=True):
+def _archive_ref(name, branch):
+    return type(name) is str and re.fullmatch("refs/heads/archive/recovery-[0-9]{8}/" +
+                                               re.escape(branch), name)
+
+
+def custody_review(ctl, repo, wt, jid, *, online=True, exception=None, archive_ref=None):
     """Read-only exact-path review. Neither registration nor job record grants consent."""
     require(all(p.is_absolute() and p != ctl.root and p.is_relative_to(ctl.root)
                 and p.resolve(strict=True) == p and p.is_dir() and p.stat().st_uid == os.getuid()
@@ -782,26 +806,50 @@ def custody_review(ctl, repo, wt, jid, *, online=True):
             and (repo / ".git").is_dir() and (repo / ".git").resolve() == repo / ".git"
             and not wt.is_relative_to(repo / ".git") and wt.stat().st_dev == _custody_root(ctl).stat().st_dev,
             "outside managed root, redirected path or different volume")
-    config = [ret._review_git_configuration(w, p, ctl.root) for p in (repo, wt)]
+    require(exception in (None, "relocated", "archived") and (not exception or jid),
+            "invalid preservation review")
+    moved = exception == "relocated"
+    config = [ret._review_git_configuration(w, p, ctl.root) for p in ((repo,) if moved else (repo, wt))]
     require(not os.path.lexists(repo / ".git/info/grafts")
             and (repo / ".git/objects").resolve() == repo / ".git/objects"
             and not os.path.lexists(repo / ".git/objects/info/alternates")
             and w.git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "false"
             and repo.samefile(w.repo_root(repo)), "incomplete or redirected repository")
-    head = w.git(wt, "rev-parse", "HEAD^{commit}").stdout.strip()
-    ref = w.git(wt, "symbolic-ref", "-q", "HEAD", check=False)
+    directory, args = wt, []
+    if moved:
+        require(ret.JOB_ID.fullmatch(jid) and wt.name == jid, "invalid moved job")
+        actual = repo / ".git/worktrees" / jid
+        require(actual.resolve(strict=True) == actual and (actual / "commondir").read_bytes() == b"../..\n"
+                and not os.path.lexists(actual / "config.worktree")
+                and (actual / "gitdir").read_bytes() == os.fsencode(str(wt / ".git") + "\n"),
+                "invalid moved registration")
+        directory, args = repo, ["--git-dir=" + str(actual), "--work-tree=" + str(wt)]
+    head = w.git(directory, *args, "rev-parse", "HEAD^{commit}").stdout.strip()
+    ref = w.git(directory, *args, "symbolic-ref", "-q", "HEAD", check=False)
     branch = ref.stdout.strip()
     require(ret.HASH.fullmatch(head) and ((ref.returncode == 1 and not branch) or (
         ref.returncode == 0 and branch.startswith("refs/heads/") and
         branch not in ("refs/heads/main", "refs/heads/master") and
         w.git(repo, "rev-parse", branch).stdout.strip() == head)), "ambiguous checkout branch")
-    job, job_sha = _custody_job(ctl, repo, wt, jid, head, branch)
-    admin, saved = _custody_admin(repo, wt, job)
+    job, job_sha = _custody_job(ctl, repo, wt, jid, head, branch, moved=moved)
+    admin, saved = _custody_admin(repo, wt, job, moved=moved)
     _custody_registration(repo, wt, head, branch)
-    url = w._fetch_target(job) if job else w.remote_url(repo, "origin")
+    url = w._fetch_target(dict(job, repo=str(repo)) if moved else job) if job else w.remote_url(repo, "origin")
+    proof = None
+    if exception:
+        cp = job["last_checkpoint"]
+        require(cp == job["last_remote_checkpoint"] and ret.HASH.fullmatch(cp)
+                and saved["HEAD"] == os.fsencode("ref: " + branch + "\n"),
+                "checkpoint or symbolic HEAD changed")
+        if not moved:
+            parents = w.git(repo, "rev-list", "--parents", "-1", head).stdout.split()
+            require(_archive_ref(archive_ref, job["branch"]) and job["state"] == "interrupted"
+                    and parents == [head, cp], "not a single archived child")
+        proof = {"kind": exception, "checkpoint": cp, "repo_id": w.repo_id(repo),
+                 "ref": branch if moved else archive_ref}
     require(GITHUB_ORIGIN.fullmatch(url), "not a GitHub repository")
     if online:
-        _custody_remote(repo, url, head, branch)
+        _custody_remote(repo, url, head, branch, proof)
     # A private ref protects detached HEAD and otherwise unreachable reflog tips.
     pins = {head}
     for entry in saved["logs/HEAD"].splitlines():
@@ -824,7 +872,16 @@ def custody_review(ctl, repo, wt, jid, *, online=True):
             header, path = line.split(b"\t", 1)
             tree[path] = header.split()[2]
     staged = set()
-    for line in ret._git_bytes(wt, "ls-files", "--stage", "-z").split(b"\0"):
+    if exception:
+        committed = {line.split(b"\t", 1)[1]: line.split(b"\t", 1)[0].split()[::2]
+                     for line in ret._git_bytes(repo, "ls-tree", "-rz", head).split(b"\0") if line}
+        indexed = ret._git_bytes(directory, *args, "ls-files", "--stage", "-z")
+        require(all(entry.startswith(b"H ") for entry in
+                    ret._git_bytes(directory, *args, "ls-files", "-v", "-z").split(b"\0") if entry)
+                and [line.split(b"\t", 1)[1] for line in indexed.split(b"\0") if line] == list(committed)
+                and all(line.split(b"\t", 1)[0].split() == committed[line.split(b"\t", 1)[1]] + [b"0"]
+                        for line in indexed.split(b"\0") if line), "reviewed index differs from commit")
+    for line in ret._git_bytes(directory, *args, "ls-files", "--stage", "-z").split(b"\0"):
         if not line:
             continue
         header, path = line.split(b"\t", 1)
@@ -857,6 +914,11 @@ def custody_review(ctl, repo, wt, jid, *, online=True):
            "objects": {k: v6.sha256(v) for k, v in objects.items()},
            "inventory": _snapshot_id(inventory),
            "nodes": [[p.stat().st_dev, p.stat().st_ino] for p in (repo, wt, admin)]}
+    if proof:
+        require(not inventory["missing"] and not staged and not any(
+                item[0] == "link" for item in inventory["paths"].values()),
+                "special preservation requires complete tracked content")
+        key["delivery"] = proof
     return key, inventory, job, saved, objects
 
 
@@ -948,8 +1010,11 @@ def _custody_release(ctl, folder, review, row, hold, confirm):
     require(keep and set(keep) <= set(key["pins"]), "invalid recovery history")
     batch = "".join(f"create {prefix}{oid} {oid}\n" for oid in keep)
     ret._git_bytes(repo, "update-ref", "--stdin", input_data=batch.encode("ascii"))
-    _custody_remote(repo, key["url"], head, branch)
-    require(_custody_admin(repo, wt, job) == (admin, saved), "Git state changed before preservation")
+    proof = key.get("delivery")
+    _custody_remote(repo, key["url"], head, branch, proof)
+    moved = bool(proof and proof["kind"] == "relocated")
+    require(_custody_admin(repo, wt, job, moved=moved) == (admin, saved),
+            "Git state changed before preservation")
     _custody_registration(repo, wt, head, branch)
     ret._check_handles(w, wt)
     ret._check_handles(w, admin)
@@ -1125,6 +1190,13 @@ def _finish_handover(ctl, folder, review, row, hold, confirm, before):
     require(checkout.resolve(strict=True) == checkout and
             [checkout.stat().st_dev, checkout.stat().st_ino] == key["nodes"][1],
             "checkout changed during reader checks")
+    if key.get("delivery"):
+        require(w.git(repo, "rev-parse", prefix + head).stdout.strip() == head,
+                "local recovery reference changed")
+        _custody_remote(repo, key["url"], head, branch, key["delivery"])
+        require(not os.path.lexists(wt) and w.git(repo, "rev-parse", branch).stdout.strip() == head,
+                "reviewed branch or checkout changed")
+        confirm()
     if "handover" in row:
         q.create_private(folder / "reconciliation.json", stage._canonical_json(
             {"grant": row, "hold": hold, "retained_ctime_ns": changes}))
@@ -1217,12 +1289,442 @@ def _custody_pass(ctl, authorize, row, more):
         return {"summary": "Kept " + wt.name + " after preservation review"}
 
 
+# Exact operator reviews live outside both the mailbox and the checkout.
+# A scheduled review has no way to grant cleanup, even after it becomes due.
+_REVIEW_PLAN = "reviewed-maintenance.json"
+_REVIEW_LIMIT = 2 << 20
+_IDLE = ret.HISTORICAL_IDLE_DAYS * 86400
+
+
+def _linked_identity(ctl, repo, wt, head, *, builds=False):
+    require(ret.HASH.fullmatch(head) and repo != wt and not repo.is_relative_to(wt)
+            and not wt.is_relative_to(repo / ".git")
+            and all(p != ctl.root and p.is_relative_to(ctl.root)
+                    and p.resolve(strict=True) == p and p.is_dir()
+                    and p.stat().st_uid == os.getuid() for p in (repo, wt, repo / ".git"))
+            and wt.stat().st_dev == _custody_root(ctl).stat().st_dev, "unsafe review paths")
+    config = [ret._review_git_configuration(w, p, ctl.root, build_only=builds)
+              for p in (repo, wt)]
+    dot = wt / ".git"
+    require(dot.is_file() and not dot.is_symlink() and dot.stat().st_size < 4096,
+            "not a linked checkout")
+    admin = Path(os.fsdecode(ret._git_bytes(wt, "rev-parse", "--absolute-git-dir").strip()))
+    require(admin.resolve(strict=True) == admin and _same_admin_parent(repo, admin)
+            and dot.read_bytes() == os.fsencode(f"gitdir: {admin}\n")
+            and (admin / "gitdir").read_bytes() == os.fsencode(str(dot) + "\n")
+            and (admin / "commondir").read_bytes() == b"../..\n"
+            and w.git(wt, "rev-parse", "HEAD").stdout.strip() == head,
+            "linked checkout identity changed")
+    branch = w.git(wt, "symbolic-ref", "-q", "HEAD").stdout.strip()
+    require(branch.startswith("refs/heads/") and branch not in ("refs/heads/main", "refs/heads/master"),
+            "not a reviewable linked branch")
+    _custody_registration(repo, wt, head, branch)
+    return {"admin": str(admin), "branch": branch, "config": config,
+            "nodes": [[p.stat().st_dev, p.stat().st_ino] for p in (repo, wt, admin)]}
+
+
+def _relative_path(raw):
+    path = Path(raw)
+    require(raw == str(path) and path.parts and not path.is_absolute()
+            and ".." not in path.parts and all(p.casefold() != ".git" for p in path.parts),
+            "invalid relative build path")
+    return path
+
+
+def _build_stamp(wt, path, size, sha):
+    import stat
+    f = wt / path
+    require(f.resolve(strict=True) == f
+            and re.fullmatch("[a-f0-9]{64}", sha), "invalid build file")
+    s = f.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_dev == wt.stat().st_dev and s.st_size == size
+            and 0 < size <= 512 << 20 and s.st_mtime <= time.time() - _IDLE,
+            "build file changed or recent")
+    stamp = ret._file_stamp(s)
+    fd = os.open(f.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        require(ret._file_digest(w, fd, f.name, stamp) == (sha, True), "build bytes or metadata changed")
+    finally:
+        os.close(fd)
+    return stamp
+
+
+def _build_kind(wt, path, other, size, sha):
+    """Read declarative evidence only. Never invoke a clean script or build tool."""
+    if path.is_relative_to("build/plugin-debug"):
+        require(not other and ((path.suffix in (".o", ".d") and "CMakeFiles" in path.parts
+                               and any(part.endswith(".dir") for part in path.parts))
+                              or (path.suffix == ".a" and path.name.startswith("lib"))),
+                "not an intermediate build product")
+        return "cmake"
+    if path.is_relative_to(".uv-cache/archive-v0"):
+        folder = ".uv-cache"
+        counterpart = _relative_path(other)
+        require(counterpart.is_relative_to(".venv") and counterpart.name == path.name,
+                "invalid retained environment file")
+        match = _build_stamp(wt, counterpart, size, sha)
+    else:
+        folder = path.parts[0]
+        require(not other and folder in ("target", ".cargo-target")
+                and path.parts[1:3] == ("debug", "incremental") and path.suffix in (".bin", ".o"),
+                "not an incremental cache")
+        match = "cargo"
+    tag = wt / folder / "CACHEDIR.TAG"
+    require(tag.resolve(strict=True) == tag and tag.is_file() and tag.stat().st_size < 8192
+            and tag.read_bytes().startswith(b"Signature: 8a477f597d28d172789f06886806bc55"),
+            "missing cache marker")
+    return match
+
+
+def _cmake_outputs(wt):
+    outputs = set()
+    for manifest in (wt / "build/plugin-debug").rglob("cmake_clean.cmake"):
+        require(manifest.resolve(strict=True) == manifest and manifest.is_file()
+                and manifest.parent.parent.name == "CMakeFiles"
+                and manifest.stat().st_size <= 2 << 20, "unexpected clean manifest")
+        raw = manifest.read_text().split(")\n", 1)[0]
+        if not raw.startswith("file(REMOVE_RECURSE"):
+            continue
+        for rel in re.findall('^  "([^"]+)"', raw, re.M):
+            if not Path(rel).is_absolute() and ".." not in Path(rel).parts:
+                outputs.add(manifest.parents[2] / rel)
+    return outputs
+
+
+def build_review(ctl, repo, wt, head, files):
+    identity = _linked_identity(ctl, repo, wt, head, builds=True)
+    admin = Path(identity["admin"])
+    require(ret.JOB_ID.fullmatch(wt.name) and identity["branch"] == "refs/heads/" + w.JOB_BRANCH_PREFIX + wt.name,
+            "unexpected workspace branch")
+    jp = w.job_path(ctl.state, wt.name)
+    if os.path.lexists(jp):
+        job = ret._load_exact_job(w, ctl.state, wt.name)
+        require(job["state"] in ("integrated", "interrupted", "conflicted", "failed"),
+                "active or ready job")
+        _, identity["job"] = _custody_job(ctl, repo, wt, wt.name, head, identity["branch"])
+    else:
+        require(wt.parent == repo / ".workspace-tmp", "unrecognized unrecorded workspace")
+    locked = admin / "locked"
+    if os.path.lexists(locked):
+        require(locked.is_file() and not locked.is_symlink()
+                and locked.read_bytes().strip() == os.fsencode("ChatGPT workspace " + wt.name),
+                "foreign workspace lock")
+        identity["lock"] = v6.sha256(locked.read_bytes())
+    else:
+        require("job" not in identity, "job lock lost")
+    require(not any(os.path.lexists(admin / f) for f in (
+        "index.lock", "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")),
+        "Git operation in progress")
+    require(type(files) is list and 0 < len(files) <= 1024
+            and sum(item[1] for item in files) <= 3 << 30, "invalid build selection")
+    names = [_relative_path(item[0]) for item in files]
+    require(len({str(n).casefold() for n in names}) == len(names), "duplicate path")
+    index = admin / "index"
+    require(index.resolve(strict=True) == index and index.is_file() and index.stat().st_size < 64 << 20
+            and all(p.lstat().st_mtime <= time.time() - _IDLE for p in admin.rglob("*") if p.is_file()),
+            "recent or incomplete Git metadata")
+    identity["index"] = v6.sha256(index.read_bytes())
+    roots = sorted({n.parts[0] for n in names})
+    allowed = {"build", "target", ".cargo-target", ".uv-cache"}
+    require(set(roots) <= allowed, "unknown build root")
+    def paths(*args):
+        return set(os.fsdecode(t) for t in ret._git_bytes(wt, *args, "--", *roots).split(b"\0") if t)
+    ignored = paths("ls-files", "-z", "--others", "--ignored", "--exclude-standard")
+    tracked = paths("ls-files", "-z") | paths("ls-tree", "-rz", "--name-only", head)
+    outputs = _cmake_outputs(wt) if "build" in roots else set()
+    stamps = []
+    eligible = ignored - tracked
+    for name, size, sha, other in files:
+        path = _relative_path(name)
+        require(name in eligible, "file no longer ignored or now tracked")
+        for parent in path.parents:
+            if parent.parts:
+                require(not os.path.lexists(wt / parent / ".git"), "nested checkout")
+        kind = _build_kind(wt, path, other, size, sha)
+        require(kind != "cmake" or wt / path in outputs, "not a declared CMake output")
+        stamps.append([_build_stamp(wt, path, size, sha), kind])
+    identity.update(stamps=stamps, files=_snapshot_id(files), head=head)
+    return identity
+
+
+def _verify_build_copy(path, size, sha):
+    import gzip
+    import hashlib
+    count = 0
+    digest = hashlib.sha256()
+    with gzip.open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            count += len(block)
+            require(count <= size, "oversized build recovery file")
+            digest.update(block)
+    require(count == size and digest.hexdigest() == sha, "recovery round trip failed")
+
+
+def _archive_builds(ctl, row, folder, evidence, confirm, hold):
+    """Save and round-trip every payload before detaching the first file."""
+    import gzip
+    repo, wt = Path(row["repo"]), Path(row["worktree"])
+    files, stamps = row["files"], evidence["stamps"]
+    folder.mkdir(mode=0o700)
+    v6._fsync_dir(folder.parent)
+    _custody_write(folder / "intent.json", stage._canonical_json(
+        dict(grant=row, evidence=evidence, hold=hold)))
+    packed = 0
+    for i, (rel, size, sha, _) in enumerate(files):
+        src = wt / rel
+        require(src.resolve(strict=True) == src and ret._file_stamp(src.lstat()) == stamps[i][0],
+                "source changed before compression")
+        with os.fdopen(os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            require(ret._file_stamp(os.fstat(stream.fileno())) == stamps[i][0], "source replaced")
+            raw = stream.read(size + 1)
+        require(len(raw) == size and v6.sha256(raw) == sha, "payload changed")
+        compressed = gzip.compress(raw, compresslevel=6, mtime=0)
+        target = folder / (str(i) + ".gz")
+        _custody_write(target, compressed)
+        _verify_build_copy(target, size, sha)
+        packed += len(compressed)
+        del raw, compressed
+    require(build_review(ctl, repo, wt, row["head"], files) == evidence, "review changed")
+    ret._check_handles(w, wt)
+    ret._check_handles(w, Path(evidence["admin"]))
+    ret._check_quiescent_state(w, ctl.state)
+    confirm()
+    for i, (rel, size, sha, other) in enumerate(files):
+        if i and i % 64 == 0:
+            confirm()
+        src = wt / rel
+        stamp, kind = stamps[i]
+        require(src.resolve(strict=True) == src and ret._file_stamp(src.lstat()) == stamp,
+                "build identity changed")
+        if other:
+            require(_build_stamp(wt, _relative_path(other), size, sha) == kind,
+                    "retained copy changed")
+        temp = folder / (str(i) + ".original")
+        require(not os.path.lexists(temp), "recovery target occupied")
+        src.rename(temp)
+        v6._fsync_dir(src.parent)
+        v6._fsync_dir(folder)
+    _wait_for_readers(folder, confirm)
+    require(w.git(wt, "rev-parse", "HEAD").stdout.strip() == row["head"]
+            and v6.sha256((Path(evidence["admin"]) / "index").read_bytes()) == evidence["index"],
+            "Git state changed during cache handoff")
+    confirm()
+    for i, (_, size, sha, _) in enumerate(files):
+        temp = folder / (str(i) + ".original")
+        saved = stamps[i][0]
+        actual = ret._file_stamp(temp.lstat())
+        require(actual[:8] == saved[:8] and actual[9:] == saved[9:]
+                and temp.is_file() and not temp.is_symlink(),
+                "retained full file after changed handoff")
+        _verify_build_copy(folder / (str(i) + ".gz"), size, sha)
+        ret._hash_file(w, temp, sha, size)
+        require(ret._file_stamp(temp.lstat()) == actual, "changed recovery file")
+        temp.unlink()
+    _custody_write(folder / "complete.json", stage._canonical_json(dict(
+        completed_at=w.now_iso(), files=len(files), original_bytes=sum(x[1] for x in files),
+        compressed_bytes=packed, approval=row["approval"], snapshot=row["snapshot"])))
+
+
+def _validate_review_plan(doc, cfg):
+    fields = {"build": {"snapshot", "files"}, "archived": {"snapshot", "archive_ref"},
+              "relocated": {"snapshot"}, "recheck": {"due"}}
+    require(type(doc) is dict and set(doc) == {"schema", "purpose", "created", "identity", "rows"}
+            and type(doc["schema"]) is int and doc["schema"] == 1
+            and doc["purpose"] == "reviewed_maintenance" and type(doc["created"]) is int
+            and doc["identity"] == {k: cfg[k] for k in stage.IDENTITY}
+            and type(doc["rows"]) is list and 0 < len(doc["rows"]) <= MAX_CANDIDATES,
+            "invalid local review plan")
+    seen = set()
+    for row in doc["rows"]:
+        require(type(row) is dict and row.get("kind") in fields and set(row) ==
+                {"repo", "worktree", "job_id", "kind", "head"} | fields[row["kind"]]
+                and all(type(row[k]) is str and Path(row[k]).is_absolute()
+                        and str(Path(row[k])) == row[k] and ".." not in Path(row[k]).parts
+                        and Path(row[k]).is_relative_to(cfg["allowed_root"]) for k in ("repo", "worktree"))
+                and ret.HASH.fullmatch(row["head"]) and row["worktree"].casefold() not in seen
+                and row["job_id"] == Path(row["worktree"]).name and ret.JOB_ID.fullmatch(row["job_id"]),
+                "invalid exact review")
+        seen.add(row["worktree"].casefold())
+        if row["kind"] == "recheck":
+            require(type(row["due"]) is int and row["due"] > 0, "invalid review time")
+            continue
+        require(re.fullmatch("[a-f0-9]{64}", row["snapshot"]), "invalid review digest")
+        if row["kind"] == "archived":
+            require(_archive_ref(row["archive_ref"], w.JOB_BRANCH_PREFIX + row["job_id"]),
+                    "unrecognized archive branch")
+        if row["kind"] == "build":
+            files = row["files"]
+            require(type(files) is list and 0 < len(files) <= 1024 and all(
+                type(x) is list and len(x) == 4 and type(x[1]) is int and 0 < x[1] <= 512 << 20
+                and all(type(x[i]) is str for i in (0, 2, 3)) and re.fullmatch("[a-f0-9]{64}", x[2])
+                and _relative_path(x[0]) and (not x[3] or _relative_path(x[3])) for x in files),
+                "invalid file selection")
+
+
+def review_plan_bytes(cfg, rows):
+    doc = dict(schema=1, purpose="reviewed_maintenance", created=int(time.time()),
+               identity={k: cfg[k] for k in stage.IDENTITY}, rows=rows)
+    _validate_review_plan(doc, cfg)
+    raw = stage._canonical_json(doc)
+    require(len(raw) < _REVIEW_LIMIT, "review plan too large")
+    return raw
+
+
+def _reviewed_rows(ctl):
+    import operator_quiescence as q
+    path = stage.operator_parent(ctl.home) / "worktree-maintenance" / _REVIEW_PLAN
+    if not os.path.lexists(path):
+        return []
+    _custody_root(ctl)
+    raw = q.private_read(path, _REVIEW_LIMIT)
+    doc = json.loads(raw, object_pairs_hook=stage._unique_object)
+    _validate_review_plan(doc, ctl.cfg)
+    age = time.time() - doc["created"]
+    approval = v6.sha256(raw)
+    return [dict(row, approval=approval) for row in doc["rows"]
+            if age >= 0 and (row["kind"] == "recheck" or age < _IDLE)]
+
+
+def _due_receipt(root, row):
+    """Read a chain of deferrals. Never overwrite a completed review."""
+    import operator_quiescence as q
+    due = row["due"]
+    prefix = "recheck-" + _snapshot_id(row) + "-"
+    for _ in range(366):
+        if due > time.time():
+            return None
+        path = root / (prefix + str(due) + ".json")
+        if not os.path.lexists(path):
+            return path
+        previous = json.loads(q.private_read(path, 8192), object_pairs_hook=stage._unique_object)
+        if "next_due" not in previous:
+            return None
+        require(type(previous["next_due"]) is int and previous["next_due"] > due,
+                "invalid idle review deferral")
+        due = previous["next_due"]
+    raise v6.Hold("inspect recurring idle review")
+
+
+def _idle_review(ctl, row):
+    repo, wt, jid = Path(row["repo"]), Path(row["worktree"]), row["job_id"]
+    identity = _linked_identity(ctl, repo, wt, row["head"])
+    admin = Path(identity["admin"])
+    job = ret._load_exact_job(w, ctl.state, jid)
+    require(job["worktree"] == str(wt) and Path(job["repo"]).samefile(repo),
+            "scheduled job changed")
+    newest = max(calendar.timegm(time.strptime(job[k], "%Y-%m-%dT%H:%M:%SZ"))
+                 for k in ("created_at", "updated_at"))
+
+    def fail(error):
+        raise error
+    newest = max(newest, wt.stat().st_mtime)
+    for base in (wt, admin):
+        for _, dirs, files, fd in os.fwalk(base, onerror=fail):
+            for name in files + dirs:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not (base == admin and name in dirs):
+                    newest = max(newest, st.st_mtime)
+    if newest + _IDLE > time.time():
+        return dict(status="deferred", next_due=int(newest + _IDLE) + 1)
+    ret._check_handles(w, wt)
+    ret._check_handles(w, admin)
+    key = custody_review(ctl, repo, wt, jid)[0]
+    require(key["head"] == row["head"], "scheduled checkout changed")
+    return dict(status="eligible_for_review", snapshot=_snapshot_id(key))
+
+
+_REVIEW_ERRORS = (w.WorkspaceError, OSError, ValueError, KeyError, TypeError, RuntimeError,
+                  subprocess.SubprocessError, v6.Hold)
+
+
+def _held_review(exc):
+    reason = str(exc) if isinstance(exc, (v6.Hold, w.WorkspaceError)) else ""
+    return dict(status="held", error=type(exc).__name__,
+                reason=reason if re.fullmatch(r"[A-Za-z0-9 .,;_-]{1,140}", reason) else "")
+
+
+def _reviewed_pass(ctl, authorize):
+    """One private selection per idle tick. Rechecks never enter the mutation path."""
+    import operator_quiescence as q
+    for row in _reviewed_rows(ctl):
+        root = _custody_root(ctl)
+        repo, wt, jid = Path(row["repo"]), Path(row["worktree"]), row["job_id"]
+
+        def confirm():
+            authorize()
+            require(row in _reviewed_rows(ctl), "exact review revoked or expired")
+
+        if row["kind"] == "recheck":
+            path = _due_receipt(root, row)
+            if path is None:
+                continue
+            confirm()
+            try:
+                result = _idle_review(ctl, row)
+            except _REVIEW_ERRORS as exc:
+                result = _held_review(exc)
+            confirm()
+            q.create_private(path, stage._canonical_json(dict(result, checked_at=w.now_iso(), row=row)))
+            return {"summary": "Read-only review of " + jid + " " + result["status"],
+                    "continue_cleanup": True}
+
+        build = row["kind"] == "build"
+        folder = root / (("build-" if build else "preserved-") + row["snapshot"])
+        failure = root / ("held-" + _snapshot_id(row) + ".json")
+        if os.path.lexists(folder) or os.path.lexists(failure):
+            continue
+
+        def review():
+            confirm()
+            if build:
+                current = (build_review(ctl, repo, wt, row["head"], row["files"]),)
+            else:
+                current = custody_review(ctl, repo, wt, jid, exception=row["kind"],
+                                         archive_ref=row.get("archive_ref"))
+            require(current[0]["head"] == row["head"] and _snapshot_id(current[0]) == row["snapshot"],
+                    "exact review changed")
+            return current
+
+        def perform(recheck):
+            hold = recheck()
+            current = review()
+
+            def stopped():
+                confirm()
+                require(recheck() == hold, "maintenance owner changed")
+            stopped()
+            if build:
+                _archive_builds(ctl, row, folder, current[0], stopped, hold)
+            else:
+                _custody_release(ctl, folder, current, row, hold, stopped)
+
+        try:
+            with ret._retirement_job_lock(w, ctl.state, jid):
+                evidence = review()[0]
+                ret._check_handles(w, wt)
+                ret._check_handles(w, Path(evidence["admin"]))
+                _with_idle_pause(ctl, perform)
+            summary = ("Archived selected build files in " if build else "Preserved and released ") + jid
+        except _REVIEW_ERRORS as exc:
+            intent, _, present = ctl.read_operation()
+            if intent or present:
+                raise v6.Hold("Inspect maintenance hold for " + jid) from exc
+            q.create_private(failure, stage._canonical_json(dict(
+                _held_review(exc), checked_at=w.now_iso(), snapshot=row["snapshot"], job_id=jid)))
+            summary = "Review held for " + jid
+        return {"summary": summary, "continue_cleanup": True}
+    return None
+
+
 def automatic_pass(ctl, authorize):
     """Check one candidate per menu tick. A held job cannot starve the rest."""
     import operator_quiescence as q
     authorize()
     intent, _, present = ctl.read_operation()
     require(not intent and not present, "Existing maintenance hold needs local review")
+    pending = _reviewed_pass(ctl, authorize)
+    if pending is not None:
+        return pending
     selected = _historical_selection(ctl)
     selected.update(_historical_selection(ctl, checkout_only=True))
     report = candidates(ctl.home, ctl.root, ctl.state, limit=MAX_RECORDS, historical=selected)
